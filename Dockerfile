@@ -1,0 +1,38 @@
+# Stage 1: Build React + TypeScript frontend
+FROM node:22-alpine AS frontend
+WORKDIR /build
+COPY frontend/package.json ./
+RUN npm install --no-audit --no-fund
+COPY frontend/ ./
+RUN npm run build
+
+# Stage 2: Python FastAPI + SQLite + Pillow + ffmpeg runtime
+FROM python:3.12-slim
+ARG VERSION=1.0.0
+LABEL org.opencontainers.image.title="Review Hub" \
+      org.opencontainers.image.version="${VERSION}"
+
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends ffmpeg fonts-dejavu-core curl && \
+    rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+COPY backend/requirements.txt ./requirements.txt
+RUN pip install --no-cache-dir -r requirements.txt
+
+COPY backend/ ./backend/
+COPY --from=frontend /build/dist ./frontend/dist
+
+ENV REVIEW_HUB_DATA=/data \
+    REVIEW_HUB_STATIC=/app/frontend/dist \
+    REVIEW_HUB_VERSION=${VERSION} \
+    PYTHONUNBUFFERED=1
+
+EXPOSE 8085
+VOLUME ["/data"]
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+  CMD curl -fsS http://127.0.0.1:8085/api/health || exit 1
+
+WORKDIR /app/backend
+CMD ["uvicorn", "app:app", "--host", "0.0.0.0", "--port", "8085"]

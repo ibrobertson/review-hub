@@ -1,0 +1,38 @@
+# Review Hub
+
+Self-hosted multi-agent Creative & Engineering Review Hub running on Guenhyvar (`:8085`).
+
+Any AI agent (Claude Code, Antigravity, OpenCode, or scripts) can upload review requests (images, video clips, audio, 3D models, markdown/code docs, and structured questions) over HTTP, and collect structured human feedback, vector+PNG redlines, video frame annotations, Pow Wows, and tickets—without `file://` limitations or `~/Downloads` dead-drops.
+
+## Running on Guenhyvar
+
+```bash
+cd /srv/docker/review-hub
+docker compose up -d --build
+```
+
+Data lives in `/srv/docker/review-hub/data/` (SQLite database + uploaded media + server-composited redline PNGs).
+
+## Quick API Reference
+
+| Method & Path | Purpose |
+|---|---|
+| `GET /api/health` | Health check & version |
+| `GET /api/projects` | List projects and Needs-You counts |
+| `POST /api/reviews` | Upload a review (multipart `metadata` JSON + `files` + `attachments`) |
+| `GET /api/reviews/{id}` | Fetch full review detail, media, feedback history, redlines |
+| `POST /api/reviews/{id}/feedback` | Submit answers, Pow Wow flags, general note, decision |
+| `POST /api/reviews/{id}/redlines` | Save image/video-frame vector redline (server composites PNG) or video comments |
+| `POST /api/projects/{slug}/board` | Publish studio board JSON (`board.py`), roadmap HTML, and attention items |
+| `GET /api/inbox?project=<slug>` | Fetch all uncollected feedback, redlines, decisions, and tickets |
+| `POST /api/inbox/ack` | Mark collected inbox items as picked up by an agent |
+| `POST /api/tickets` | File a new ticket |
+| `GET /api/events` | Server-Sent Events stream for live UI/agent updates |
+
+## Legacy Migration
+
+Import existing static `~/Review/<game>/` directories:
+
+```bash
+python3 migrate_legacy.py ~/Review/mend-river --hub http://guenhyvar:8085 --game "Mend River"
+```

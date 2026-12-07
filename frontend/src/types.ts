@@ -1,0 +1,264 @@
+export interface DepartmentDef {
+  id: string
+  name: string
+  agents: string[]
+}
+
+export interface ProjectSummary {
+  slug: string
+  name: string
+  description: string
+  departments: DepartmentDef[]
+  milestone: string
+  board_updated_at: string
+  review_count: number
+  needs_review_count: number
+  pow_wow_count: number
+  pending_decisions_count: number
+  needs_you_count: number
+  latest_activity: string
+}
+
+export interface ReviewQuestion {
+  q: string
+  options: string[]
+  proposal: number
+}
+
+export interface AnswerItem {
+  q_index: number
+  question: string
+  answer: string
+  is_proposal: boolean
+  pow_wow: boolean
+  comment: string
+}
+
+export interface FeedbackEntry {
+  id: number
+  review_id: string
+  answers: AnswerItem[]
+  general_comment: string
+  decision: string
+  collected_at: string | null
+  collected_by: string
+  created_at: string
+}
+
+export interface ReviewSummary {
+  id: string
+  project_slug: string
+  thread_key: string
+  round_label: string
+  thread_count: number
+  title: string
+  dept: string
+  agent: string
+  work_order: string
+  note: string
+  status: string
+  questions: ReviewQuestion[]
+  question_count: number
+  media_count: number
+  attachment_count: number
+  media_kinds: string[]
+  thumb_url: string
+  thumb_kind: string
+  redline_count: number
+  latest_feedback: FeedbackEntry | null
+  created_at: string
+  updated_at: string
+}
+
+export interface MediaItem {
+  id: number
+  review_id: string
+  filename: string
+  kind: 'image' | 'video' | 'audio' | 'model3d' | 'markdown' | 'code' | 'file'
+  caption: string
+  sort_order: number
+  width: number
+  height: number
+  is_attachment: boolean
+  url: string
+  thumb_url: string
+  text_url: string
+}
+
+export interface VectorPoint {
+  x: number
+  y: number
+}
+
+export interface VectorMark {
+  tool: 'pen' | 'highlight' | 'arrow' | 'box' | 'text' | 'pin'
+  points: VectorPoint[]
+  text?: string
+}
+
+export interface RedlineEntry {
+  id: number
+  review_id: string
+  media_id: number | null
+  media_filename: string
+  kind: 'image_redline' | 'video_frame_redline' | 'video_comments'
+  timestamp_sec: number | null
+  annotations: Array<VectorMark & { t?: number; s?: string }>
+  overall_comment: string
+  image_url: string
+  collected_at: string | null
+  collected_by: string
+  created_at: string
+}
+
+export interface DecisionItem {
+  id: number
+  project_slug: string
+  item_key: string
+  kind: 'decision' | 'proposal' | 'pow_wow' | 'stuck' | 'review'
+  ref_id: string
+  title: string
+  why: string
+  review_id: string
+  options: string[]
+  proposal_index: number
+  status: 'pending' | 'answered' | 'pow_wow' | 'resolved'
+  answer: string
+  comment: string
+  collected_at: string | null
+  collected_by: string
+  created_at: string
+  updated_at: string
+}
+
+export interface TicketItem {
+  id: string
+  project_slug: string
+  title: string
+  type: string
+  area: string
+  priority: string
+  milestone: string
+  details: string
+  review_id: string
+  media_filename: string
+  status: string
+  filed_as: string
+  collected_at: string | null
+  collected_by: string
+  created_at: string
+}
+
+export interface ThreadRound {
+  id: string
+  title: string
+  round_label: string
+  status: string
+  created_at: string
+}
+
+export interface ReviewDetailPayload {
+  review: {
+    id: string
+    project_slug: string
+    thread_key: string
+    round_label: string
+    title: string
+    dept: string
+    agent: string
+    work_order: string
+    note: string
+    status: string
+    questions: ReviewQuestion[]
+    created_at: string
+    updated_at: string
+  }
+  media: MediaItem[]
+  attachments: MediaItem[]
+  feedback_history: FeedbackEntry[]
+  redlines: RedlineEntry[]
+  tickets: TicketItem[]
+  thread_rounds: ThreadRound[]
+  nav: {
+    older_id: string | null
+    newer_id: string | null
+    position: number
+    total_in_dept: number
+  }
+}
+
+export interface DeptBoardData {
+  total?: number
+  open?: number
+  done?: number
+  cur_open?: number
+  in_progress?: number
+  waiting?: number
+  by_milestone?: Record<string, number>
+  orders?: Array<{ id: string; title: string; status: string; owner?: string; review?: string }>
+  backlog_html?: string
+}
+
+export interface DeptOverviewCard {
+  id: string
+  name: string
+  agents: string[]
+  review_count: number
+  waiting_reviews: number
+  pow_wow_reviews: number
+  approved_reviews: number
+  latest_time: string
+  thumb_url: string
+  board: DeptBoardData
+}
+
+export interface RecentSubmission {
+  kind: string
+  id: number
+  review_id: string
+  project_slug: string
+  title: string
+  dept: string
+  work_order: string
+  decision: string
+  collected_at: string | null
+  collected_by: string
+  created_at: string
+}
+
+export interface ProjectOverviewPayload {
+  project: {
+    slug: string
+    name: string
+    milestone: string
+    board_updated_at: string
+  }
+  counts: {
+    total_reviews: number
+    reviews_waiting: number
+    pow_wow: number
+    quick_decisions: number
+    needs_you: number
+  }
+  pow_wow_reviews: ReviewSummary[]
+  pow_wow_decisions: DecisionItem[]
+  reviews_waiting: ReviewSummary[]
+  quick_decisions: DecisionItem[]
+  recent_submissions: RecentSubmission[]
+  departments: DeptOverviewCard[]
+}
+
+export interface BoardPayload {
+  project_slug: string
+  project_name: string
+  departments: DepartmentDef[]
+  board: {
+    milestone?: string
+    updated?: string
+    depts?: Record<string, DeptBoardData>
+    attention?: Array<Record<string, unknown>>
+  }
+  roadmap_html: string
+  board_updated_at: string
+  tickets: TicketItem[]
+}

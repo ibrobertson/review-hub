@@ -1,0 +1,1422 @@
+"""Review Hub — FastAPI + SQLite backend for multi-agent creative & engineering reviews."""
+from __future__ import annotations
+
+import asyncio
+import json
+import mimetypes
+import os
+import re
+import shutil
+import sqlite3
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+
+from db import (
+    DATA_DIR,
+    DEFAULT_DEPARTMENTS,
+    REDLINES_DIR,
+    UPLOADS_DIR,
+    ensure_project,
+    get_conn,
+    init_db,
+    utc_now,
+)
+from media_utils import classify_kind, composite_redline, inspect_media
+
+VERSION = os.environ.get("REVIEW_HUB_VERSION", "1.0.0")
+STATIC_DIR = Path(os.environ.get("REVIEW_HUB_STATIC", Path(__file__).resolve().parent.parent / "frontend" / "dist"))
+
+app = FastAPI(title="Review Hub", version=VERSION)
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+# Lightweight SSE broadcast subscribers
+_event_queues: set[asyncio.Queue[dict[str, Any]]] = set()
+
+
+def broadcast_event(event_type: str, payload: dict[str, Any]) -> None:
+    msg = {"type": event_type, "at": utc_now(), **payload}
+    for q in list(_event_queues):
+        try:
+            q.put_nowait(msg)
+        except asyncio.QueueFull:
+            pass
+
+
+@app.on_event("startup")
+def on_startup() -> None:
+    init_db()
+
+
+def slugify(s: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "-", s.lower()).strip("-") or "item"
+
+
+def safe_filename(name: str) -> str:
+    base = Path(name).name
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", base).strip("._")
+    return cleaned or "file"
+
+
+def infer_work_order(title: str, note: str = "") -> str:
+    m = re.search(r"\b(WO-\d+)\b", f"{title} {note}", re.I)
+    return m.group(1).upper() if m else ""
+
+
+def infer_thread_and_round(title: str, work_order: str, thread_key: str, round_label: str) -> tuple[str, str]:
+    tk = thread_key.strip()
+    rl = round_label.strip()
+    m_round = re.search(r"\bround[\s_-]*(\d+)\b", title, re.I)
+    if m_round and not rl:
+        rl = f"Round {m_round.group(1)}"
+    if not tk:
+        if work_order:
+            tk = work_order
+        elif m_round:
+            if re.search(r"pine|boulder|style[\s_-]*test", title, re.I):
+                tk = "style-test-pines-boulders"
+        elif re.search(r"\btrout\b", title, re.I):
+            tk = "trout-asset"
+        elif re.search(r"\bgrass\b", title, re.I):
+            tk = "grass-asset"
+    return tk, rl
+
+
+def format_timecode(sec: float | None) -> str:
+    if sec is None:
+        return "0:00.0"
+    m = int(sec // 60)
+    s = sec - m * 60
+    return f"{m}:{s:04.1f}"
+
+
+def serialize_media(row: sqlite3.Row) -> dict[str, Any]:
+    return {
+        "id": row["id"],
+        "review_id": row["review_id"],
+        "filename": row["filename"],
+        "kind": row["kind"],
+        "caption": row["caption"],
+        "sort_order": row["sort_order"],
+        "width": row["width"],
+        "height": row["height"],
+        "is_attachment": bool(row["is_attachment"]),
+        "url": f"/api/media/{row['id']}/content",
+        "thumb_url": f"/api/media/{row['id']}/thumb" if row["thumb_path"] else (
+            f"/api/media/{row['id']}/content" if row["kind"] == "image" else ""
+        ),
+        "text_url": f"/api/media/{row['id']}/text" if row["kind"] in ("markdown", "code") else "",
+    }
+
+
+def serialize_redline(row: sqlite3.Row) -> dict[str, Any]:
+    return {
+        "id": row["id"],
+        "review_id": row["review_id"],
+        "media_id": row["media_id"],
+        "media_filename": row["media_filename"],
+        "kind": row["kind"],
+        "timestamp_sec": row["timestamp_sec"],
+        "annotations": json.loads(row["annotations_json"] or "[]"),
+        "overall_comment": row["overall_comment"],
+        "image_url": f"/api/redlines/{row['id']}/image" if row["rendered_path"] else "",
+        "collected_at": row["collected_at"],
+        "collected_by": row["collected_by"],
+        "created_at": row["created_at"],
+    }
+
+
+def serialize_feedback(row: sqlite3.Row) -> dict[str, Any]:
+    return {
+        "id": row["id"],
+        "review_id": row["review_id"],
+        "answers": json.loads(row["answers_json"] or "[]"),
+        "general_comment": row["general_comment"],
+        "decision": row["decision"],
+        "collected_at": row["collected_at"],
+        "collected_by": row["collected_by"],
+        "created_at": row["created_at"],
+    }
+
+
+def serialize_decision(row: sqlite3.Row) -> dict[str, Any]:
+    return {
+        "id": row["id"],
+        "project_slug": row["project_slug"],
+        "item_key": row["item_key"],
+        "kind": row["kind"],
+        "ref_id": row["ref_id"],
+        "title": row["title"],
+        "why": row["why"],
+        "review_id": row["review_id"],
+        "options": json.loads(row["options_json"] or "[]"),
+        "proposal_index": row["proposal_index"],
+        "status": row["status"],
+        "answer": row["answer"],
+        "comment": row["comment"],
+        "collected_at": row["collected_at"],
+        "collected_by": row["collected_by"],
+        "created_at": row["created_at"],
+        "updated_at": row["updated_at"],
+    }
+
+
+def serialize_ticket(row: sqlite3.Row) -> dict[str, Any]:
+    return dict(row)
+
+
+def serialize_review_summary(conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]:
+    media = conn.execute(
+        "SELECT * FROM media_items WHERE review_id = ? ORDER BY is_attachment ASC, sort_order ASC, id ASC",
+        (row["id"],),
+    ).fetchall()
+    primary = [m for m in media if not m["is_attachment"]]
+    thumb_item = next((m for m in primary if m["kind"] in ("image", "video")), primary[0] if primary else None)
+    thumb_url = ""
+    thumb_kind = ""
+    if thumb_item:
+        thumb_kind = thumb_item["kind"]
+        if thumb_item["thumb_path"]:
+            thumb_url = f"/api/media/{thumb_item['id']}/thumb"
+        elif thumb_item["kind"] == "image":
+            thumb_url = f"/api/media/{thumb_item['id']}/content"
+        elif thumb_item["kind"] == "video":
+            thumb_url = f"/api/media/{thumb_item['id']}/content"
+
+    redline_count = conn.execute(
+        "SELECT COUNT(*) FROM redlines WHERE review_id = ?", (row["id"],)
+    ).fetchone()[0]
+    latest_fb = conn.execute(
+        "SELECT * FROM feedback_entries WHERE review_id = ? ORDER BY created_at DESC, id DESC LIMIT 1",
+        (row["id"],),
+    ).fetchone()
+    questions = json.loads(row["questions_json"] or "[]")
+    kinds = sorted({m["kind"] for m in primary})
+    thread_count = 1
+    if row["thread_key"]:
+        thread_count = conn.execute(
+            "SELECT COUNT(*) FROM reviews WHERE project_slug = ? AND thread_key = ?",
+            (row["project_slug"], row["thread_key"]),
+        ).fetchone()[0]
+
+    return {
+        "id": row["id"],
+        "project_slug": row["project_slug"],
+        "thread_key": row["thread_key"],
+        "round_label": row["round_label"],
+        "thread_count": thread_count,
+        "title": row["title"],
+        "dept": row["dept"],
+        "agent": row["agent"],
+        "work_order": row["work_order"],
+        "note": row["note"],
+        "status": row["status"],
+        "questions": questions,
+        "question_count": len(questions),
+        "media_count": len(primary),
+        "attachment_count": len(media) - len(primary),
+        "media_kinds": kinds,
+        "thumb_url": thumb_url,
+        "thumb_kind": thumb_kind,
+        "redline_count": redline_count,
+        "latest_feedback": serialize_feedback(latest_fb) if latest_fb else None,
+        "created_at": row["created_at"],
+        "updated_at": row["updated_at"],
+    }
+
+
+def render_answers_markdown(review: sqlite3.Row, fb: sqlite3.Row) -> str:
+    answers = json.loads(fb["answers_json"] or "[]")
+    filed = fb["created_at"].replace("T", " ").replace("Z", "")[:16]
+    lines = [
+        "---",
+        f"answers: {review['id']}",
+        f"title: {review['title']}",
+        f"dept: {review['dept']}",
+        f"decision: {fb['decision']}",
+        f"filed: {filed}",
+        "---",
+        "",
+    ]
+    for i, a in enumerate(answers, 1):
+        q_text = a.get("question") or f"Question {i}"
+        lines.append(f"## {i}. {q_text}")
+        if a.get("pow_wow"):
+            lines.append("Answer: POW WOW")
+        else:
+            ans = a.get("answer", "")
+            suffix = " (the proposal)" if a.get("is_proposal") else ""
+            lines.append(f"Answer: {ans}{suffix}")
+        if a.get("comment"):
+            lines.append(f"Comment: {a['comment']}")
+        lines.append("")
+    if fb["general_comment"]:
+        lines.append("## Anything else")
+        lines.append(fb["general_comment"])
+        lines.append("")
+    return "\n".join(lines)
+
+
+def render_ticket_markdown(tk: sqlite3.Row) -> str:
+    filed = tk["created_at"].replace("T", " ").replace("Z", "")[:16]
+    return (
+        f"---\n"
+        f"ticket: {tk['id']}\n"
+        f"title: {tk['title']}\n"
+        f"type: {tk['type']}\n"
+        f"area: {tk['area']}\n"
+        f"priority: {tk['priority']}\n"
+        f"milestone: {tk['milestone']}\n"
+        f"review: {tk['review_id']}\n"
+        f"media: {tk['media_filename']}\n"
+        f"filed: {filed}\n"
+        f"---\n\n"
+        f"{tk['details']}\n"
+    )
+
+
+def render_video_comments_markdown(review_id: str, media_filename: str, redline: sqlite3.Row) -> str:
+    anns = json.loads(redline["annotations_json"] or "[]")
+    lines = [f"# Video comments: {media_filename}", "", f"Review: {review_id}", ""]
+    for c in anns:
+        t = c.get("t", redline["timestamp_sec"])
+        s = c.get("s") or c.get("text") or ""
+        if s:
+            lines.append(f"- **{format_timecode(t)}** {s}")
+    if redline["overall_comment"]:
+        lines.extend(["", "## Overall", "", redline["overall_comment"]])
+    lines.append("")
+    return "\n".join(lines)
+
+
+# ---- Pydantic schemas ----
+
+class ProjectUpsert(BaseModel):
+    slug: str
+    name: str
+    description: str = ""
+    departments: list[dict[str, Any]] | None = None
+
+
+class QuestionIn(BaseModel):
+    q: str
+    options: list[str] = Field(default_factory=list)
+    proposal: int = -1
+
+
+class ReviewUpdate(BaseModel):
+    status: str | None = None
+    title: str | None = None
+    dept: str | None = None
+    agent: str | None = None
+    work_order: str | None = None
+    thread_key: str | None = None
+    round_label: str | None = None
+    note: str | None = None
+
+
+class AnswerItem(BaseModel):
+    q_index: int
+    question: str = ""
+    answer: str = ""
+    is_proposal: bool = False
+    pow_wow: bool = False
+    comment: str = ""
+
+
+class FeedbackIn(BaseModel):
+    answers: list[AnswerItem] = Field(default_factory=list)
+    general_comment: str = ""
+    decision: str = "answered"  # approved | changes_requested | answered | pow_wow
+
+
+class RedlineIn(BaseModel):
+    media_id: int | None = None
+    media_filename: str = ""
+    kind: str = "image_redline"  # image_redline | video_frame_redline | video_comments
+    timestamp_sec: float | None = None
+    annotations: list[dict[str, Any]] = Field(default_factory=list)
+    overall_comment: str = ""
+    frame_data_url: str | None = None
+
+
+class DecisionAnswerIn(BaseModel):
+    answer: str = ""
+    comment: str = ""
+    pow_wow: bool = False
+    resolve: bool = False
+
+
+class TicketCreate(BaseModel):
+    project_slug: str
+    title: str
+    type: str = "task"
+    area: str = "unsure"
+    priority: str = "soon"
+    milestone: str = "producer decides"
+    details: str = ""
+    review_id: str = ""
+    media_filename: str = ""
+
+
+class TicketUpdate(BaseModel):
+    status: str | None = None
+    filed_as: str | None = None
+    priority: str | None = None
+    area: str | None = None
+    milestone: str | None = None
+
+
+class BoardPublishIn(BaseModel):
+    name: str | None = None
+    departments: list[dict[str, Any]] | None = None
+    board: dict[str, Any]
+    roadmap_html: str = ""
+    filed_tickets: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class InboxAckIn(BaseModel):
+    feedback_ids: list[int] = Field(default_factory=list)
+    redline_ids: list[int] = Field(default_factory=list)
+    decision_ids: list[int] = Field(default_factory=list)
+    ticket_ids: list[str] = Field(default_factory=list)
+    collected_by: str = "producer"
+
+
+# ---- Routes ----
+
+@app.get("/api/health")
+def health() -> dict[str, Any]:
+    return {"status": "ok", "version": VERSION, "time": utc_now()}
+
+
+@app.get("/api/events")
+async def sse_events(request: Request) -> StreamingResponse:
+    q: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=64)
+    _event_queues.add(q)
+
+    async def gen():
+        try:
+            yield f"data: {json.dumps({'type': 'connected', 'at': utc_now()})}\n\n"
+            while True:
+                if await request.is_disconnected():
+                    break
+                try:
+                    item = await asyncio.wait_for(q.get(), timeout=25)
+                    yield f"data: {json.dumps(item)}\n\n"
+                except asyncio.TimeoutError:
+                    yield ": keepalive\n\n"
+        finally:
+            _event_queues.discard(q)
+
+    return StreamingResponse(gen(), media_type="text/event-stream")
+
+
+@app.get("/api/projects")
+def list_projects() -> dict[str, Any]:
+    with get_conn() as conn:
+        rows = conn.execute("SELECT * FROM projects ORDER BY created_at DESC").fetchall()
+        out = []
+        for p in rows:
+            slug = p["slug"]
+            total_reviews = conn.execute(
+                "SELECT COUNT(*) FROM reviews WHERE project_slug = ?", (slug,)
+            ).fetchone()[0]
+            needs_reviews = conn.execute(
+                "SELECT COUNT(*) FROM reviews WHERE project_slug = ? AND status = 'needs_review'",
+                (slug,),
+            ).fetchone()[0]
+            pow_reviews = conn.execute(
+                "SELECT COUNT(*) FROM reviews WHERE project_slug = ? AND status = 'pow_wow'",
+                (slug,),
+            ).fetchone()[0]
+            pending_decisions = conn.execute(
+                "SELECT COUNT(*) FROM decisions WHERE project_slug = ? AND status IN ('pending', 'pow_wow')",
+                (slug,),
+            ).fetchone()[0]
+            latest = conn.execute(
+                "SELECT MAX(created_at) FROM reviews WHERE project_slug = ?", (slug,)
+            ).fetchone()[0] or p["created_at"]
+            board = json.loads(p["board_json"] or "{}")
+            out.append({
+                "slug": slug,
+                "name": p["name"],
+                "description": p["description"],
+                "departments": json.loads(p["departments_json"] or "[]"),
+                "milestone": board.get("milestone", ""),
+                "board_updated_at": p["board_updated_at"],
+                "review_count": total_reviews,
+                "needs_review_count": needs_reviews,
+                "pow_wow_count": pow_reviews,
+                "pending_decisions_count": pending_decisions,
+                "needs_you_count": needs_reviews + pending_decisions,
+                "latest_activity": latest,
+            })
+        out.sort(key=lambda x: x["latest_activity"], reverse=True)
+        return {"projects": out}
+
+
+@app.post("/api/projects")
+def upsert_project(body: ProjectUpsert) -> dict[str, Any]:
+    slug = slugify(body.slug)
+    with get_conn() as conn:
+        row = ensure_project(conn, slug, body.name, body.departments)
+        if body.description:
+            conn.execute("UPDATE projects SET description = ? WHERE slug = ?", (body.description, slug))
+        return {"slug": row["slug"], "name": body.name or row["name"]}
+
+
+@app.get("/api/projects/{slug}/overview")
+def project_overview(slug: str) -> dict[str, Any]:
+    with get_conn() as conn:
+        if slug == "all":
+            review_rows = conn.execute("SELECT * FROM reviews ORDER BY created_at DESC").fetchall()
+            decision_rows = conn.execute("SELECT * FROM decisions ORDER BY created_at DESC").fetchall()
+            depts = DEFAULT_DEPARTMENTS
+            board: dict[str, Any] = {}
+            project_meta = {"slug": "all", "name": "All Projects", "milestone": "", "board_updated_at": ""}
+        else:
+            p = conn.execute("SELECT * FROM projects WHERE slug = ?", (slug,)).fetchone()
+            if not p:
+                raise HTTPException(404, f"Project '{slug}' not found")
+            review_rows = conn.execute(
+                "SELECT * FROM reviews WHERE project_slug = ? ORDER BY created_at DESC", (slug,)
+            ).fetchall()
+            decision_rows = conn.execute(
+                "SELECT * FROM decisions WHERE project_slug = ? ORDER BY created_at DESC", (slug,)
+            ).fetchall()
+            depts = json.loads(p["departments_json"] or "[]")
+            board = json.loads(p["board_json"] or "{}")
+            project_meta = {
+                "slug": p["slug"],
+                "name": p["name"],
+                "milestone": board.get("milestone", ""),
+                "board_updated_at": p["board_updated_at"],
+            }
+
+        summaries = [serialize_review_summary(conn, r) for r in review_rows]
+        decisions = [serialize_decision(d) for d in decision_rows]
+
+        # Build Needs-You sections cleanly
+        reviews_waiting = [r for r in summaries if r["status"] == "needs_review"]
+        pow_wow_reviews = [r for r in summaries if r["status"] == "pow_wow"]
+        pow_wow_decisions = [d for d in decisions if d["status"] == "pow_wow" or (d["kind"] == "pow_wow" and d["status"] == "pending")]
+        quick_decisions = [
+            d for d in decisions
+            if d["status"] == "pending" and d["kind"] != "pow_wow"
+        ]
+
+        # Recently submitted feedback & decisions (to show Waiting for agent vs Picked up)
+        recent_fb_rows = conn.execute(
+            """SELECT f.*, r.title AS review_title, r.dept AS review_dept, r.work_order, r.project_slug
+               FROM feedback_entries f
+               JOIN reviews r ON r.id = f.review_id
+               WHERE (? = 'all' OR r.project_slug = ?)
+               ORDER BY f.created_at DESC LIMIT 20""",
+            (slug, slug),
+        ).fetchall()
+        recent_submissions = [
+            {
+                "kind": "review_feedback",
+                "id": f["id"],
+                "review_id": f["review_id"],
+                "project_slug": f["project_slug"],
+                "title": f["review_title"],
+                "dept": f["review_dept"],
+                "work_order": f["work_order"],
+                "decision": f["decision"],
+                "collected_at": f["collected_at"],
+                "collected_by": f["collected_by"],
+                "created_at": f["created_at"],
+            }
+            for f in recent_fb_rows
+        ]
+        for d in decisions:
+            if d["status"] in ("answered", "resolved"):
+                recent_submissions.append({
+                    "kind": f"decision:{d['kind']}",
+                    "id": d["id"],
+                    "review_id": d["review_id"],
+                    "project_slug": d["project_slug"],
+                    "title": f"{d['ref_id']}: {d['title']}" if d["ref_id"] else d["title"],
+                    "dept": "",
+                    "work_order": d["ref_id"],
+                    "decision": d["answer"] or d["status"],
+                    "collected_at": d["collected_at"],
+                    "collected_by": d["collected_by"],
+                    "created_at": d["updated_at"],
+                })
+        recent_submissions.sort(key=lambda x: x["created_at"], reverse=True)
+
+        # Department stats combining live reviews + board.py backlog snapshot
+        board_depts = board.get("depts", {})
+        dept_cards = []
+        seen_ids = set()
+        for d in depts:
+            did = d["id"]
+            seen_ids.add(did)
+            mine = [r for r in summaries if r["dept"] == did]
+            bd = board_depts.get(did, {})
+            dept_cards.append({
+                "id": did,
+                "name": d["name"],
+                "agents": d.get("agents", []),
+                "review_count": len(mine),
+                "waiting_reviews": sum(1 for r in mine if r["status"] == "needs_review"),
+                "pow_wow_reviews": sum(1 for r in mine if r["status"] == "pow_wow"),
+                "approved_reviews": sum(1 for r in mine if r["status"] == "approved"),
+                "latest_time": mine[0]["created_at"] if mine else "",
+                "thumb_url": mine[0]["thumb_url"] if mine else "",
+                "board": bd,
+            })
+        # Include any extra depts present in reviews
+        for did in sorted({r["dept"] for r in summaries} - seen_ids):
+            mine = [r for r in summaries if r["dept"] == did]
+            dept_cards.append({
+                "id": did,
+                "name": did.replace("-", " ").title(),
+                "agents": [],
+                "review_count": len(mine),
+                "waiting_reviews": sum(1 for r in mine if r["status"] == "needs_review"),
+                "pow_wow_reviews": sum(1 for r in mine if r["status"] == "pow_wow"),
+                "approved_reviews": sum(1 for r in mine if r["status"] == "approved"),
+                "latest_time": mine[0]["created_at"] if mine else "",
+                "thumb_url": mine[0]["thumb_url"] if mine else "",
+                "board": board_depts.get(did, {}),
+            })
+
+        return {
+            "project": project_meta,
+            "counts": {
+                "total_reviews": len(summaries),
+                "reviews_waiting": len(reviews_waiting),
+                "pow_wow": len(pow_wow_reviews) + len(pow_wow_decisions),
+                "quick_decisions": len(quick_decisions),
+                "needs_you": len(reviews_waiting) + len(quick_decisions) + len(pow_wow_decisions),
+            },
+            "pow_wow_reviews": pow_wow_reviews,
+            "pow_wow_decisions": pow_wow_decisions,
+            "reviews_waiting": reviews_waiting,
+            "quick_decisions": quick_decisions,
+            "recent_submissions": recent_submissions[:20],
+            "departments": dept_cards,
+        }
+
+
+@app.get("/api/reviews")
+def list_reviews(
+    project: str = Query("all"),
+    dept: str = Query(""),
+    status: str = Query(""),
+    agent: str = Query(""),
+    q: str = Query(""),
+    thread_key: str = Query(""),
+) -> dict[str, Any]:
+    with get_conn() as conn:
+        clauses = []
+        params: list[Any] = []
+        if project and project != "all":
+            clauses.append("project_slug = ?")
+            params.append(project)
+        if dept:
+            clauses.append("dept = ?")
+            params.append(dept)
+        if status:
+            clauses.append("status = ?")
+            params.append(status)
+        if agent:
+            clauses.append("agent = ?")
+            params.append(agent)
+        if thread_key:
+            clauses.append("thread_key = ?")
+            params.append(thread_key)
+        where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+        rows = conn.execute(
+            f"SELECT * FROM reviews {where} ORDER BY created_at DESC, id DESC", params
+        ).fetchall()
+        items = [serialize_review_summary(conn, r) for r in rows]
+        if q.strip():
+            needle = q.strip().lower()
+            items = [
+                it for it in items
+                if needle in f"{it['title']} {it['id']} {it['work_order']} {it['dept']} {it['agent']} {it['note']} {it['thread_key']}".lower()
+            ]
+        return {"reviews": items, "total": len(items)}
+
+
+@app.post("/api/reviews")
+async def create_review(
+    metadata: str = Form(...),
+    files: list[UploadFile] = File(default=[]),
+    attachments: list[UploadFile] = File(default=[]),
+) -> dict[str, Any]:
+    """Create a review request (multipart: JSON metadata + primary files + extra attachments)."""
+    try:
+        meta = json.loads(metadata)
+    except ValueError as exc:
+        raise HTTPException(400, f"Invalid metadata JSON: {exc}") from exc
+
+    proj_name = str(meta.get("project") or meta.get("game") or "default").strip()
+    proj_slug = slugify(str(meta.get("project_slug") or proj_name))
+    title = str(meta.get("title") or meta.get("topic") or "").strip()
+    if not title:
+        raise HTTPException(400, "metadata.title (or topic) is required")
+
+    dept = str(meta.get("dept") or "general").strip().lower()
+    agent = str(meta.get("agent") or "").strip()
+    note = str(meta.get("note") or "").strip()
+    work_order = str(meta.get("work_order") or "").strip() or infer_work_order(title, note)
+    thread_key, round_label = infer_thread_and_round(
+        title, work_order, str(meta.get("thread_key") or ""), str(meta.get("round_label") or "")
+    )
+    status = str(meta.get("status") or "needs_review").strip()
+    questions = meta.get("questions") or []
+    captions: dict[str, str] = meta.get("captions") or {}
+    supersede_previous = bool(meta.get("supersede_previous", False))
+    created_at = str(meta.get("created_at") or utc_now())
+
+    review_id = str(meta.get("id") or "").strip()
+    if not review_id:
+        stamp = datetime.now().strftime("%Y-%m-%d-%H%M")
+        review_id = f"{stamp}-{slugify(title)[:64]}"
+
+    with get_conn() as conn:
+        ensure_project(conn, proj_slug, proj_name, meta.get("departments"))
+        # Avoid ID collision on rapid submissions in the same minute
+        base_id = review_id
+        n = 2
+        while conn.execute("SELECT 1 FROM reviews WHERE id = ?", (review_id,)).fetchone():
+            review_id = f"{base_id}-{n}"
+            n += 1
+
+        if supersede_previous and thread_key:
+            conn.execute(
+                """UPDATE reviews SET status = 'superseded', updated_at = ?
+                   WHERE project_slug = ? AND thread_key = ? AND status IN ('needs_review', 'changes_requested')""",
+                (utc_now(), proj_slug, thread_key),
+            )
+
+        conn.execute(
+            """INSERT INTO reviews
+               (id, project_slug, thread_key, round_label, title, dept, agent, work_order, note, status, questions_json, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                review_id,
+                proj_slug,
+                thread_key,
+                round_label,
+                title,
+                dept,
+                agent,
+                work_order,
+                note,
+                status,
+                json.dumps(questions),
+                created_at,
+                created_at,
+            ),
+        )
+
+        review_dir = UPLOADS_DIR / proj_slug / review_id
+        review_dir.mkdir(parents=True, exist_ok=True)
+        thumbs_dir = review_dir / "_thumbs"
+
+        sort_idx = 0
+        for is_att, upload_list in ((0, files), (1, attachments)):
+            sub = "files" if is_att else ""
+            for up in upload_list:
+                orig_name = up.filename or f"file_{sort_idx}"
+                fname = safe_filename(orig_name)
+                dest_dir = (review_dir / sub) if sub else review_dir
+                dest_dir.mkdir(parents=True, exist_ok=True)
+                dest = dest_dir / fname
+                # Avoid duplicate names inside same folder
+                k = 2
+                while dest.exists():
+                    dest = dest_dir / f"{Path(fname).stem}_{k}{Path(fname).suffix}"
+                    k += 1
+                data = await up.read()
+                dest.write_bytes(data)
+
+                rel_path = str(dest.relative_to(DATA_DIR))
+                kind = classify_kind(dest.name)
+                thumb_rel = ""
+                thumb_candidate = thumbs_dir / f"{dest.stem}.jpg"
+                w, h, tpath = inspect_media(dest, kind, thumb_candidate if kind in ("image", "video") else None)
+                if tpath:
+                    thumb_rel = str(Path(tpath).relative_to(DATA_DIR))
+
+                cap = captions.get(orig_name) or captions.get(dest.name) or ("Attached file" if is_att else dest.name)
+                conn.execute(
+                    """INSERT INTO media_items
+                       (review_id, filename, rel_path, kind, caption, sort_order, width, height, thumb_path, is_attachment)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (review_id, dest.name, rel_path, kind, cap, sort_idx, w, h, thumb_rel, is_att),
+                )
+                sort_idx += 1
+
+        row = conn.execute("SELECT * FROM reviews WHERE id = ?", (review_id,)).fetchone()
+        summary = serialize_review_summary(conn, row)
+
+    broadcast_event("review_created", {"project_slug": proj_slug, "review_id": review_id, "title": title})
+    return {"review": summary, "url": f"/?project={proj_slug}&review={review_id}"}
+
+
+@app.get("/api/reviews/{review_id}")
+def get_review(review_id: str) -> dict[str, Any]:
+    with get_conn() as conn:
+        row = conn.execute("SELECT * FROM reviews WHERE id = ?", (review_id,)).fetchone()
+        if not row:
+            raise HTTPException(404, "Review not found")
+
+        media_rows = conn.execute(
+            "SELECT * FROM media_items WHERE review_id = ? ORDER BY is_attachment ASC, sort_order ASC, id ASC",
+            (review_id,),
+        ).fetchall()
+        feedback_rows = conn.execute(
+            "SELECT * FROM feedback_entries WHERE review_id = ? ORDER BY created_at DESC, id DESC",
+            (review_id,),
+        ).fetchall()
+        redline_rows = conn.execute(
+            "SELECT * FROM redlines WHERE review_id = ? ORDER BY created_at DESC, id DESC",
+            (review_id,),
+        ).fetchall()
+        ticket_rows = conn.execute(
+            "SELECT * FROM tickets WHERE review_id = ? ORDER BY created_at DESC",
+            (review_id,),
+        ).fetchall()
+
+        # Sibling rounds in the same thread
+        siblings = []
+        if row["thread_key"]:
+            sib_rows = conn.execute(
+                """SELECT id, title, round_label, status, created_at FROM reviews
+                   WHERE project_slug = ? AND thread_key = ?
+                   ORDER BY created_at DESC, id DESC""",
+                (row["project_slug"], row["thread_key"]),
+            ).fetchall()
+            siblings = [dict(s) for s in sib_rows]
+
+        # Older / Newer within same department
+        dept_ids = [
+            r["id"]
+            for r in conn.execute(
+                "SELECT id FROM reviews WHERE project_slug = ? AND dept = ? ORDER BY created_at DESC, id DESC",
+                (row["project_slug"], row["dept"]),
+            ).fetchall()
+        ]
+        idx = dept_ids.index(review_id) if review_id in dept_ids else -1
+        newer_id = dept_ids[idx - 1] if idx > 0 else None
+        older_id = dept_ids[idx + 1] if 0 <= idx < len(dept_ids) - 1 else None
+
+        media_list = [serialize_media(m) for m in media_rows]
+        return {
+            "review": {
+                "id": row["id"],
+                "project_slug": row["project_slug"],
+                "thread_key": row["thread_key"],
+                "round_label": row["round_label"],
+                "title": row["title"],
+                "dept": row["dept"],
+                "agent": row["agent"],
+                "work_order": row["work_order"],
+                "note": row["note"],
+                "status": row["status"],
+                "questions": json.loads(row["questions_json"] or "[]"),
+                "created_at": row["created_at"],
+                "updated_at": row["updated_at"],
+            },
+            "media": [m for m in media_list if not m["is_attachment"]],
+            "attachments": [m for m in media_list if m["is_attachment"]],
+            "feedback_history": [serialize_feedback(f) for f in feedback_rows],
+            "redlines": [serialize_redline(rl) for rl in redline_rows],
+            "tickets": [serialize_ticket(t) for t in ticket_rows],
+            "thread_rounds": siblings,
+            "nav": {
+                "older_id": older_id,
+                "newer_id": newer_id,
+                "position": len(dept_ids) - idx if idx >= 0 else 1,
+                "total_in_dept": len(dept_ids),
+            },
+        }
+
+
+@app.patch("/api/reviews/{review_id}")
+def update_review(review_id: str, body: ReviewUpdate) -> dict[str, Any]:
+    with get_conn() as conn:
+        row = conn.execute("SELECT * FROM reviews WHERE id = ?", (review_id,)).fetchone()
+        if not row:
+            raise HTTPException(404, "Review not found")
+        updates = body.model_dump(exclude_none=True)
+        if updates:
+            updates["updated_at"] = utc_now()
+            cols = ", ".join(f"{k} = ?" for k in updates)
+            conn.execute(f"UPDATE reviews SET {cols} WHERE id = ?", (*updates.values(), review_id))
+        updated = conn.execute("SELECT * FROM reviews WHERE id = ?", (review_id,)).fetchone()
+        return {"review": serialize_review_summary(conn, updated)}
+
+
+@app.delete("/api/reviews/{review_id}")
+def delete_review(review_id: str) -> dict[str, Any]:
+    with get_conn() as conn:
+        row = conn.execute("SELECT * FROM reviews WHERE id = ?", (review_id,)).fetchone()
+        if not row:
+            raise HTTPException(404, "Review not found")
+        conn.execute("DELETE FROM reviews WHERE id = ?", (review_id,))
+        up_dir = UPLOADS_DIR / row["project_slug"] / review_id
+        if up_dir.exists():
+            shutil.rmtree(up_dir, ignore_errors=True)
+        rl_dir = REDLINES_DIR / row["project_slug"] / review_id
+        if rl_dir.exists():
+            shutil.rmtree(rl_dir, ignore_errors=True)
+    return {"deleted": review_id}
+
+
+@app.post("/api/reviews/{review_id}/feedback")
+def submit_feedback(review_id: str, body: FeedbackIn) -> dict[str, Any]:
+    with get_conn() as conn:
+        row = conn.execute("SELECT * FROM reviews WHERE id = ?", (review_id,)).fetchone()
+        if not row:
+            raise HTTPException(404, "Review not found")
+        now = utc_now()
+        answers_dicts = [a.model_dump() for a in body.answers]
+        has_pow_wow = any(a.get("pow_wow") for a in answers_dicts)
+        decision = body.decision
+        if has_pow_wow and decision == "answered":
+            decision = "pow_wow"
+
+        cur = conn.execute(
+            """INSERT INTO feedback_entries (review_id, answers_json, general_comment, decision, created_at)
+               VALUES (?, ?, ?, ?, ?)""",
+            (review_id, json.dumps(answers_dicts), body.general_comment.strip(), decision, now),
+        )
+        fb_id = cur.lastrowid
+
+        new_status = {
+            "approved": "approved",
+            "changes_requested": "changes_requested",
+            "pow_wow": "pow_wow",
+            "answered": "answered",
+        }.get(decision, "answered")
+        if has_pow_wow:
+            new_status = "pow_wow"
+
+        conn.execute(
+            "UPDATE reviews SET status = ?, updated_at = ? WHERE id = ?",
+            (new_status, now, review_id),
+        )
+        # If there's a linked 'review' decision item, mark it answered too
+        conn.execute(
+            """UPDATE decisions SET status = ?, updated_at = ?
+               WHERE project_slug = ? AND review_id = ? AND kind = 'review' AND status = 'pending'""",
+            ("pow_wow" if has_pow_wow else "answered", now, row["project_slug"], review_id),
+        )
+        fb_row = conn.execute("SELECT * FROM feedback_entries WHERE id = ?", (fb_id,)).fetchone()
+
+    broadcast_event("feedback_submitted", {"project_slug": row["project_slug"], "review_id": review_id, "decision": decision})
+    return {"feedback": serialize_feedback(fb_row), "review_status": new_status}
+
+
+@app.post("/api/reviews/{review_id}/redlines")
+def create_redline(review_id: str, body: RedlineIn) -> dict[str, Any]:
+    with get_conn() as conn:
+        row = conn.execute("SELECT * FROM reviews WHERE id = ?", (review_id,)).fetchone()
+        if not row:
+            raise HTTPException(404, "Review not found")
+
+        media_row = None
+        if body.media_id is not None:
+            media_row = conn.execute(
+                "SELECT * FROM media_items WHERE id = ? AND review_id = ?",
+                (body.media_id, review_id),
+            ).fetchone()
+        media_filename = body.media_filename or (media_row["filename"] if media_row else "image")
+        base_path = (DATA_DIR / media_row["rel_path"]) if media_row else None
+
+        now = utc_now()
+        cur = conn.execute(
+            """INSERT INTO redlines
+               (review_id, media_id, media_filename, kind, timestamp_sec, annotations_json, overall_comment, rendered_path, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, '', ?)""",
+            (
+                review_id,
+                media_row["id"] if media_row else None,
+                media_filename,
+                body.kind,
+                body.timestamp_sec,
+                json.dumps(body.annotations),
+                body.overall_comment.strip(),
+                now,
+            ),
+        )
+        rl_id = cur.lastrowid
+
+        rendered_rel = ""
+        if body.kind in ("image_redline", "video_frame_redline"):
+            out_dir = REDLINES_DIR / row["project_slug"] / review_id
+            stem = safe_filename(Path(media_filename).stem)
+            out_path = out_dir / f"redline_{rl_id}_{stem}.png"
+            composite_redline(
+                base_image_path=base_path if body.kind == "image_redline" else None,
+                frame_data_url=body.frame_data_url,
+                annotations=body.annotations,
+                overall_comment=body.overall_comment,
+                out_path=out_path,
+                timestamp_sec=body.timestamp_sec,
+            )
+            rendered_rel = str(out_path.relative_to(DATA_DIR))
+            conn.execute("UPDATE redlines SET rendered_path = ? WHERE id = ?", (rendered_rel, rl_id))
+
+        rl_row = conn.execute("SELECT * FROM redlines WHERE id = ?", (rl_id,)).fetchone()
+
+    broadcast_event("redline_created", {"project_slug": row["project_slug"], "review_id": review_id, "redline_id": rl_id})
+    return {"redline": serialize_redline(rl_row)}
+
+
+@app.delete("/api/reviews/{review_id}/redlines/{redline_id}")
+def delete_redline(review_id: str, redline_id: int) -> dict[str, Any]:
+    with get_conn() as conn:
+        row = conn.execute(
+            "SELECT * FROM redlines WHERE id = ? AND review_id = ?", (redline_id, review_id)
+        ).fetchone()
+        if not row:
+            raise HTTPException(404, "Redline not found")
+        if row["rendered_path"]:
+            p = DATA_DIR / row["rendered_path"]
+            p.unlink(missing_ok=True)
+        conn.execute("DELETE FROM redlines WHERE id = ?", (redline_id,))
+    return {"deleted": redline_id}
+
+
+@app.get("/api/media/{media_id}/content")
+def serve_media(media_id: int) -> FileResponse:
+    with get_conn() as conn:
+        row = conn.execute("SELECT * FROM media_items WHERE id = ?", (media_id,)).fetchone()
+        if not row:
+            raise HTTPException(404, "Media not found")
+        path = DATA_DIR / row["rel_path"]
+        if not path.exists():
+            raise HTTPException(404, "Media file missing on disk")
+        mime, _ = mimetypes.guess_type(str(path))
+        return FileResponse(path, media_type=mime or "application/octet-stream", filename=row["filename"])
+
+
+@app.get("/api/media/{media_id}/thumb")
+def serve_media_thumb(media_id: int) -> FileResponse:
+    with get_conn() as conn:
+        row = conn.execute("SELECT * FROM media_items WHERE id = ?", (media_id,)).fetchone()
+        if not row:
+            raise HTTPException(404, "Media not found")
+        rel = row["thumb_path"] or row["rel_path"]
+        path = DATA_DIR / rel
+        if not path.exists():
+            raise HTTPException(404, "Thumbnail missing")
+        return FileResponse(path)
+
+
+@app.get("/api/media/{media_id}/text")
+def serve_media_text(media_id: int) -> dict[str, Any]:
+    with get_conn() as conn:
+        row = conn.execute("SELECT * FROM media_items WHERE id = ?", (media_id,)).fetchone()
+        if not row:
+            raise HTTPException(404, "Media not found")
+        path = DATA_DIR / row["rel_path"]
+        if not path.exists():
+            raise HTTPException(404, "File missing")
+        raw = path.read_bytes()
+        truncated = len(raw) > 200_000
+        text = raw[:200_000].decode("utf-8", errors="replace")
+        return {"filename": row["filename"], "kind": row["kind"], "text": text, "truncated": truncated}
+
+
+@app.get("/api/redlines/{redline_id}/image")
+def serve_redline_image(redline_id: int) -> FileResponse:
+    with get_conn() as conn:
+        row = conn.execute("SELECT * FROM redlines WHERE id = ?", (redline_id,)).fetchone()
+        if not row or not row["rendered_path"]:
+            raise HTTPException(404, "Redline image not found")
+        path = DATA_DIR / row["rendered_path"]
+        if not path.exists():
+            raise HTTPException(404, "Redline PNG missing")
+        return FileResponse(path, media_type="image/png")
+
+
+@app.post("/api/decisions/{decision_id}/answer")
+def answer_decision(decision_id: int, body: DecisionAnswerIn) -> dict[str, Any]:
+    with get_conn() as conn:
+        row = conn.execute("SELECT * FROM decisions WHERE id = ?", (decision_id,)).fetchone()
+        if not row:
+            raise HTTPException(404, "Decision not found")
+        now = utc_now()
+        if body.resolve:
+            new_status = "resolved"
+            ans = body.answer or row["answer"] or "Resolved"
+        elif body.pow_wow:
+            new_status = "pow_wow"
+            ans = "POW WOW"
+        else:
+            new_status = "answered"
+            ans = body.answer.strip()
+        conn.execute(
+            """UPDATE decisions
+               SET status = ?, answer = ?, comment = ?, collected_at = NULL, collected_by = '', updated_at = ?
+               WHERE id = ?""",
+            (new_status, ans, body.comment.strip(), now, decision_id),
+        )
+        updated = conn.execute("SELECT * FROM decisions WHERE id = ?", (decision_id,)).fetchone()
+    broadcast_event("decision_answered", {"project_slug": row["project_slug"], "decision_id": decision_id})
+    return {"decision": serialize_decision(updated)}
+
+
+@app.get("/api/projects/{slug}/board")
+def get_board(slug: str) -> dict[str, Any]:
+    with get_conn() as conn:
+        if slug == "all":
+            p = conn.execute("SELECT * FROM projects ORDER BY created_at DESC LIMIT 1").fetchone()
+            if not p:
+                return {"board": {}, "roadmap_html": "", "departments": DEFAULT_DEPARTMENTS, "tickets": []}
+            slug = p["slug"]
+        p = conn.execute("SELECT * FROM projects WHERE slug = ?", (slug,)).fetchone()
+        if not p:
+            raise HTTPException(404, f"Project '{slug}' not found")
+        tks = conn.execute(
+            "SELECT * FROM tickets WHERE project_slug = ? ORDER BY created_at DESC", (slug,)
+        ).fetchall()
+        return {
+            "project_slug": p["slug"],
+            "project_name": p["name"],
+            "departments": json.loads(p["departments_json"] or "[]"),
+            "board": json.loads(p["board_json"] or "{}"),
+            "roadmap_html": p["roadmap_html"],
+            "board_updated_at": p["board_updated_at"],
+            "tickets": [serialize_ticket(t) for t in tks],
+        }
+
+
+@app.post("/api/projects/{slug}/board")
+def publish_board(slug: str, body: BoardPublishIn) -> dict[str, Any]:
+    slug = slugify(slug)
+    now = utc_now()
+    with get_conn() as conn:
+        ensure_project(conn, slug, body.name, body.departments)
+        conn.execute(
+            "UPDATE projects SET board_json = ?, roadmap_html = ?, board_updated_at = ? WHERE slug = ?",
+            (json.dumps(body.board), body.roadmap_html, now, slug),
+        )
+
+        # Sync board attention items into `decisions` table cleanly per unique question
+        incoming_keys: set[str] = set()
+        for item in body.board.get("attention", []):
+            kind = str(item.get("kind") or "decision").replace(" ", "_")
+            ref_id = str(item.get("id") or "")
+            title = str(item.get("title") or "")
+            review_id = str(item.get("review") or "")
+
+            # If this attention item is a review that already exists with questions in `reviews`,
+            # ensure its review status reflects waiting only if not already answered on the hub.
+            if kind == "review" and review_id:
+                rev = conn.execute("SELECT status, questions_json FROM reviews WHERE id = ?", (review_id,)).fetchone()
+                if rev and len(json.loads(rev["questions_json"] or "[]")) > 0:
+                    continue
+
+            item_key = f"{kind}:{ref_id}:{slugify(title)[:60]}"
+            incoming_keys.add(item_key)
+            existing = conn.execute(
+                "SELECT * FROM decisions WHERE project_slug = ? AND item_key = ?",
+                (slug, item_key),
+            ).fetchone()
+            if existing:
+                # Preserve human's uncollected answer so board republish never clobbers it!
+                if existing["status"] in ("answered", "resolved") and not existing["collected_at"]:
+                    continue
+                conn.execute(
+                    """UPDATE decisions SET why = ?, review_id = ?, options_json = ?, proposal_index = ?, updated_at = ?
+                       WHERE id = ?""",
+                    (
+                        str(item.get("why") or ""),
+                        review_id,
+                        json.dumps(item.get("options") or []),
+                        int(item.get("proposal", -1)),
+                        now,
+                        existing["id"],
+                    ),
+                )
+            else:
+                init_status = "pow_wow" if kind == "pow_wow" else "pending"
+                conn.execute(
+                    """INSERT INTO decisions
+                       (project_slug, item_key, kind, ref_id, title, why, review_id, options_json, proposal_index, status, created_at, updated_at)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (
+                        slug,
+                        item_key,
+                        kind,
+                        ref_id,
+                        title,
+                        str(item.get("why") or ""),
+                        review_id,
+                        json.dumps(item.get("options") or []),
+                        int(item.get("proposal", -1)),
+                        init_status,
+                        now,
+                        now,
+                    ),
+                )
+
+        # Mark previously pending decisions that the board no longer flags as resolved
+        all_pending = conn.execute(
+            "SELECT id, item_key FROM decisions WHERE project_slug = ? AND status = 'pending'",
+            (slug,),
+        ).fetchall()
+        for row in all_pending:
+            if row["item_key"] not in incoming_keys:
+                conn.execute("UPDATE decisions SET status = 'resolved', updated_at = ? WHERE id = ?", (now, row["id"]))
+
+        # Sync filed tickets from the repo if provided
+        for ft in body.filed_tickets:
+            tid = str(ft.get("ticket") or "").strip()
+            if not tid:
+                continue
+            filed_as = str(ft.get("filed_as") or "")
+            existing_tk = conn.execute("SELECT id FROM tickets WHERE id = ?", (tid,)).fetchone()
+            if existing_tk:
+                conn.execute(
+                    "UPDATE tickets SET status = 'filed', filed_as = ? WHERE id = ?",
+                    (filed_as, tid),
+                )
+            else:
+                conn.execute(
+                    """INSERT INTO tickets
+                       (id, project_slug, title, type, area, priority, milestone, details, review_id, status, filed_as, collected_at, created_at)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'filed', ?, ?, ?)""",
+                    (
+                        tid,
+                        slug,
+                        str(ft.get("title") or tid),
+                        str(ft.get("type") or "task"),
+                        str(ft.get("area") or "unsure"),
+                        str(ft.get("priority") or "soon"),
+                        str(ft.get("milestone") or ""),
+                        str(ft.get("body") or ""),
+                        str(ft.get("review") or ""),
+                        filed_as,
+                        now,
+                        str(ft.get("filed") or now),
+                    ),
+                )
+
+    broadcast_event("board_updated", {"project_slug": slug})
+    return {"ok": True, "project_slug": slug, "updated_at": now}
+
+
+@app.get("/api/tickets")
+def list_tickets(project: str = Query("all"), status: str = Query("")) -> dict[str, Any]:
+    with get_conn() as conn:
+        clauses, params = [], []
+        if project and project != "all":
+            clauses.append("project_slug = ?")
+            params.append(project)
+        if status:
+            clauses.append("status = ?")
+            params.append(status)
+        where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+        rows = conn.execute(f"SELECT * FROM tickets {where} ORDER BY created_at DESC", params).fetchall()
+        return {"tickets": [serialize_ticket(r) for r in rows]}
+
+
+@app.post("/api/tickets")
+def create_ticket(body: TicketCreate) -> dict[str, Any]:
+    slug = slugify(body.project_slug)
+    now = utc_now()
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    tid = f"T-{stamp}"
+    with get_conn() as conn:
+        ensure_project(conn, slug)
+        k = 2
+        while conn.execute("SELECT 1 FROM tickets WHERE id = ?", (tid,)).fetchone():
+            tid = f"T-{stamp}-{k}"
+            k += 1
+        conn.execute(
+            """INSERT INTO tickets
+               (id, project_slug, title, type, area, priority, milestone, details, review_id, media_filename, status, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'inbox', ?)""",
+            (
+                tid,
+                slug,
+                body.title.strip(),
+                body.type,
+                body.area,
+                body.priority,
+                body.milestone,
+                body.details.strip(),
+                body.review_id,
+                body.media_filename,
+                now,
+            ),
+        )
+        row = conn.execute("SELECT * FROM tickets WHERE id = ?", (tid,)).fetchone()
+    broadcast_event("ticket_created", {"project_slug": slug, "ticket_id": tid})
+    return {"ticket": serialize_ticket(row)}
+
+
+@app.patch("/api/tickets/{ticket_id}")
+def update_ticket(ticket_id: str, body: TicketUpdate) -> dict[str, Any]:
+    with get_conn() as conn:
+        row = conn.execute("SELECT * FROM tickets WHERE id = ?", (ticket_id,)).fetchone()
+        if not row:
+            raise HTTPException(404, "Ticket not found")
+        updates = body.model_dump(exclude_none=True)
+        if updates:
+            cols = ", ".join(f"{k} = ?" for k in updates)
+            conn.execute(f"UPDATE tickets SET {cols} WHERE id = ?", (*updates.values(), ticket_id))
+        updated = conn.execute("SELECT * FROM tickets WHERE id = ?", (ticket_id,)).fetchone()
+        return {"ticket": serialize_ticket(updated)}
+
+
+@app.get("/api/inbox")
+def get_inbox(
+    project: str = Query("all"),
+    include_collected: bool = Query(False),
+) -> dict[str, Any]:
+    """Structured inbox for agents/producers: all uncollected feedback, redlines, decisions, tickets."""
+    with get_conn() as conn:
+        col_clause = "" if include_collected else "AND f.collected_at IS NULL"
+        fb_rows = conn.execute(
+            f"""SELECT f.*, r.project_slug, r.title AS review_title, r.dept, r.work_order
+                FROM feedback_entries f
+                JOIN reviews r ON r.id = f.review_id
+                WHERE (? = 'all' OR r.project_slug = ?) {col_clause}
+                ORDER BY f.created_at ASC""",
+            (project, project),
+        ).fetchall()
+        feedback_items = []
+        for f in fb_rows:
+            rev = conn.execute("SELECT * FROM reviews WHERE id = ?", (f["review_id"],)).fetchone()
+            item = serialize_feedback(f)
+            item["project_slug"] = f["project_slug"]
+            item["review_title"] = f["review_title"]
+            item["dept"] = f["dept"]
+            item["work_order"] = f["work_order"]
+            item["markdown"] = render_answers_markdown(rev, f)
+            item["suggested_filename"] = f"answers_{f['review_id']}.md"
+            feedback_items.append(item)
+
+        rl_clause = "" if include_collected else "AND rl.collected_at IS NULL"
+        rl_rows = conn.execute(
+            f"""SELECT rl.*, r.project_slug, r.title AS review_title
+                FROM redlines rl
+                JOIN reviews r ON r.id = rl.review_id
+                WHERE (? = 'all' OR r.project_slug = ?) {rl_clause}
+                ORDER BY rl.created_at ASC""",
+            (project, project),
+        ).fetchall()
+        redline_items = []
+        for rl in rl_rows:
+            item = serialize_redline(rl)
+            item["project_slug"] = rl["project_slug"]
+            item["review_title"] = rl["review_title"]
+            stem = safe_filename(Path(rl["media_filename"] or "image").stem)
+            if rl["kind"] == "video_comments":
+                item["markdown"] = render_video_comments_markdown(rl["review_id"], rl["media_filename"], rl)
+                item["suggested_filename"] = f"redline_{rl['review_id']}__{stem}.md"
+            else:
+                suffix = f"_t{int(rl['timestamp_sec'])}s" if rl["timestamp_sec"] is not None else ""
+                item["suggested_filename"] = f"redline_{rl['review_id']}__{stem}{suffix}_r{rl['id']}.png"
+            redline_items.append(item)
+
+        dec_clause = "" if include_collected else "AND collected_at IS NULL"
+        dec_rows = conn.execute(
+            f"""SELECT * FROM decisions
+                WHERE (? = 'all' OR project_slug = ?)
+                  AND status IN ('answered', 'pow_wow', 'resolved')
+                  AND (answer != '' OR comment != '')
+                  {dec_clause}
+                ORDER BY updated_at ASC""",
+            (project, project),
+        ).fetchall()
+        decision_items = [serialize_decision(d) for d in dec_rows]
+
+        tk_clause = "" if include_collected else "AND collected_at IS NULL AND status = 'inbox'"
+        tk_rows = conn.execute(
+            f"""SELECT * FROM tickets
+                WHERE (? = 'all' OR project_slug = ?) {tk_clause}
+                ORDER BY created_at ASC""",
+            (project, project),
+        ).fetchall()
+        ticket_items = []
+        for t in tk_rows:
+            item = serialize_ticket(t)
+            item["markdown"] = render_ticket_markdown(t)
+            item["suggested_filename"] = f"ticket_{t['id'].replace('T-', '')}_{slugify(t['title'])[:40]}.md"
+            ticket_items.append(item)
+
+        return {
+            "project": project,
+            "counts": {
+                "feedback": len(feedback_items),
+                "redlines": len(redline_items),
+                "decisions": len(decision_items),
+                "tickets": len(ticket_items),
+                "total": len(feedback_items) + len(redline_items) + len(decision_items) + len(ticket_items),
+            },
+            "feedback": feedback_items,
+            "redlines": redline_items,
+            "decisions": decision_items,
+            "tickets": ticket_items,
+        }
+
+
+@app.post("/api/inbox/ack")
+def ack_inbox(body: InboxAckIn) -> dict[str, Any]:
+    now = utc_now()
+    with get_conn() as conn:
+        for fid in body.feedback_ids:
+            conn.execute(
+                "UPDATE feedback_entries SET collected_at = ?, collected_by = ? WHERE id = ?",
+                (now, body.collected_by, fid),
+            )
+        for rid in body.redline_ids:
+            conn.execute(
+                "UPDATE redlines SET collected_at = ?, collected_by = ? WHERE id = ?",
+                (now, body.collected_by, rid),
+            )
+        for did in body.decision_ids:
+            conn.execute(
+                "UPDATE decisions SET collected_at = ?, collected_by = ? WHERE id = ?",
+                (now, body.collected_by, did),
+            )
+        for tid in body.ticket_ids:
+            conn.execute(
+                "UPDATE tickets SET collected_at = ?, collected_by = ?, status = CASE WHEN status = 'inbox' THEN 'collected' ELSE status END WHERE id = ?",
+                (now, body.collected_by, tid),
+            )
+    broadcast_event("inbox_acked", {"collected_by": body.collected_by})
+    return {"ok": True, "collected_at": now}
+
+
+# ---- Serve built React SPA ----
+
+if STATIC_DIR.is_dir():
+    assets_dir = STATIC_DIR / "assets"
+    if assets_dir.is_dir():
+        app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="assets")
+
+    @app.get("/{full_path:path}")
+    def spa_fallback(full_path: str) -> FileResponse:
+        if full_path.startswith("api/"):
+            raise HTTPException(404, "API endpoint not found")
+        candidate = STATIC_DIR / full_path
+        if full_path and candidate.is_file():
+            return FileResponse(candidate)
+        return FileResponse(STATIC_DIR / "index.html")

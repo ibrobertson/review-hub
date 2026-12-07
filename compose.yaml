@@ -1,0 +1,18 @@
+# Multi-agent Creative & Engineering Review Hub (FastAPI + SQLite + React).
+# Port 8085 stays on the home network and Tailscale: never forward it on the router.
+services:
+  review-hub:
+    image: review-hub:1.0.0
+    build:
+      context: .
+      args:
+        VERSION: 1.0.0
+    container_name: review-hub
+    restart: unless-stopped
+    environment:
+      - TZ=America/Denver
+      - REVIEW_HUB_VERSION=1.0.0
+    ports:
+      - 8085:8085
+    volumes:
+      - /srv/docker/review-hub/data:/data
