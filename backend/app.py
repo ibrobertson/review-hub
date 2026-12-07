@@ -249,6 +249,15 @@ def render_answers_markdown(review: sqlite3.Row, fb: sqlite3.Row) -> str:
         "---",
         "",
     ]
+    if not answers:
+        label = {
+            "approved": "Approved (Looks good)",
+            "changes_requested": "Changes needed",
+            "pow_wow": "POW WOW",
+        }.get(fb["decision"], fb["decision"])
+        lines.append("## Overall decision")
+        lines.append(f"Answer: {label}")
+        lines.append("")
     for i, a in enumerate(answers, 1):
         q_text = a.get("question") or f"Question {i}"
         lines.append(f"## {i}. {q_text}")
@@ -1114,6 +1123,30 @@ def publish_board(slug: str, body: BoardPublishIn) -> dict[str, Any]:
             "UPDATE projects SET board_json = ?, roadmap_html = ?, board_updated_at = ? WHERE slug = ?",
             (json.dumps(body.board), body.roadmap_html, now, slug),
         )
+
+        # Reconcile linked review statuses against the authoritative studio board:
+        # if a work order moved out of 'waiting on user' (e.g., ready/in progress/done after chat/Pow Wow),
+        # clear its linked review from Needs You / Pow Wow unless there is fresh uncollected human feedback.
+        waiting_review_ids = {
+            str(item.get("review") or "")
+            for item in body.board.get("attention", [])
+            if item.get("review")
+        }
+        for rid in body.board.get("resolved_reviews", []):
+            if not rid or rid in waiting_review_ids:
+                continue
+            rev = conn.execute("SELECT status FROM reviews WHERE id = ? AND project_slug = ?", (rid, slug)).fetchone()
+            if not rev or rev["status"] not in ("needs_review", "pow_wow", "changes_requested"):
+                continue
+            uncollected = conn.execute(
+                "SELECT 1 FROM feedback_entries WHERE review_id = ? AND collected_at IS NULL LIMIT 1",
+                (rid,),
+            ).fetchone()
+            if not uncollected:
+                conn.execute(
+                    "UPDATE reviews SET status = 'approved', updated_at = ? WHERE id = ?",
+                    (now, rid),
+                )
 
         # Sync board attention items into `decisions` table cleanly per unique question
         incoming_keys: set[str] = set()

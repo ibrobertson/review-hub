@@ -168,7 +168,11 @@ export default function App() {
     const p = new URLSearchParams(window.location.search).get('project')
     return p || ''
   })
-  const [view, setView] = useState<ViewId>('needs')
+  const [view, setView] = useState<ViewId>(() => {
+    const v = new URLSearchParams(window.location.search).get('view')
+    if (v === 'reviews' || v === 'board' || v === 'tickets' || v === 'needs') return v
+    return 'needs'
+  })
   const [selectedReviewId, setSelectedReviewId] = useState<string | null>(() =>
     new URLSearchParams(window.location.search).get('review'),
   )
@@ -180,7 +184,7 @@ export default function App() {
 
   const [search, setSearch] = useState('')
   const [statusFilter, setStatusFilter] = useState('all')
-  const [deptFilter, setDeptFilter] = useState('')
+  const [deptFilter, setDeptFilter] = useState(() => new URLSearchParams(window.location.search).get('dept') || '')
   const [agentFilter, setAgentFilter] = useState('')
   const [groupedByThread, setGroupedByThread] = useState(true)
   const [showRecent, setShowRecent] = useState(true)
@@ -197,10 +201,15 @@ export default function App() {
   useEffect(() => {
     const qs = new URLSearchParams()
     if (projectSlug) qs.set('project', projectSlug)
-    if (selectedReviewId) qs.set('review', selectedReviewId)
+    if (selectedReviewId) {
+      qs.set('review', selectedReviewId)
+    } else {
+      if (view !== 'needs') qs.set('view', view)
+      if (view === 'reviews' && deptFilter) qs.set('dept', deptFilter)
+    }
     const nextUrl = qs.toString() ? `/?${qs.toString()}` : '/'
     window.history.replaceState(null, '', nextUrl)
-  }, [projectSlug, selectedReviewId])
+  }, [projectSlug, selectedReviewId, view, deptFilter])
 
   const loadProjects = useCallback(async () => {
     const res = await api.getProjects()
