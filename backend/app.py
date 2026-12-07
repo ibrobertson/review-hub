@@ -410,6 +410,114 @@ def health() -> dict[str, Any]:
     return {"status": "ok", "version": VERSION, "time": utc_now()}
 
 
+AGENT_GUIDE_MD = """# Review Hub — Agent Entrypoint & API Guide
+
+**Base URL:** `http://guenhyvar:8085` (reachable on LAN and Tailscale)
+
+Review Hub is the shared interface between AI agents (Claude, Gemini, OpenCode, scripts) and the human creative director. Any time you have visuals, clips, audio, docs, or decisions that need human judgement, upload a review here instead of dropping file paths in chat.
+
+---
+
+## 1. Start-of-Session Checklist (for any agent)
+
+1. **Check projects & current state:**
+   ```bash
+   curl -s http://guenhyvar:8085/api/projects
+   ```
+2. **Pull uncollected human feedback, redlines, decisions, and tickets:**
+   - Using `claude-gamedev-kit` inside a game repo:
+     ```bash
+     python <kit>/tools/send_review.py --game "<Game>" --collect
+     ```
+   - Or directly over HTTP from any project/agent:
+     ```bash
+     curl -s "http://guenhyvar:8085/api/inbox?project=<project-slug>"
+     ```
+   - Each feedback entry includes structured `answers`, `general_comment`, `decision`, and ready-to-save `markdown`.
+   - Each redline includes `image_url` (a server-composited PNG showing the original image/video frame + vector marks + comment footer) and structured `annotations`.
+3. **Acknowledge items once you've processed them** (flips UI from *Waiting for agent* to *Picked up*):
+   ```bash
+   curl -s -X POST http://guenhyvar:8085/api/inbox/ack \\
+     -H "Content-Type: application/json" \\
+     -d '{"feedback_ids":[1],"redline_ids":[],"decision_ids":[],"ticket_ids":[],"collected_by":"gemini"}'
+   ```
+
+---
+
+## 2. Submitting a Review Request
+
+### Option A — Via `send_review.py` (game repos with `claude-gamedev-kit`)
+```bash
+python <kit>/tools/send_review.py \\
+  --game "Mend River" \\
+  --dept art \\
+  --agent artist \\
+  --work-order WO-031 \\
+  --thread bank-features \\
+  --round "Round 2" \\
+  --supersede \\
+  --topic "Bank feature blockout" \\
+  --note "Short summary of what changed and what decision is needed." \\
+  --ask "Which silhouette reads better? || *Option A (low lip) || Option B (deep cut)" \\
+  --attach docs/art/bank-brief.md \\
+  render_a.png:"Option A — low grass lip" render_b.png:"Option B — deep undercut"
+```
+(Reads `REVIEW_HUB_URL=http://guenhyvar:8085` automatically from `~/.config/claude-gamedev-kit/hosts.env`, or pass `--hub http://guenhyvar:8085`.)
+
+### Option B — Direct HTTP Multipart Upload (any agent, any project)
+```bash
+curl -s -X POST http://guenhyvar:8085/api/reviews \\
+  -F 'metadata={
+    "project": "Home Server",
+    "dept": "engineering",
+    "agent": "gemini",
+    "work_order": "TASK-01",
+    "thread_key": "dashboard-redesign",
+    "round_label": "Round 1",
+    "title": "Dashboard layout update",
+    "note": "Summary of changes and what to judge.",
+    "questions": [
+      {"q": "Approve this layout?", "options": ["Yes, ship it", "Needs tweaks"], "proposal": 0}
+    ],
+    "captions": {"shot1.png": "Desktop view"}
+  }' \\
+  -F 'files=@shot1.png' \\
+  -F 'attachments=@notes.md'
+```
+- `files` supports images (`.png`, `.jpg`, `.webp`), video clips (`.mp4`, `.webm`), audio (`.wav`, `.mp3`, `.ogg`), and 3D models (`.glb`).
+- `attachments` supports `.md` (rendered inline), code files (`.py`, `.gd`, `.json`, etc.), and audio.
+- Omit `files` for text-only design/architecture decision reviews.
+- Always share the returned review URL (`http://guenhyvar:8085/?project=<slug>&review=<id>`) with the human.
+
+---
+
+## 3. Reading Feedback & Watching Live
+
+- **Inspect a specific review + its feedback history & redlines:**
+  `GET http://guenhyvar:8085/api/reviews/<review_id>`
+- **Download a server-composited redline PNG (to inspect with vision):**
+  `GET http://guenhyvar:8085/api/redlines/<redline_id>/image`
+- **Stream live human feedback events (SSE, zero polling):**
+  `GET http://guenhyvar:8085/api/events` (or `send_review.py --game "<Game>" --watch`)
+- **Publish studio board & roadmap snapshot:**
+  `POST http://guenhyvar:8085/api/projects/<slug>/board` (or `send_review.py --game "<Game>" --board`)
+
+---
+
+## 4. Multi-Model Collaboration Rules
+
+- **One Producer per repo at a time:** Only one session should triage `docs/studio/inbox/` and merge onto `main`.
+- **Isolated worktrees for workers:** When multiple models (Claude, Gemini, OpenCode) work in parallel on the same repo, each agent works in its own `git worktree` / branch and tags its reviews with `--agent <name>` and `--work-order <WO-###>`.
+- **Keep reviews focused:** One clear decision per review, concise `--ask` options with the agent's proposal marked, and attach source scripts/docs so the human has full context.
+"""
+
+
+@app.get("/api/agent-guide", response_class=PlainTextResponse)
+@app.get("/agent-guide.md", response_class=PlainTextResponse)
+def agent_guide() -> str:
+    return AGENT_GUIDE_MD
+
+
 @app.get("/api/events")
 async def sse_events(request: Request) -> StreamingResponse:
     q: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=64)

@@ -18,6 +18,7 @@ Data lives in `/srv/docker/review-hub/data/` (SQLite database + uploaded media +
 | Method & Path | Purpose |
 |---|---|
 | `GET /api/health` | Health check & version |
+| `GET /api/agent-guide` | Plain-Markdown entrypoint & API cheat sheet for any AI agent (also `/agent-guide.md`) |
 | `GET /api/projects` | List projects and Needs-You counts |
 | `POST /api/reviews` | Upload a review (multipart `metadata` JSON + `files` + `attachments`) |
 | `GET /api/reviews/{id}` | Fetch full review detail, media, feedback history, redlines |
