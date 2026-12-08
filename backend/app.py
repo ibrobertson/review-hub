@@ -59,6 +59,14 @@ def on_startup() -> None:
     init_db()
 
 
+def norm_review_id(s: Any) -> str:
+    """Board files name reviews as `reviews/<folder>/`; the hub's id is the bare folder."""
+    s = str(s or "").strip().strip("`").strip()
+    if s.startswith("reviews/"):
+        s = s[len("reviews/"):]
+    return s.strip("/")
+
+
 def slugify(s: str) -> str:
     return re.sub(r"[^a-z0-9]+", "-", s.lower()).strip("-") or "item"
 
@@ -1236,11 +1244,11 @@ def publish_board(slug: str, body: BoardPublishIn) -> dict[str, Any]:
         # if a work order moved out of 'waiting on user' (e.g., ready/in progress/done after chat/Pow Wow),
         # clear its linked review from Needs You / Pow Wow unless there is fresh uncollected human feedback.
         waiting_review_ids = {
-            str(item.get("review") or "")
+            norm_review_id(item.get("review"))
             for item in body.board.get("attention", [])
             if item.get("review")
         }
-        for rid in body.board.get("resolved_reviews", []):
+        for rid in map(norm_review_id, body.board.get("resolved_reviews", [])):
             if not rid or rid in waiting_review_ids:
                 continue
             rev = conn.execute("SELECT status FROM reviews WHERE id = ? AND project_slug = ?", (rid, slug)).fetchone()
@@ -1262,7 +1270,7 @@ def publish_board(slug: str, body: BoardPublishIn) -> dict[str, Any]:
             kind = str(item.get("kind") or "decision").replace(" ", "_")
             ref_id = str(item.get("id") or "")
             title = str(item.get("title") or "")
-            review_id = str(item.get("review") or "")
+            review_id = norm_review_id(item.get("review"))
 
             # If this attention item is a review that already exists with questions in `reviews`,
             # ensure its review status reflects waiting only if not already answered on the hub.
@@ -1315,14 +1323,34 @@ def publish_board(slug: str, body: BoardPublishIn) -> dict[str, Any]:
                     ),
                 )
 
-        # Mark previously pending decisions that the board no longer flags as resolved
-        all_pending = conn.execute(
-            "SELECT id, item_key FROM decisions WHERE project_slug = ? AND status = 'pending'",
+        # Mark previously pending decisions that the board no longer flags as resolved.
+        # Pow Wows too, once the producer has collected them (a Pow Wow the human just
+        # ticked and nobody has collected yet stays until it is picked up).
+        all_open = conn.execute(
+            """SELECT id, item_key, kind, status, review_id, collected_at FROM decisions
+               WHERE project_slug = ? AND status IN ('pending', 'pow_wow')""",
             (slug,),
         ).fetchall()
-        for row in all_pending:
-            if row["item_key"] not in incoming_keys:
-                conn.execute("UPDATE decisions SET status = 'resolved', updated_at = ? WHERE id = ?", (now, row["id"]))
+        for row in all_open:
+            if row["item_key"] in incoming_keys:
+                continue
+            if row["status"] == "pow_wow":
+                rid = norm_review_id(row["review_id"])
+                if rid and rid in waiting_review_ids:
+                    continue
+                # Board-made Pow Wow items (kind 'pow_wow') are the board's own echo: gone from
+                # the board means discussed and filed. A Pow Wow the human ticked is resolved only
+                # once it has been picked up (the decision, or its review's feedback, collected).
+                if row["kind"] != "pow_wow" and not row["collected_at"]:
+                    if not rid:
+                        continue
+                    pending_fb = conn.execute(
+                        "SELECT 1 FROM feedback_entries WHERE review_id = ? AND collected_at IS NULL LIMIT 1",
+                        (rid,),
+                    ).fetchone()
+                    if pending_fb:
+                        continue
+            conn.execute("UPDATE decisions SET status = 'resolved', updated_at = ? WHERE id = ?", (now, row["id"]))
 
         # Sync filed tickets from the repo if provided
         for ft in body.filed_tickets:
