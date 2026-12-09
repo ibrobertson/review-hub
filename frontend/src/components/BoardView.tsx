@@ -5,12 +5,13 @@ import { api, formatRelativeTime, statusPillClass } from '../api'
 
 interface BoardViewProps {
   projectSlug: string
+  refreshKey?: number
   onOpenDept: (deptId: string) => void
   onOpenReview: (reviewId: string) => void
   onNewTicket: () => void
 }
 
-export function BoardView({ projectSlug, onOpenDept, onOpenReview, onNewTicket }: BoardViewProps) {
+export function BoardView({ projectSlug, refreshKey = 0, onOpenDept, onOpenReview, onNewTicket }: BoardViewProps) {
   const [data, setData] = useState<BoardPayload | null>(null)
   const [loading, setLoading] = useState(true)
 
@@ -21,7 +22,7 @@ export function BoardView({ projectSlug, onOpenDept, onOpenReview, onNewTicket }
       .then(setData)
       .catch(() => setData(null))
       .finally(() => setLoading(false))
-  }, [projectSlug])
+  }, [projectSlug, refreshKey])
 
   if (loading) {
     return <p className="muted">Loading studio board…</p>
@@ -65,7 +66,8 @@ export function BoardView({ projectSlug, onOpenDept, onOpenReview, onNewTicket }
   )
   // Deduplicate work orders that appear under multiple departments
   const uniqueOrders = Array.from(new Map(allOrders.map((o) => [o.id, o])).values())
-  const statusOrder = ['waiting on user', 'in review', 'in progress', 'blocked', 'ready', 'proposed']
+  totals.waiting = uniqueOrders.filter((o) => o.status === 'waiting on user').length
+  const statusOrder = ['waiting on user', 'queued for agent', 'in review', 'in progress', 'blocked', 'ready', 'proposed']
   uniqueOrders.sort((a, b) => {
     const ai = statusOrder.indexOf(a.status)
     const bi = statusOrder.indexOf(b.status)
@@ -157,7 +159,7 @@ export function BoardView({ projectSlug, onOpenDept, onOpenReview, onNewTicket }
                 <td className="mono"><strong>{o.id}</strong></td>
                 <td>{o.title}</td>
                 <td>
-                  <span className={`pill ${o.status === 'waiting on user' ? 'red' : o.status === 'in progress' || o.status === 'in review' ? 'blue' : ''}`}>
+                  <span className={`pill ${o.status === 'waiting on user' ? 'red' : o.status === 'queued for agent' ? 'green' : o.status === 'in progress' || o.status === 'in review' ? 'blue' : ''}`}>
                     {o.status}
                   </span>
                 </td>

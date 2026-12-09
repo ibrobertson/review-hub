@@ -67,6 +67,99 @@ def norm_review_id(s: Any) -> str:
     return s.strip("/")
 
 
+
+def reconcile_board_with_live_hub(conn: sqlite3.Connection, slug: str, board: dict[str, Any]) -> dict[str, Any]:
+    """Overlay live Hub review/decision states onto the cached board_json snapshot.
+
+    As soon as the human submits feedback or answers a decision on the Hub, any matching
+    work order immediately stops showing as "waiting on user" (becoming "queued for agent")
+    and drops out of department/KPI waiting counts, even before the producer collects and
+    republishes --board.
+    """
+    if not board or not isinstance(board, dict):
+        return board
+
+    rev_rows = conn.execute(
+        "SELECT id, status, work_order FROM reviews WHERE project_slug = ?",
+        (slug,),
+    ).fetchall()
+    review_status_by_id: dict[str, str] = {r["id"]: r["status"] for r in rev_rows}
+    reviews_by_wo: dict[str, list[str]] = {}
+    for r in rev_rows:
+        wo = (r["work_order"] or "").strip()
+        if wo:
+            reviews_by_wo.setdefault(wo, []).append(r["status"])
+
+    dec_rows = conn.execute(
+        "SELECT ref_id, review_id, status FROM decisions WHERE project_slug = ?",
+        (slug,),
+    ).fetchall()
+    decisions_by_ref: dict[str, list[str]] = {}
+    decisions_by_review: dict[str, list[str]] = {}
+    for d in dec_rows:
+        ref = (d["ref_id"] or "").strip()
+        if ref:
+            decisions_by_ref.setdefault(ref, []).append(d["status"])
+        rid = norm_review_id(d["review_id"])
+        if rid:
+            decisions_by_review.setdefault(rid, []).append(d["status"])
+
+    def _order_answered_on_hub(order: dict[str, Any]) -> bool:
+        if order.get("status") != "waiting on user":
+            return False
+        rid = norm_review_id(order.get("review"))
+        if rid and rid in review_status_by_id:
+            return review_status_by_id[rid] not in ("needs_review", "pow_wow")
+        wo_id = str(order.get("id") or "").strip()
+        if wo_id and wo_id in reviews_by_wo:
+            statuses = reviews_by_wo[wo_id]
+            if statuses and all(s not in ("needs_review", "pow_wow") for s in statuses):
+                return True
+        if wo_id and wo_id in decisions_by_ref:
+            d_statuses = decisions_by_ref[wo_id]
+            if d_statuses and all(s not in ("pending", "pow_wow") for s in d_statuses):
+                return True
+        if rid and rid in decisions_by_review:
+            d_statuses = decisions_by_review[rid]
+            if d_statuses and all(s not in ("pending", "pow_wow") for s in d_statuses):
+                return True
+        return False
+
+    depts = board.get("depts")
+    if isinstance(depts, dict):
+        for bd in depts.values():
+            if not isinstance(bd, dict):
+                continue
+            orders = bd.get("orders")
+            if isinstance(orders, list):
+                for o in orders:
+                    if isinstance(o, dict) and _order_answered_on_hub(o):
+                        o["status"] = "queued for agent"
+                bd["waiting"] = sum(
+                    1 for o in orders if isinstance(o, dict) and o.get("status") == "waiting on user"
+                )
+
+    attention = board.get("attention")
+    if isinstance(attention, list):
+        filtered_att = []
+        for item in attention:
+            if not isinstance(item, dict):
+                filtered_att.append(item)
+                continue
+            rid = norm_review_id(item.get("review"))
+            ref_id = str(item.get("id") or "").strip()
+            if rid and rid in review_status_by_id and review_status_by_id[rid] not in ("needs_review", "pow_wow"):
+                continue
+            if ref_id and ref_id in decisions_by_ref:
+                d_statuses = decisions_by_ref[ref_id]
+                if d_statuses and all(s not in ("pending", "pow_wow") for s in d_statuses):
+                    continue
+            filtered_att.append(item)
+        board["attention"] = filtered_att
+
+    return board
+
+
 def slugify(s: str) -> str:
     return re.sub(r"[^a-z0-9]+", "-", s.lower()).strip("-") or "item"
 
@@ -622,7 +715,7 @@ def project_overview(slug: str) -> dict[str, Any]:
                 "SELECT * FROM decisions WHERE project_slug = ? ORDER BY created_at DESC", (slug,)
             ).fetchall()
             depts = json.loads(p["departments_json"] or "[]")
-            board = json.loads(p["board_json"] or "{}")
+            board = reconcile_board_with_live_hub(conn, slug, json.loads(p["board_json"] or "{}"))
             project_meta = {
                 "slug": p["slug"],
                 "name": p["name"],
@@ -1222,7 +1315,7 @@ def get_board(slug: str) -> dict[str, Any]:
             "project_slug": p["slug"],
             "project_name": p["name"],
             "departments": json.loads(p["departments_json"] or "[]"),
-            "board": json.loads(p["board_json"] or "{}"),
+            "board": reconcile_board_with_live_hub(conn, slug, json.loads(p["board_json"] or "{}")),
             "roadmap_html": p["roadmap_html"],
             "board_updated_at": p["board_updated_at"],
             "tickets": [serialize_ticket(t) for t in tks],

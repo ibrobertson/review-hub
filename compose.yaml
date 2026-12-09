@@ -2,16 +2,16 @@
 # Port 8085 stays on the home network and Tailscale: never forward it on the router.
 services:
   review-hub:
-    image: review-hub:1.0.3
+    image: review-hub:1.0.4
     build:
       context: .
       args:
-        VERSION: 1.0.3
+        VERSION: 1.0.4
     container_name: review-hub
     restart: unless-stopped
     environment:
       - TZ=America/Denver
-      - REVIEW_HUB_VERSION=1.0.3
+      - REVIEW_HUB_VERSION=1.0.4
     ports:
       - 8085:8085
     volumes:

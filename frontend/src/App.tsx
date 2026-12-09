@@ -188,6 +188,7 @@ export default function App() {
   const [agentFilter, setAgentFilter] = useState('')
   const [groupedByThread, setGroupedByThread] = useState(true)
   const [showRecent, setShowRecent] = useState(true)
+  const [boardRefreshKey, setBoardRefreshKey] = useState(0)
 
   const [ticketOpen, setTicketOpen] = useState(false)
   const [notice, setNotice] = useState('')
@@ -246,6 +247,7 @@ export default function App() {
         if (msg.type && msg.type !== 'connected') {
           loadProjects()
           if (projectSlug) loadWorkspace(projectSlug)
+          setBoardRefreshKey((n) => n + 1)
         }
       } catch {
         // ignore keepalives
@@ -891,6 +893,7 @@ export default function App() {
             {view === 'board' && projectSlug && (
               <BoardView
                 projectSlug={projectSlug}
+                refreshKey={boardRefreshKey}
                 onOpenDept={(depId) => {
                   setDeptFilter(depId)
                   setStatusFilter('all')
