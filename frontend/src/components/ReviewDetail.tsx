@@ -526,6 +526,17 @@ export function ReviewDetail({
     setWipePos(Math.round(pct))
   }
 
+  const docAttachments = useMemo(
+    () => (data?.attachments || []).filter((a) => a.kind === 'markdown' || a.kind === 'code'),
+    [data],
+  )
+  const activeDocAtt = docAttachments.find((a) => a.id === activeDocAttId) || docAttachments[0]
+  const activeDocLoaded = activeDocAtt ? attTexts[activeDocAtt.id] : undefined
+  const docHeadings = useMemo(
+    () => (activeDocAtt?.kind === 'markdown' && activeDocLoaded?.text ? extractMarkdownHeadings(activeDocLoaded.text) : []),
+    [activeDocAtt, activeDocLoaded],
+  )
+
   if (loading && !data) {
     return (
       <div className="content detail-content">
@@ -555,7 +566,6 @@ export function ReviewDetail({
   const audioMedia = media.filter((m) => m.kind === 'audio')
   const model3dMedia = media.filter((m) => m.kind === 'model3d')
   const otherMedia = media.filter((m) => !['image', 'video', 'audio', 'model3d'].includes(m.kind))
-  const docAttachments = attachments.filter((a) => a.kind === 'markdown' || a.kind === 'code')
   const isDocReviewMode = media.length === 0 && docAttachments.length > 0
   const latestFb = feedback_history[0]
 
@@ -571,12 +581,6 @@ export function ReviewDetail({
   const redlineCountFor = (mediaId: number) => redlines.filter((r) => r.media_id === mediaId).length
   const hasAnyProposal = review.questions.some((q) => q.proposal >= 0 && q.options[q.proposal])
   const prevRoundDetail = prevRound ? roundCache[prevRound.id] : null
-  const activeDocAtt = docAttachments.find((a) => a.id === activeDocAttId) || docAttachments[0]
-  const activeDocLoaded = activeDocAtt ? attTexts[activeDocAtt.id] : undefined
-  const docHeadings = useMemo(
-    () => (activeDocAtt?.kind === 'markdown' && activeDocLoaded?.text ? extractMarkdownHeadings(activeDocLoaded.text) : []),
-    [activeDocAtt, activeDocLoaded],
-  )
 
   return (
     <div className="content detail-content">
