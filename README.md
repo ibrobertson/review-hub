@@ -23,11 +23,13 @@ Data lives in `/srv/docker/review-hub/data/` (SQLite database + uploaded media +
 | `POST /api/reviews` | Upload a review (multipart `metadata` JSON + `files` + `attachments`) |
 | `GET /api/reviews/{id}` | Fetch full review detail, media, feedback history, redlines |
 | `POST /api/reviews/{id}/feedback` | Submit answers, Pow Wow flags, general note, decision |
-| `POST /api/reviews/{id}/redlines` | Save image/video-frame vector redline (server composites PNG) or video comments |
-| `POST /api/projects/{slug}/board` | Publish studio board JSON (`board.py`), roadmap HTML, and attention items. Also reconciles: a review whose work order left `waiting on user` stops being Needs you / Pow Wow, and Pow Wows the board no longer lists are marked resolved once collected (v1.0.3) |
-| `GET /api/inbox?project=<slug>` | Fetch all uncollected feedback, redlines, decisions, and tickets |
+| `POST /api/reviews/{id}/redlines` | Save image/video-frame/3D-snapshot vector redline (server composites PNG with color/size/circle support) or video/audio timestamp comments |
+| `PUT /api/reviews/{id}/redlines/{rid}` | Edit an existing redline and re-composite its PNG |
+| `POST /api/projects/{slug}/board` | Publish studio board JSON (`board.py`), roadmap HTML, and attention items. Also reconciles: a review whose work order left `waiting on user` stops being Needs you / Pow Wow, and Pow Wows the board no longer lists are marked resolved once collected |
+| `GET /api/inbox?project=<slug>` | Fetch all uncollected feedback (deduplicated per review), redlines, decisions, and tickets |
 | `POST /api/inbox/ack` | Mark collected inbox items as picked up by an agent |
-| `POST /api/tickets` | File a new ticket |
+| `POST /api/tickets` | File a new ticket (supports pasted screenshot `attachment_data_url` and `media_filename`) |
+| `PATCH /api/tickets/{id}` / `DELETE /api/tickets/{id}` | Edit ticket priority/status/details or delete a ticket |
 | `GET /api/events` | Server-Sent Events stream for live UI/agent updates |
 
 ## Legacy Migration

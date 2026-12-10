@@ -22,13 +22,14 @@ from db import (
     DATA_DIR,
     DEFAULT_DEPARTMENTS,
     REDLINES_DIR,
+    TICKETS_DIR,
     UPLOADS_DIR,
     ensure_project,
     get_conn,
     init_db,
     utc_now,
 )
-from media_utils import classify_kind, composite_redline, inspect_media
+from media_utils import classify_kind, composite_redline, inspect_media, save_data_url_image
 
 VERSION = os.environ.get("REVIEW_HUB_VERSION", "1.0.0")
 STATIC_DIR = Path(os.environ.get("REVIEW_HUB_STATIC", Path(__file__).resolve().parent.parent / "frontend" / "dist"))
@@ -222,6 +223,8 @@ def serialize_media(row: sqlite3.Row) -> dict[str, Any]:
 
 
 def serialize_redline(row: sqlite3.Row) -> dict[str, Any]:
+    d = dict(row)
+    base_frame_path = d.get("base_frame_path") or ""
     return {
         "id": row["id"],
         "review_id": row["review_id"],
@@ -232,6 +235,7 @@ def serialize_redline(row: sqlite3.Row) -> dict[str, Any]:
         "annotations": json.loads(row["annotations_json"] or "[]"),
         "overall_comment": row["overall_comment"],
         "image_url": f"/api/redlines/{row['id']}/image" if row["rendered_path"] else "",
+        "base_frame_url": f"/api/redlines/{row['id']}/frame" if base_frame_path else "",
         "collected_at": row["collected_at"],
         "collected_by": row["collected_by"],
         "created_at": row["created_at"],
@@ -274,7 +278,10 @@ def serialize_decision(row: sqlite3.Row) -> dict[str, Any]:
 
 
 def serialize_ticket(row: sqlite3.Row) -> dict[str, Any]:
-    return dict(row)
+    d = dict(row)
+    att = d.get("attachment_path") or ""
+    d["attachment_url"] = f"/api/tickets/{row['id']}/attachment" if att else ""
+    return d
 
 
 def serialize_review_summary(conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]:
@@ -380,6 +387,8 @@ def render_answers_markdown(review: sqlite3.Row, fb: sqlite3.Row) -> str:
 
 def render_ticket_markdown(tk: sqlite3.Row) -> str:
     filed = tk["created_at"].replace("T", " ").replace("Z", "")[:16]
+    d = dict(tk)
+    att_line = f"attachment: /api/tickets/{tk['id']}/attachment\n" if d.get("attachment_path") else ""
     return (
         f"---\n"
         f"ticket: {tk['id']}\n"
@@ -390,6 +399,7 @@ def render_ticket_markdown(tk: sqlite3.Row) -> str:
         f"milestone: {tk['milestone']}\n"
         f"review: {tk['review_id']}\n"
         f"media: {tk['media_filename']}\n"
+        f"{att_line}"
         f"filed: {filed}\n"
         f"---\n\n"
         f"{tk['details']}\n"
@@ -398,7 +408,8 @@ def render_ticket_markdown(tk: sqlite3.Row) -> str:
 
 def render_video_comments_markdown(review_id: str, media_filename: str, redline: sqlite3.Row) -> str:
     anns = json.loads(redline["annotations_json"] or "[]")
-    lines = [f"# Video comments: {media_filename}", "", f"Review: {review_id}", ""]
+    heading = "Audio comments" if redline["kind"] == "audio_comments" else "Video comments"
+    lines = [f"# {heading}: {media_filename}", "", f"Review: {review_id}", ""]
     for c in anns:
         t = c.get("t", redline["timestamp_sec"])
         s = c.get("s") or c.get("text") or ""
@@ -454,10 +465,17 @@ class FeedbackIn(BaseModel):
 class RedlineIn(BaseModel):
     media_id: int | None = None
     media_filename: str = ""
-    kind: str = "image_redline"  # image_redline | video_frame_redline | video_comments
+    kind: str = "image_redline"  # image_redline | video_frame_redline | video_comments | audio_comments | model3d_redline
     timestamp_sec: float | None = None
     annotations: list[dict[str, Any]] = Field(default_factory=list)
     overall_comment: str = ""
+    frame_data_url: str | None = None
+
+
+class RedlineUpdateIn(BaseModel):
+    annotations: list[dict[str, Any]] = Field(default_factory=list)
+    overall_comment: str = ""
+    timestamp_sec: float | None = None
     frame_data_url: str | None = None
 
 
@@ -478,9 +496,13 @@ class TicketCreate(BaseModel):
     details: str = ""
     review_id: str = ""
     media_filename: str = ""
+    attachment_data_url: str | None = None
 
 
 class TicketUpdate(BaseModel):
+    title: str | None = None
+    details: str | None = None
+    type: str | None = None
     status: str | None = None
     filed_as: str | None = None
     priority: str | None = None
@@ -678,7 +700,7 @@ def list_projects() -> dict[str, Any]:
                 "needs_review_count": needs_reviews,
                 "pow_wow_count": pow_reviews,
                 "pending_decisions_count": pending_decisions,
-                "needs_you_count": needs_reviews + pending_decisions,
+                "needs_you_count": needs_reviews + pow_reviews + pending_decisions,
                 "latest_activity": latest,
             })
         out.sort(key=lambda x: x["latest_activity"], reverse=True)
@@ -735,12 +757,13 @@ def project_overview(slug: str) -> dict[str, Any]:
             if d["status"] == "pending" and d["kind"] != "pow_wow"
         ]
 
-        # Recently submitted feedback & decisions (to show Waiting for agent vs Picked up)
+        # Recently submitted feedback, decisions, redlines, and tickets
         recent_fb_rows = conn.execute(
             """SELECT f.*, r.title AS review_title, r.dept AS review_dept, r.work_order, r.project_slug
                FROM feedback_entries f
                JOIN reviews r ON r.id = f.review_id
                WHERE (? = 'all' OR r.project_slug = ?)
+                 AND COALESCE(f.collected_by, '') != 'superseded'
                ORDER BY f.created_at DESC LIMIT 20""",
             (slug, slug),
         ).fetchall()
@@ -760,6 +783,48 @@ def project_overview(slug: str) -> dict[str, Any]:
             }
             for f in recent_fb_rows
         ]
+        recent_rl_rows = conn.execute(
+            """SELECT rl.*, r.title AS review_title, r.dept AS review_dept, r.work_order, r.project_slug
+               FROM redlines rl
+               JOIN reviews r ON r.id = rl.review_id
+               WHERE (? = 'all' OR r.project_slug = ?)
+               ORDER BY rl.created_at DESC LIMIT 15""",
+            (slug, slug),
+        ).fetchall()
+        for rl in recent_rl_rows:
+            recent_submissions.append({
+                "kind": f"redline:{rl['kind']}",
+                "id": rl["id"],
+                "review_id": rl["review_id"],
+                "project_slug": rl["project_slug"],
+                "title": f"Redline on {rl['media_filename']} ({rl['review_title']})",
+                "dept": rl["review_dept"],
+                "work_order": rl["work_order"],
+                "decision": "redline",
+                "collected_at": rl["collected_at"],
+                "collected_by": rl["collected_by"],
+                "created_at": rl["created_at"],
+            })
+        recent_tk_rows = conn.execute(
+            """SELECT * FROM tickets
+               WHERE (? = 'all' OR project_slug = ?)
+               ORDER BY created_at DESC LIMIT 10""",
+            (slug, slug),
+        ).fetchall()
+        for tk in recent_tk_rows:
+            recent_submissions.append({
+                "kind": "ticket",
+                "id": tk["id"],
+                "review_id": tk["review_id"],
+                "project_slug": tk["project_slug"],
+                "title": f"Ticket: {tk['title']}",
+                "dept": tk["area"],
+                "work_order": tk["filed_as"],
+                "decision": tk["status"],
+                "collected_at": tk["collected_at"],
+                "collected_by": tk["collected_by"],
+                "created_at": tk["created_at"],
+            })
         for d in decisions:
             if d["status"] in ("answered", "resolved"):
                 recent_submissions.append({
@@ -821,7 +886,7 @@ def project_overview(slug: str) -> dict[str, Any]:
                 "reviews_waiting": len(reviews_waiting),
                 "pow_wow": len(pow_wow_reviews) + len(pow_wow_decisions),
                 "quick_decisions": len(quick_decisions),
-                "needs_you": len(reviews_waiting) + len(quick_decisions) + len(pow_wow_decisions),
+                "needs_you": len(reviews_waiting) + len(pow_wow_reviews) + len(quick_decisions) + len(pow_wow_decisions),
             },
             "pow_wow_reviews": pow_wow_reviews,
             "pow_wow_decisions": pow_wow_decisions,
@@ -1082,7 +1147,9 @@ def update_review(review_id: str, body: ReviewUpdate) -> dict[str, Any]:
             cols = ", ".join(f"{k} = ?" for k in updates)
             conn.execute(f"UPDATE reviews SET {cols} WHERE id = ?", (*updates.values(), review_id))
         updated = conn.execute("SELECT * FROM reviews WHERE id = ?", (review_id,)).fetchone()
-        return {"review": serialize_review_summary(conn, updated)}
+        summary = serialize_review_summary(conn, updated)
+    broadcast_event("review_updated", {"project_slug": row["project_slug"], "review_id": review_id})
+    return {"review": summary}
 
 
 @app.delete("/api/reviews/{review_id}")
@@ -1114,6 +1181,12 @@ def submit_feedback(review_id: str, body: FeedbackIn) -> dict[str, Any]:
         if has_pow_wow and decision == "answered":
             decision = "pow_wow"
 
+        # Supersede any prior uncollected feedback for this review so /api/inbox never delivers duplicates
+        conn.execute(
+            """UPDATE feedback_entries SET collected_at = ?, collected_by = 'superseded'
+               WHERE review_id = ? AND collected_at IS NULL""",
+            (now, review_id),
+        )
         cur = conn.execute(
             """INSERT INTO feedback_entries (review_id, answers_json, general_comment, decision, created_at)
                VALUES (?, ?, ?, ?, ?)""",
@@ -1181,10 +1254,15 @@ def create_redline(review_id: str, body: RedlineIn) -> dict[str, Any]:
         rl_id = cur.lastrowid
 
         rendered_rel = ""
-        if body.kind in ("image_redline", "video_frame_redline"):
+        base_frame_rel = ""
+        if body.kind in ("image_redline", "video_frame_redline", "model3d_redline"):
             out_dir = REDLINES_DIR / row["project_slug"] / review_id
             stem = safe_filename(Path(media_filename).stem)
             out_path = out_dir / f"redline_{rl_id}_{stem}.png"
+            if body.frame_data_url and body.kind in ("video_frame_redline", "model3d_redline"):
+                frame_path = out_dir / f"frame_{rl_id}_{stem}.png"
+                save_data_url_image(body.frame_data_url, frame_path)
+                base_frame_rel = str(frame_path.relative_to(DATA_DIR))
             composite_redline(
                 base_image_path=base_path if body.kind == "image_redline" else None,
                 frame_data_url=body.frame_data_url,
@@ -1194,7 +1272,10 @@ def create_redline(review_id: str, body: RedlineIn) -> dict[str, Any]:
                 timestamp_sec=body.timestamp_sec,
             )
             rendered_rel = str(out_path.relative_to(DATA_DIR))
-            conn.execute("UPDATE redlines SET rendered_path = ? WHERE id = ?", (rendered_rel, rl_id))
+            conn.execute(
+                "UPDATE redlines SET rendered_path = ?, base_frame_path = ? WHERE id = ?",
+                (rendered_rel, base_frame_rel, rl_id),
+            )
 
         rl_row = conn.execute("SELECT * FROM redlines WHERE id = ?", (rl_id,)).fetchone()
 
@@ -1202,18 +1283,72 @@ def create_redline(review_id: str, body: RedlineIn) -> dict[str, Any]:
     return {"redline": serialize_redline(rl_row)}
 
 
+@app.put("/api/reviews/{review_id}/redlines/{redline_id}")
+def update_redline(review_id: str, redline_id: int, body: RedlineUpdateIn) -> dict[str, Any]:
+    with get_conn() as conn:
+        rev = conn.execute("SELECT * FROM reviews WHERE id = ?", (review_id,)).fetchone()
+        if not rev:
+            raise HTTPException(404, "Review not found")
+        rl = conn.execute(
+            "SELECT * FROM redlines WHERE id = ? AND review_id = ?", (redline_id, review_id)
+        ).fetchone()
+        if not rl:
+            raise HTTPException(404, "Redline not found")
+
+        media_row = None
+        if rl["media_id"] is not None:
+            media_row = conn.execute("SELECT * FROM media_items WHERE id = ?", (rl["media_id"],)).fetchone()
+
+        ts = body.timestamp_sec if body.timestamp_sec is not None else rl["timestamp_sec"]
+        conn.execute(
+            """UPDATE redlines
+               SET annotations_json = ?, overall_comment = ?, timestamp_sec = ?,
+                   collected_at = NULL, collected_by = ''
+               WHERE id = ?""",
+            (json.dumps(body.annotations), body.overall_comment.strip(), ts, redline_id),
+        )
+
+        if rl["kind"] in ("image_redline", "video_frame_redline", "model3d_redline"):
+            out_dir = REDLINES_DIR / rev["project_slug"] / review_id
+            stem = safe_filename(Path(rl["media_filename"] or "image").stem)
+            out_path = DATA_DIR / rl["rendered_path"] if rl["rendered_path"] else (out_dir / f"redline_{redline_id}_{stem}.png")
+            d_rl = dict(rl)
+            base_frame_path = (DATA_DIR / d_rl["base_frame_path"]) if d_rl.get("base_frame_path") else None
+            base_media_path = (DATA_DIR / media_row["rel_path"]) if media_row else None
+            chosen_base = base_media_path if rl["kind"] == "image_redline" else base_frame_path
+            composite_redline(
+                base_image_path=chosen_base,
+                frame_data_url=body.frame_data_url,
+                annotations=body.annotations,
+                overall_comment=body.overall_comment,
+                out_path=out_path,
+                timestamp_sec=ts,
+            )
+            rendered_rel = str(out_path.relative_to(DATA_DIR))
+            conn.execute("UPDATE redlines SET rendered_path = ? WHERE id = ?", (rendered_rel, redline_id))
+
+        updated = conn.execute("SELECT * FROM redlines WHERE id = ?", (redline_id,)).fetchone()
+    broadcast_event("redline_updated", {"project_slug": rev["project_slug"], "review_id": review_id, "redline_id": redline_id})
+    return {"redline": serialize_redline(updated)}
+
+
 @app.delete("/api/reviews/{review_id}/redlines/{redline_id}")
 def delete_redline(review_id: str, redline_id: int) -> dict[str, Any]:
     with get_conn() as conn:
+        rev = conn.execute("SELECT project_slug FROM reviews WHERE id = ?", (review_id,)).fetchone()
         row = conn.execute(
             "SELECT * FROM redlines WHERE id = ? AND review_id = ?", (redline_id, review_id)
         ).fetchone()
         if not row:
             raise HTTPException(404, "Redline not found")
         if row["rendered_path"]:
-            p = DATA_DIR / row["rendered_path"]
-            p.unlink(missing_ok=True)
+            (DATA_DIR / row["rendered_path"]).unlink(missing_ok=True)
+        d_row = dict(row)
+        if d_row.get("base_frame_path"):
+            (DATA_DIR / d_row["base_frame_path"]).unlink(missing_ok=True)
         conn.execute("DELETE FROM redlines WHERE id = ?", (redline_id,))
+    if rev:
+        broadcast_event("redline_deleted", {"project_slug": rev["project_slug"], "review_id": review_id, "redline_id": redline_id})
     return {"deleted": redline_id}
 
 
@@ -1267,6 +1402,19 @@ def serve_redline_image(redline_id: int) -> FileResponse:
         path = DATA_DIR / row["rendered_path"]
         if not path.exists():
             raise HTTPException(404, "Redline PNG missing")
+        return FileResponse(path, media_type="image/png", headers={"Cache-Control": "no-cache"})
+
+
+@app.get("/api/redlines/{redline_id}/frame")
+def serve_redline_frame(redline_id: int) -> FileResponse:
+    with get_conn() as conn:
+        row = conn.execute("SELECT * FROM redlines WHERE id = ?", (redline_id,)).fetchone()
+        d = dict(row) if row else {}
+        if not row or not d.get("base_frame_path"):
+            raise HTTPException(404, "Base frame not found")
+        path = DATA_DIR / d["base_frame_path"]
+        if not path.exists():
+            raise HTTPException(404, "Base frame PNG missing")
         return FileResponse(path, media_type="image/png")
 
 
@@ -1509,10 +1657,15 @@ def create_ticket(body: TicketCreate) -> dict[str, Any]:
         while conn.execute("SELECT 1 FROM tickets WHERE id = ?", (tid,)).fetchone():
             tid = f"T-{stamp}-{k}"
             k += 1
+        att_rel = ""
+        if body.attachment_data_url:
+            att_path = TICKETS_DIR / slug / f"{tid}.png"
+            save_data_url_image(body.attachment_data_url, att_path)
+            att_rel = str(att_path.relative_to(DATA_DIR))
         conn.execute(
             """INSERT INTO tickets
-               (id, project_slug, title, type, area, priority, milestone, details, review_id, media_filename, status, created_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'inbox', ?)""",
+               (id, project_slug, title, type, area, priority, milestone, details, review_id, media_filename, attachment_path, status, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'inbox', ?)""",
             (
                 tid,
                 slug,
@@ -1524,12 +1677,26 @@ def create_ticket(body: TicketCreate) -> dict[str, Any]:
                 body.details.strip(),
                 body.review_id,
                 body.media_filename,
+                att_rel,
                 now,
             ),
         )
         row = conn.execute("SELECT * FROM tickets WHERE id = ?", (tid,)).fetchone()
     broadcast_event("ticket_created", {"project_slug": slug, "ticket_id": tid})
     return {"ticket": serialize_ticket(row)}
+
+
+@app.get("/api/tickets/{ticket_id}/attachment")
+def serve_ticket_attachment(ticket_id: str) -> FileResponse:
+    with get_conn() as conn:
+        row = conn.execute("SELECT * FROM tickets WHERE id = ?", (ticket_id,)).fetchone()
+        d = dict(row) if row else {}
+        if not row or not d.get("attachment_path"):
+            raise HTTPException(404, "Ticket attachment not found")
+        path = DATA_DIR / d["attachment_path"]
+        if not path.exists():
+            raise HTTPException(404, "Ticket attachment file missing")
+        return FileResponse(path, media_type="image/png")
 
 
 @app.patch("/api/tickets/{ticket_id}")
@@ -1543,7 +1710,23 @@ def update_ticket(ticket_id: str, body: TicketUpdate) -> dict[str, Any]:
             cols = ", ".join(f"{k} = ?" for k in updates)
             conn.execute(f"UPDATE tickets SET {cols} WHERE id = ?", (*updates.values(), ticket_id))
         updated = conn.execute("SELECT * FROM tickets WHERE id = ?", (ticket_id,)).fetchone()
-        return {"ticket": serialize_ticket(updated)}
+        res = serialize_ticket(updated)
+    broadcast_event("ticket_updated", {"project_slug": row["project_slug"], "ticket_id": ticket_id})
+    return {"ticket": res}
+
+
+@app.delete("/api/tickets/{ticket_id}")
+def delete_ticket(ticket_id: str) -> dict[str, Any]:
+    with get_conn() as conn:
+        row = conn.execute("SELECT * FROM tickets WHERE id = ?", (ticket_id,)).fetchone()
+        if not row:
+            raise HTTPException(404, "Ticket not found")
+        d = dict(row)
+        if d.get("attachment_path"):
+            (DATA_DIR / d["attachment_path"]).unlink(missing_ok=True)
+        conn.execute("DELETE FROM tickets WHERE id = ?", (ticket_id,))
+    broadcast_event("ticket_deleted", {"project_slug": row["project_slug"], "ticket_id": ticket_id})
+    return {"deleted": ticket_id}
 
 
 @app.get("/api/inbox")
@@ -1589,7 +1772,7 @@ def get_inbox(
             item["project_slug"] = rl["project_slug"]
             item["review_title"] = rl["review_title"]
             stem = safe_filename(Path(rl["media_filename"] or "image").stem)
-            if rl["kind"] == "video_comments":
+            if rl["kind"] in ("video_comments", "audio_comments"):
                 item["markdown"] = render_video_comments_markdown(rl["review_id"], rl["media_filename"], rl)
                 item["suggested_filename"] = f"redline_{rl['review_id']}__{stem}.md"
             else:

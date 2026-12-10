@@ -1,7 +1,7 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { ArrowRight, ExternalLink, Plus } from 'lucide-react'
 import type { BoardPayload, DeptBoardData } from '../types'
-import { api, formatRelativeTime, statusPillClass } from '../api'
+import { api, formatRelativeTime, normReviewId, statusPillClass } from '../api'
 
 interface BoardViewProps {
   projectSlug: string
@@ -14,17 +14,50 @@ interface BoardViewProps {
 export function BoardView({ projectSlug, refreshKey = 0, onOpenDept, onOpenReview, onNewTicket }: BoardViewProps) {
   const [data, setData] = useState<BoardPayload | null>(null)
   const [loading, setLoading] = useState(true)
+  const [woStatusFilter, setWoStatusFilter] = useState('all')
+  const [woDeptFilter, setWoDeptFilter] = useState('')
+  const [expandAllBacklogs, setExpandAllBacklogs] = useState(false)
 
   useEffect(() => {
-    setLoading(true)
+    if (!data) setLoading(true)
     api
       .getBoard(projectSlug)
       .then(setData)
       .catch(() => setData(null))
       .finally(() => setLoading(false))
-  }, [projectSlug, refreshKey])
+  }, [projectSlug, refreshKey]) // eslint-disable-line react-hooks/exhaustive-deps
 
-  if (loading) {
+  const depts = data?.board?.depts
+  const deptEntries = useMemo(
+    () => (depts ? (Object.entries(depts) as Array<[string, DeptBoardData]>) : []),
+    [depts],
+  )
+
+  const uniqueOrders = useMemo(() => {
+    const allOrders = deptEntries.flatMap(([depId, d]) =>
+      (d.orders || []).map((o) => ({ ...o, dept: depId })),
+    )
+    const dedup = Array.from(new Map(allOrders.map((o) => [o.id, o])).values())
+    const statusOrder = ['waiting on user', 'queued for agent', 'in review', 'in progress', 'blocked', 'ready', 'proposed']
+    dedup.sort((a, b) => {
+      const ai = statusOrder.indexOf(a.status)
+      const bi = statusOrder.indexOf(b.status)
+      return (ai === -1 ? 99 : ai) - (bi === -1 ? 99 : bi) || a.id.localeCompare(b.id)
+    })
+    return dedup
+  }, [deptEntries])
+
+  const filteredOrders = useMemo(
+    () =>
+      uniqueOrders.filter((o) => {
+        if (woStatusFilter !== 'all' && o.status !== woStatusFilter) return false
+        if (woDeptFilter && o.dept !== woDeptFilter) return false
+        return true
+      }),
+    [uniqueOrders, woStatusFilter, woDeptFilter],
+  )
+
+  if (loading && !data) {
     return <p className="muted">Loading studio board…</p>
   }
   if (!data || !data.board || !data.board.depts) {
@@ -40,8 +73,6 @@ export function BoardView({ projectSlug, refreshKey = 0, onOpenDept, onOpenRevie
     )
   }
 
-  const depts = data.board.depts
-  const deptEntries = Object.entries(depts) as Array<[string, DeptBoardData]>
   const deptName = (id: string) => data.departments.find((d) => d.id === id)?.name || id
   const ms = data.board.milestone || 'M1'
   const allMilestones = Array.from(
@@ -60,19 +91,9 @@ export function BoardView({ projectSlug, refreshKey = 0, onOpenDept, onOpenRevie
     },
     { open: 0, cur_open: 0, in_progress: 0, waiting: 0, done: 0, total: 0 },
   )
-
-  const allOrders = deptEntries.flatMap(([depId, d]) =>
-    (d.orders || []).map((o) => ({ ...o, dept: depId })),
-  )
-  // Deduplicate work orders that appear under multiple departments
-  const uniqueOrders = Array.from(new Map(allOrders.map((o) => [o.id, o])).values())
   totals.waiting = uniqueOrders.filter((o) => o.status === 'waiting on user').length
-  const statusOrder = ['waiting on user', 'queued for agent', 'in review', 'in progress', 'blocked', 'ready', 'proposed']
-  uniqueOrders.sort((a, b) => {
-    const ai = statusOrder.indexOf(a.status)
-    const bi = statusOrder.indexOf(b.status)
-    return (ai === -1 ? 99 : ai) - (bi === -1 ? 99 : bi) || a.id.localeCompare(b.id)
-  })
+  const pctDone = totals.total > 0 ? Math.round((totals.done / totals.total) * 100) : 0
+  const woStatuses = Array.from(new Set(uniqueOrders.map((o) => o.status)))
 
   return (
     <>
@@ -95,7 +116,13 @@ export function BoardView({ projectSlug, refreshKey = 0, onOpenDept, onOpenRevie
         <div className="kpi">{ms} Open<b className="mono">{totals.cur_open}</b></div>
         <div className="kpi">In Progress<b className="mono">{totals.in_progress}</b></div>
         <div className={`kpi ${totals.waiting ? 'warn' : ''}`}>Waiting on You<b className="mono">{totals.waiting}</b></div>
-        <div className="kpi">Done<b className="mono">{totals.done}</b></div>
+        <div className="kpi">
+          Done ({pctDone}%)
+          <b className="mono">{totals.done}</b>
+          <div className="progress-track" style={{ marginTop: 6 }}>
+            <div className="progress-fill" style={{ width: `${pctDone}%` }} />
+          </div>
+        </div>
       </div>
 
       <div className="section-head">
@@ -107,6 +134,7 @@ export function BoardView({ projectSlug, refreshKey = 0, onOpenDept, onOpenRevie
           <thead>
             <tr>
               <th>Department</th>
+              <th>Progress</th>
               <th className="num">Open</th>
               {allMilestones.map((m) => (
                 <th key={m} className="num">{m} Open</th>
@@ -118,74 +146,132 @@ export function BoardView({ projectSlug, refreshKey = 0, onOpenDept, onOpenRevie
             </tr>
           </thead>
           <tbody>
-            {deptEntries.map(([depId, d]) => (
-              <tr key={depId} className="clickable" onClick={() => onOpenDept(depId)}>
-                <td><strong>{deptName(depId)}</strong></td>
-                <td className="num mono">{d.open || 0}</td>
-                {allMilestones.map((m) => (
-                  <td key={m} className="num mono">{d.by_milestone?.[m] || '—'}</td>
-                ))}
-                <td className="num mono">{d.in_progress || '—'}</td>
-                <td className="num mono" style={{ color: d.waiting ? 'var(--red)' : undefined, fontWeight: d.waiting ? 700 : undefined }}>
-                  {d.waiting || '—'}
-                </td>
-                <td className="num mono">{d.done || 0}</td>
-                <td className="num mono">{d.total || 0}</td>
-              </tr>
-            ))}
+            {deptEntries.map(([depId, d]) => {
+              const dpct = d.total && d.total > 0 ? Math.round(((d.done || 0) / d.total) * 100) : 0
+              return (
+                <tr key={depId} className="clickable" onClick={() => onOpenDept(depId)}>
+                  <td><strong>{deptName(depId)}</strong></td>
+                  <td style={{ minWidth: 110 }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 7 }}>
+                      <div className="progress-track" style={{ flex: 1 }}>
+                        <div className="progress-fill" style={{ width: `${dpct}%` }} />
+                      </div>
+                      <span className="mono muted" style={{ fontSize: 10.5, width: 32, textAlign: 'right' }}>{dpct}%</span>
+                    </div>
+                  </td>
+                  <td className="num mono">{d.open || 0}</td>
+                  {allMilestones.map((m) => (
+                    <td key={m} className="num mono">{d.by_milestone?.[m] || '—'}</td>
+                  ))}
+                  <td className="num mono">{d.in_progress || '—'}</td>
+                  <td
+                    className="num mono"
+                    style={{ color: d.waiting ? 'var(--red)' : undefined, fontWeight: d.waiting ? 700 : undefined }}
+                  >
+                    {d.waiting || '—'}
+                  </td>
+                  <td className="num mono">{d.done || 0}</td>
+                  <td className="num mono">{d.total || 0}</td>
+                </tr>
+              )
+            })}
           </tbody>
         </table>
       </div>
 
       <div className="section-head">
         <h2>Active Work Orders</h2>
-        <span className="subcount mono">{uniqueOrders.length}</span>
+        <span className="subcount mono">{filteredOrders.length} / {uniqueOrders.length}</span>
+        <div style={{ marginLeft: 'auto', display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+          <select
+            aria-label="Filter work orders by status"
+            value={woStatusFilter}
+            onChange={(e) => setWoStatusFilter(e.target.value)}
+            style={{ height: 28, fontSize: 11.5, padding: '0 7px' }}
+          >
+            <option value="all">All statuses</option>
+            {woStatuses.map((s) => (
+              <option key={s} value={s}>{s}</option>
+            ))}
+          </select>
+          <select
+            aria-label="Filter work orders by department"
+            value={woDeptFilter}
+            onChange={(e) => setWoDeptFilter(e.target.value)}
+            style={{ height: 28, fontSize: 11.5, padding: '0 7px' }}
+          >
+            <option value="">All departments</option>
+            {deptEntries.map(([depId]) => (
+              <option key={depId} value={depId}>{deptName(depId)}</option>
+            ))}
+          </select>
+        </div>
       </div>
       <div className="panel" style={{ marginBottom: 26, overflowX: 'auto' }}>
-        <table className="table">
-          <thead>
-            <tr>
-              <th>WO</th>
-              <th>Title</th>
-              <th>Status</th>
-              <th>Owner</th>
-              <th>Dept</th>
-              <th></th>
-            </tr>
-          </thead>
-          <tbody>
-            {uniqueOrders.map((o) => (
-              <tr key={o.id}>
-                <td className="mono"><strong>{o.id}</strong></td>
-                <td>{o.title}</td>
-                <td>
-                  <span className={`pill ${o.status === 'waiting on user' ? 'red' : o.status === 'queued for agent' ? 'green' : o.status === 'in progress' || o.status === 'in review' ? 'blue' : ''}`}>
-                    {o.status}
-                  </span>
-                </td>
-                <td className="muted">{o.owner || '—'}</td>
-                <td className="muted">{deptName(o.dept)}</td>
-                <td style={{ textAlign: 'right' }}>
-                  {o.review && (
-                    <button className="btn ghost sm" onClick={() => onOpenReview(o.review!)}>
-                      Review <ArrowRight size={12} />
-                    </button>
-                  )}
-                </td>
+        {filteredOrders.length === 0 ? (
+          <div style={{ padding: 20 }} className="muted">No work orders match the current filter.</div>
+        ) : (
+          <table className="table">
+            <thead>
+              <tr>
+                <th>WO</th>
+                <th>Title</th>
+                <th>Status</th>
+                <th>Owner</th>
+                <th>Dept</th>
+                <th></th>
               </tr>
-            ))}
-          </tbody>
-        </table>
+            </thead>
+            <tbody>
+              {filteredOrders.map((o) => {
+                const normalizedReview = normReviewId(o.review)
+                return (
+                  <tr key={o.id}>
+                    <td className="mono"><strong>{o.id}</strong></td>
+                    <td>{o.title}</td>
+                    <td>
+                      <span
+                        className={`pill ${
+                          o.status === 'waiting on user'
+                            ? 'red'
+                            : o.status === 'queued for agent'
+                              ? 'green'
+                              : o.status === 'in progress' || o.status === 'in review'
+                                ? 'blue'
+                                : ''
+                        }`}
+                      >
+                        {o.status}
+                      </span>
+                    </td>
+                    <td className="muted">{o.owner || '—'}</td>
+                    <td className="muted">{deptName(o.dept)}</td>
+                    <td style={{ textAlign: 'right' }}>
+                      {normalizedReview && (
+                        <button className="btn ghost sm" onClick={() => onOpenReview(normalizedReview)}>
+                          Review <ArrowRight size={12} />
+                        </button>
+                      )}
+                    </td>
+                  </tr>
+                )
+              })}
+            </tbody>
+          </table>
+        )}
       </div>
 
       <div className="section-head">
         <h2>Department Backlogs</h2>
         <span className="subcount">Expand to inspect individual items</span>
+        <button className="right" onClick={() => setExpandAllBacklogs((e) => !e)}>
+          {expandAllBacklogs ? 'Collapse all' : 'Expand all'}
+        </button>
       </div>
       <div className="panel" style={{ marginBottom: 26 }}>
         {deptEntries.map(([depId, d]) =>
           d.backlog_html ? (
-            <details className="backlog-details" key={depId}>
+            <details className="backlog-details" key={`${depId}-${expandAllBacklogs}`} open={expandAllBacklogs}>
               <summary>
                 {deptName(depId)}{' '}
                 <span className="muted mono" style={{ fontWeight: 400, marginLeft: 8 }}>

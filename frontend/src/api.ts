@@ -54,7 +54,7 @@ export const api = {
     payload: {
       media_id: number | null
       media_filename: string
-      kind: 'image_redline' | 'video_frame_redline' | 'video_comments'
+      kind: 'image_redline' | 'video_frame_redline' | 'video_comments' | 'audio_comments' | 'model3d_redline'
       timestamp_sec?: number | null
       annotations: Array<Record<string, unknown>>
       overall_comment: string
@@ -63,6 +63,20 @@ export const api = {
   ) =>
     req<{ redline: RedlineEntry }>(`/api/reviews/${encodeURIComponent(reviewId)}/redlines`, {
       method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  updateRedline: (
+    reviewId: string,
+    redlineId: number,
+    payload: {
+      annotations: Array<Record<string, unknown>>
+      overall_comment: string
+      timestamp_sec?: number | null
+      frame_data_url?: string | null
+    },
+  ) =>
+    req<{ redline: RedlineEntry }>(`/api/reviews/${encodeURIComponent(reviewId)}/redlines/${redlineId}`, {
+      method: 'PUT',
       body: JSON.stringify(payload),
     }),
   deleteRedline: (reviewId: string, redlineId: number) =>
@@ -92,11 +106,39 @@ export const api = {
     details: string
     review_id?: string
     media_filename?: string
+    attachment_data_url?: string | null
   }) =>
     req<{ ticket: TicketItem }>('/api/tickets', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
+  updateTicket: (
+    ticketId: string,
+    payload: {
+      title?: string
+      details?: string
+      type?: string
+      status?: string
+      filed_as?: string
+      priority?: string
+      area?: string
+      milestone?: string
+    },
+  ) =>
+    req<{ ticket: TicketItem }>(`/api/tickets/${encodeURIComponent(ticketId)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+  deleteTicket: (ticketId: string) =>
+    req<{ deleted: string }>(`/api/tickets/${encodeURIComponent(ticketId)}`, {
+      method: 'DELETE',
+    }),
+}
+
+export function normReviewId(s: string | undefined | null): string {
+  let out = String(s || '').trim().replace(/^`|`$/g, '').trim()
+  if (out.startsWith('reviews/')) out = out.slice('reviews/'.length)
+  return out.replace(/^\/+|\/+$/g, '')
 }
 
 export function formatRelativeTime(iso: string): string {
@@ -128,8 +170,8 @@ export function formatStatusLabel(status: string): string {
 
 export function statusPillClass(status: string): string {
   if (status === 'needs_review' || status === 'changes_requested' || status === 'pending' || status === 'stuck') return 'red'
-  if (status === 'pow_wow') return 'amber'
-  if (status === 'approved' || status === 'resolved') return 'green'
-  if (status === 'answered') return 'blue'
+  if (status === 'pow_wow' || status === 'inbox') return 'amber'
+  if (status === 'approved' || status === 'resolved' || status === 'filed') return 'green'
+  if (status === 'answered' || status === 'collected' || status === 'redline') return 'blue'
   return ''
 }

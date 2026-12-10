@@ -13,6 +13,7 @@ DATA_DIR = Path(os.environ.get("REVIEW_HUB_DATA", "/data"))
 DB_PATH = DATA_DIR / "review_hub.db"
 UPLOADS_DIR = DATA_DIR / "uploads"
 REDLINES_DIR = DATA_DIR / "redlines"
+TICKETS_DIR = DATA_DIR / "tickets"
 
 DEFAULT_DEPARTMENTS = [
     {"id": "design", "name": "Design", "agents": ["designer"]},
@@ -96,6 +97,7 @@ CREATE TABLE IF NOT EXISTS redlines (
     annotations_json TEXT NOT NULL DEFAULT '[]',
     overall_comment TEXT NOT NULL DEFAULT '',
     rendered_path TEXT NOT NULL DEFAULT '',
+    base_frame_path TEXT NOT NULL DEFAULT '',
     collected_at TEXT,
     collected_by TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL
@@ -135,6 +137,7 @@ CREATE TABLE IF NOT EXISTS tickets (
     details TEXT NOT NULL DEFAULT '',
     review_id TEXT NOT NULL DEFAULT '',
     media_filename TEXT NOT NULL DEFAULT '',
+    attachment_path TEXT NOT NULL DEFAULT '',
     status TEXT NOT NULL DEFAULT 'inbox',
     filed_as TEXT NOT NULL DEFAULT '',
     collected_at TEXT,
@@ -149,12 +152,21 @@ def utc_now() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def _ensure_column(conn: sqlite3.Connection, table: str, column: str, definition: str) -> None:
+    cols = {r["name"] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+    if column not in cols:
+        conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+
+
 def init_db() -> None:
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
     REDLINES_DIR.mkdir(parents=True, exist_ok=True)
+    TICKETS_DIR.mkdir(parents=True, exist_ok=True)
     with get_conn() as conn:
         conn.executescript(SCHEMA)
+        _ensure_column(conn, "redlines", "base_frame_path", "TEXT NOT NULL DEFAULT ''")
+        _ensure_column(conn, "tickets", "attachment_path", "TEXT NOT NULL DEFAULT ''")
 
 
 @contextmanager

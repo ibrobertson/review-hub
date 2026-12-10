@@ -91,9 +91,11 @@ export interface VectorPoint {
 }
 
 export interface VectorMark {
-  tool: 'pen' | 'highlight' | 'arrow' | 'box' | 'text' | 'pin'
+  tool: 'pen' | 'highlight' | 'arrow' | 'box' | 'circle' | 'text' | 'pin'
   points: VectorPoint[]
   text?: string
+  color?: string
+  stroke_width?: 'sm' | 'md' | 'lg'
 }
 
 export interface RedlineEntry {
@@ -101,11 +103,12 @@ export interface RedlineEntry {
   review_id: string
   media_id: number | null
   media_filename: string
-  kind: 'image_redline' | 'video_frame_redline' | 'video_comments'
+  kind: 'image_redline' | 'video_frame_redline' | 'video_comments' | 'audio_comments' | 'model3d_redline'
   timestamp_sec: number | null
   annotations: Array<VectorMark & { t?: number; s?: string }>
   overall_comment: string
   image_url: string
+  base_frame_url?: string
   collected_at: string | null
   collected_by: string
   created_at: string
@@ -142,6 +145,7 @@ export interface TicketItem {
   details: string
   review_id: string
   media_filename: string
+  attachment_url?: string
   status: string
   filed_as: string
   collected_at: string | null
@@ -214,7 +218,7 @@ export interface DeptOverviewCard {
 
 export interface RecentSubmission {
   kind: string
-  id: number
+  id: number | string
   review_id: string
   project_slug: string
   title: string

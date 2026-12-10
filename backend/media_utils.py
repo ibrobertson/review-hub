@@ -102,6 +102,37 @@ def _load_regular_font(size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFon
     return ImageFont.load_default()
 
 
+def _parse_hex_rgba(
+    color_hex: str,
+    default_rgba: tuple[int, int, int, int],
+    alpha_override: int | None = None,
+) -> tuple[int, int, int, int]:
+    s = color_hex.strip().lstrip("#")
+    if len(s) == 3:
+        s = "".join(ch * 2 for ch in s)
+    if len(s) == 6:
+        try:
+            r = int(s[0:2], 16)
+            g = int(s[2:4], 16)
+            b = int(s[4:6], 16)
+            a = alpha_override if alpha_override is not None else default_rgba[3]
+            return (r, g, b, a)
+        except ValueError:
+            pass
+    return default_rgba
+
+
+def save_data_url_image(data_url: str, out_path: Path, max_edge: int = 2400) -> Path:
+    """Decode a data:image/*;base64,... URL and save as PNG on disk."""
+    _, _, b64 = data_url.partition(",")
+    im = Image.open(io.BytesIO(base64.b64decode(b64))).convert("RGBA")
+    if max(im.size) > max_edge:
+        im.thumbnail((max_edge, max_edge), Image.Resampling.LANCZOS)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    im.convert("RGB").save(out_path, "PNG", optimize=True)
+    return out_path
+
+
 def composite_redline(
     base_image_path: Path | None,
     frame_data_url: str | None,
@@ -148,31 +179,42 @@ def composite_redline(
         tool = str(mark.get("tool", "pen")).lower()
         pts = mark.get("points") or []
         color_hex = str(mark.get("color") or "")
+        size_key = str(mark.get("stroke_width") or "md").lower()
+        size_mult = {"sm": 0.65, "md": 1.0, "lg": 1.65}.get(size_key, 1.0)
+        stroke = max(2, round(base_stroke * size_mult))
 
         if tool in ("pen", "draw", "red_pen"):
             if len(pts) >= 2:
-                rgba = (229, 83, 75, 255)
+                rgba = _parse_hex_rgba(color_hex, (229, 83, 75, 255))
                 coords = [px(p) for p in pts]
-                draw.line(coords, fill=rgba, width=base_stroke, joint="curve")
+                draw.line(coords, fill=rgba, width=stroke, joint="curve")
         elif tool in ("highlight", "hl"):
             if len(pts) >= 2:
-                rgba = (253, 216, 53, 145)
+                rgba = _parse_hex_rgba(color_hex, (253, 216, 53, 145), alpha_override=145)
                 coords = [px(p) for p in pts]
-                draw.line(coords, fill=rgba, width=base_stroke * 4, joint="curve")
+                draw.line(coords, fill=rgba, width=stroke * 4, joint="curve")
         elif tool == "box":
             if len(pts) >= 2:
                 x0, y0 = px(pts[0])
                 x1, y1 = px(pts[-1])
                 box = [min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1)]
-                draw.rectangle(box, outline=(229, 83, 75, 255), width=base_stroke)
+                rgba = _parse_hex_rgba(color_hex, (229, 83, 75, 255))
+                draw.rectangle(box, outline=rgba, width=stroke)
+        elif tool in ("circle", "ellipse"):
+            if len(pts) >= 2:
+                x0, y0 = px(pts[0])
+                x1, y1 = px(pts[-1])
+                box = [min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1)]
+                rgba = _parse_hex_rgba(color_hex, (229, 83, 75, 255))
+                draw.ellipse(box, outline=rgba, width=stroke)
         elif tool == "arrow":
             if len(pts) >= 2:
                 x0, y0 = px(pts[0])
                 x1, y1 = px(pts[-1])
-                rgba = (229, 83, 75, 255)
-                draw.line([(x0, y0), (x1, y1)], fill=rgba, width=base_stroke)
+                rgba = _parse_hex_rgba(color_hex, (229, 83, 75, 255))
+                draw.line([(x0, y0), (x1, y1)], fill=rgba, width=stroke)
                 angle = math.atan2(y1 - y0, x1 - x0)
-                head = max(18, base_stroke * 5)
+                head = max(18, stroke * 5)
                 p_left = (x1 - head * math.cos(angle - 0.45), y1 - head * math.sin(angle - 0.45))
                 p_right = (x1 - head * math.cos(angle + 0.45), y1 - head * math.sin(angle + 0.45))
                 draw.polygon([(x1, y1), p_left, p_right], fill=rgba)
@@ -180,29 +222,38 @@ def composite_redline(
             txt = str(mark.get("text") or "").strip()
             if pts and txt:
                 tx, ty = px(pts[0])
-                bbox = draw.textbbox((tx, ty), txt, font=font_bold)
-                pad = max(6, round(font_size * 0.25))
+                rgba = _parse_hex_rgba(color_hex, (229, 83, 75, 255))
+                pad = max(6, round(font_size * 0.28))
+                # Measure text anchored from top-left (tx + pad, ty + pad) so canvas & PNG align identically
+                tb = draw.textbbox((0, 0), txt, font=font_bold)
+                tw = tb[2] - tb[0]
+                th = tb[3] - tb[1]
                 draw.rectangle(
-                    [bbox[0] - pad, bbox[1] - pad, bbox[2] + pad, bbox[3] + pad],
-                    fill=(255, 255, 255, 240),
-                    outline=(229, 83, 75, 255),
-                    width=max(2, base_stroke // 2),
+                    [tx, ty, tx + tw + pad * 2, ty + th + pad * 2],
+                    fill=(255, 255, 255, 242),
+                    outline=rgba,
+                    width=max(2, stroke // 2),
                 )
-                draw.text((tx, ty), txt, fill=(183, 28, 28, 255), font=font_bold)
+                text_fill = (26, 28, 32, 255) if rgba[0] > 210 and rgba[1] > 180 else (
+                    max(0, rgba[0] - 40), max(0, rgba[1] - 40), max(0, rgba[2] - 40), 255
+                )
+                draw.text((tx + pad - tb[0], ty + pad - tb[1]), txt, fill=text_fill, font=font_bold)
         elif tool in ("pin", "pin_comment"):
             if pts:
                 pin_num += 1
                 cx, cy = px(pts[0])
+                rgba = _parse_hex_rgba(color_hex, (233, 84, 32, 255))
                 draw.ellipse(
                     [cx - pin_radius, cy - pin_radius, cx + pin_radius, cy + pin_radius],
-                    fill=(233, 84, 32, 255),
+                    fill=rgba,
                     outline=(255, 255, 255, 255),
                     width=max(2, base_stroke // 2),
                 )
                 label = str(pin_num)
                 tb = draw.textbbox((0, 0), label, font=font_bold)
                 tw, th = tb[2] - tb[0], tb[3] - tb[1]
-                draw.text((cx - tw / 2, cy - th / 2 - tb[1] / 2), label, fill=(255, 255, 255, 255), font=font_bold)
+                label_fill = (20, 22, 25, 255) if rgba[0] > 210 and rgba[1] > 180 else (255, 255, 255, 255)
+                draw.text((cx - tw / 2, cy - th / 2 - tb[1] / 2), label, fill=label_fill, font=font_bold)
                 pin_text = str(mark.get("text") or "").strip()
                 if pin_text:
                     pin_notes.append((pin_num, pin_text))

@@ -1,25 +1,34 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   AlertTriangle,
   ArrowRight,
+  Box,
   Check,
   ChevronDown,
   ChevronRight,
   CircleHelp,
+  ClipboardCopy,
   ClipboardList,
   Clock3,
   Columns2,
+  FileText,
   Film,
   Grid2X2,
   Image as ImageIcon,
   Inbox,
   Layers,
   LayoutDashboard,
+  List,
+  Menu,
   MessageCircle,
+  Music,
   Plus,
+  RefreshCw,
   Search,
   Sparkles,
   Ticket,
+  Trash2,
+  X,
 } from 'lucide-react'
 import type {
   DecisionItem,
@@ -32,8 +41,41 @@ import { api, formatRelativeTime, formatStatusLabel, statusPillClass } from './a
 import { ReviewDetail } from './components/ReviewDetail'
 import { BoardView } from './components/BoardView'
 import { TicketModal } from './components/TicketModal'
+import { CommandPalette } from './components/CommandPalette'
 
 type ViewId = 'needs' | 'reviews' | 'board' | 'tickets'
+type SortId = 'newest' | 'attention' | 'updated' | 'work_order' | 'redlines'
+
+interface RouteState {
+  projectSlug: string
+  view: ViewId
+  selectedReviewId: string | null
+  deptFilter: string
+}
+
+function readRouteFromUrl(): RouteState {
+  const qs = new URLSearchParams(window.location.search)
+  const v = qs.get('view')
+  const view: ViewId = v === 'reviews' || v === 'board' || v === 'tickets' || v === 'needs' ? v : 'needs'
+  return {
+    projectSlug: qs.get('project') || '',
+    view,
+    selectedReviewId: qs.get('review'),
+    deptFilter: qs.get('dept') || '',
+  }
+}
+
+function buildUrlFromRoute(r: RouteState): string {
+  const qs = new URLSearchParams()
+  if (r.projectSlug) qs.set('project', r.projectSlug)
+  if (r.selectedReviewId) {
+    qs.set('review', r.selectedReviewId)
+  } else {
+    if (r.view !== 'needs') qs.set('view', r.view)
+    if (r.view === 'reviews' && r.deptFilter) qs.set('dept', r.deptFilter)
+  }
+  return qs.toString() ? `/?${qs.toString()}` : '/'
+}
 
 function QuickDecisionCard({
   item,
@@ -62,18 +104,18 @@ function QuickDecisionCard({
   const [comment, setComment] = useState('')
   const [powWow, setPowWow] = useState(false)
   const [saving, setSaving] = useState(false)
+  const [err, setErr] = useState('')
 
   const submit = async () => {
-    const ans = powWow
-      ? 'POW WOW'
-      : choice === '__other'
-        ? other.trim()
-        : choice
+    const ans = powWow ? 'POW WOW' : choice === '__other' ? other.trim() : choice
     if (!powWow && !ans) return
     setSaving(true)
+    setErr('')
     try {
       await api.answerDecision(item.id, { answer: ans, comment: comment.trim(), pow_wow: powWow })
       onAnswered(powWow ? 'Moved to Pow Wow queue' : 'Decision saved')
+    } catch (ex) {
+      setErr(String(ex))
     } finally {
       setSaving(false)
     }
@@ -125,6 +167,12 @@ function QuickDecisionCard({
                 placeholder="Type your decision..."
                 value={other}
                 onChange={(e) => setOther(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault()
+                    submit()
+                  }
+                }}
                 style={{ flex: 1, marginLeft: 6, padding: '4px 8px', fontSize: 12 }}
               />
             )}
@@ -138,6 +186,12 @@ function QuickDecisionCard({
               setChoice('__other')
               setOther(e.target.value)
             }}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') {
+                e.preventDefault()
+                submit()
+              }
+            }}
             style={{ padding: '7px 9px', fontSize: 12 }}
           />
         )}
@@ -149,6 +203,12 @@ function QuickDecisionCard({
           placeholder="Optional comment..."
           value={comment}
           onChange={(e) => setComment(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter') {
+              e.preventDefault()
+              submit()
+            }
+          }}
         />
         <label className="option" style={{ color: '#e8be63', fontWeight: 600 }}>
           <input type="checkbox" checked={powWow} onChange={(e) => setPowWow(e.target.checked)} />
@@ -158,76 +218,135 @@ function QuickDecisionCard({
           {saving ? 'Saving…' : 'Save'} <ArrowRight size={12} />
         </button>
       </div>
+      {err && <div style={{ color: 'var(--red)', fontSize: 11.5, marginTop: 6 }}>Save failed: {err}</div>}
     </div>
   )
 }
 
+function MediaPlaceholderIcon({ r }: { r: ReviewSummary }) {
+  if (r.thumb_kind === 'video' || r.media_kinds.includes('video')) return <Film size={20} />
+  if (r.media_kinds.includes('audio')) return <Music size={20} />
+  if (r.media_kinds.includes('model3d')) return <Box size={20} />
+  if (r.media_count === 0 && r.attachment_count > 0) return <FileText size={20} />
+  return <ImageIcon size={20} />
+}
+
 export default function App() {
+  const initialRoute = useMemo(() => readRouteFromUrl(), [])
   const [projects, setProjects] = useState<ProjectSummary[]>([])
-  const [projectSlug, setProjectSlug] = useState<string>(() => {
-    const p = new URLSearchParams(window.location.search).get('project')
-    return p || ''
-  })
-  const [view, setView] = useState<ViewId>(() => {
-    const v = new URLSearchParams(window.location.search).get('view')
-    if (v === 'reviews' || v === 'board' || v === 'tickets' || v === 'needs') return v
-    return 'needs'
-  })
-  const [selectedReviewId, setSelectedReviewId] = useState<string | null>(() =>
-    new URLSearchParams(window.location.search).get('review'),
-  )
+  const [projectSlug, setProjectSlug] = useState<string>(initialRoute.projectSlug)
+  const [view, setView] = useState<ViewId>(initialRoute.view)
+  const [selectedReviewId, setSelectedReviewId] = useState<string | null>(initialRoute.selectedReviewId)
+  const [deptFilter, setDeptFilter] = useState(initialRoute.deptFilter)
   const [triage, setTriage] = useState(false)
+  const [triageSkipped, setTriageSkipped] = useState<string[]>([])
 
   const [overview, setOverview] = useState<ProjectOverviewPayload | null>(null)
   const [reviews, setReviews] = useState<ReviewSummary[]>([])
   const [tickets, setTickets] = useState<TicketItem[]>([])
+  const [connectionErr, setConnectionErr] = useState('')
+  const [sseStatus, setSseStatus] = useState<'connecting' | 'connected' | 'error'>('connecting')
 
+  // Library filters & display modes
   const [search, setSearch] = useState('')
   const [statusFilter, setStatusFilter] = useState('all')
-  const [deptFilter, setDeptFilter] = useState(() => new URLSearchParams(window.location.search).get('dept') || '')
   const [agentFilter, setAgentFilter] = useState('')
+  const [hideSuperseded, setHideSuperseded] = useState(true)
   const [groupedByThread, setGroupedByThread] = useState(true)
+  const [libraryLayout, setLibraryLayout] = useState<'grid' | 'list'>('grid')
+  const [sortBy, setSortBy] = useState<SortId>('newest')
   const [showRecent, setShowRecent] = useState(true)
+
+  // Tickets view filters & screenshot preview
+  const [ticketSearch, setTicketSearch] = useState('')
+  const [ticketStatusFilter, setTicketStatusFilter] = useState('all')
+  const [ticketPriorityFilter, setTicketPriorityFilter] = useState('all')
+  const [ticketAreaFilter, setTicketAreaFilter] = useState('')
+  const [previewTicketShot, setPreviewTicketShot] = useState<string | null>(null)
+
+  // Refresh keys for child views
   const [boardRefreshKey, setBoardRefreshKey] = useState(0)
+  const [detailRefreshKey, setDetailRefreshKey] = useState(0)
 
-  const [ticketOpen, setTicketOpen] = useState(false)
-  const [notice, setNotice] = useState('')
+  // Modals & drawers
+  const [ticketModalCtx, setTicketModalCtx] = useState<{
+    open: boolean
+    mediaFilename?: string
+    detailsPrefix?: string
+  }>({ open: false })
+  const [paletteOpen, setPaletteOpen] = useState(false)
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false)
+  const [notice, setNotice] = useState<{ msg: string; actionLabel?: string; onAction?: () => void } | null>(null)
 
-  const flash = useCallback((msg: string) => {
-    setNotice(msg)
-    window.setTimeout(() => setNotice((cur) => (cur === msg ? '' : cur)), 3200)
+  const projectSlugRef = useRef(projectSlug)
+  projectSlugRef.current = projectSlug
+  const isPopStateRef = useRef(false)
+  const hasMountedRef = useRef(false)
+
+  const flash = useCallback((msg: string, actionLabel?: string, onAction?: () => void) => {
+    const obj = { msg, actionLabel, onAction }
+    setNotice(obj)
+    window.setTimeout(() => setNotice((cur) => (cur === obj ? null : cur)), actionLabel ? 6500 : 3200)
   }, [])
 
-  // Sync URL query params
+  // Real browser history (pushState + popstate so Back/Forward work naturally!)
   useEffect(() => {
-    const qs = new URLSearchParams()
-    if (projectSlug) qs.set('project', projectSlug)
-    if (selectedReviewId) {
-      qs.set('review', selectedReviewId)
-    } else {
-      if (view !== 'needs') qs.set('view', view)
-      if (view === 'reviews' && deptFilter) qs.set('dept', deptFilter)
+    const nextUrl = buildUrlFromRoute({ projectSlug, view, selectedReviewId, deptFilter })
+    const curUrl = window.location.pathname + window.location.search
+    if (!hasMountedRef.current) {
+      hasMountedRef.current = true
+      window.history.replaceState(null, '', nextUrl)
+      return
     }
-    const nextUrl = qs.toString() ? `/?${qs.toString()}` : '/'
-    window.history.replaceState(null, '', nextUrl)
+    if (isPopStateRef.current) {
+      isPopStateRef.current = false
+      return
+    }
+    if (nextUrl !== curUrl) {
+      window.history.pushState(null, '', nextUrl)
+    }
   }, [projectSlug, selectedReviewId, view, deptFilter])
 
+  useEffect(() => {
+    const onPop = () => {
+      isPopStateRef.current = true
+      const r = readRouteFromUrl()
+      if (r.projectSlug) setProjectSlug(r.projectSlug)
+      setView(r.view)
+      setSelectedReviewId(r.selectedReviewId)
+      setDeptFilter(r.deptFilter)
+      setTriage(false)
+    }
+    window.addEventListener('popstate', onPop)
+    return () => window.removeEventListener('popstate', onPop)
+  }, [])
+
   const loadProjects = useCallback(async () => {
-    const res = await api.getProjects()
-    setProjects(res.projects)
-    setProjectSlug((cur) => cur || res.projects[0]?.slug || 'all')
+    try {
+      const res = await api.getProjects()
+      setProjects(res.projects)
+      setProjectSlug((cur) => cur || res.projects[0]?.slug || 'all')
+      setConnectionErr('')
+    } catch (ex) {
+      setConnectionErr(`Cannot reach Review Hub API: ${ex}`)
+    }
   }, [])
 
   const loadWorkspace = useCallback(async (slug: string) => {
     if (!slug) return
-    const [ov, rv, tk] = await Promise.all([
-      api.getOverview(slug).catch(() => null),
-      api.getReviews({ project: slug }),
-      api.getTickets(slug),
-    ])
-    if (ov) setOverview(ov)
-    setReviews(rv.reviews)
-    setTickets(tk.tickets)
+    try {
+      const [ov, rv, tk] = await Promise.all([
+        api.getOverview(slug).catch(() => null),
+        api.getReviews({ project: slug }),
+        api.getTickets(slug),
+      ])
+      if (ov) setOverview(ov)
+      setReviews(rv.reviews)
+      setTickets(tk.tickets)
+      setConnectionErr('')
+    } catch (ex) {
+      setConnectionErr(`Workspace sync failed: ${ex}`)
+    }
   }, [])
 
   useEffect(() => {
@@ -238,30 +357,47 @@ export default function App() {
     if (projectSlug) loadWorkspace(projectSlug)
   }, [projectSlug, loadWorkspace])
 
-  // Live SSE refresh when agents upload reviews or pick up feedback
+  // Single persistent SSE connection with real connection status & incoming review toast
   useEffect(() => {
+    setSseStatus('connecting')
     const es = new EventSource('/api/events')
+    es.onopen = () => setSseStatus('connected')
+    es.onerror = () => setSseStatus('error')
     es.onmessage = (ev) => {
       try {
         const msg = JSON.parse(ev.data)
-        if (msg.type && msg.type !== 'connected') {
+        if (msg.type === 'connected') {
+          setSseStatus('connected')
+          return
+        }
+        if (msg.type) {
           loadProjects()
-          if (projectSlug) loadWorkspace(projectSlug)
+          if (projectSlugRef.current) loadWorkspace(projectSlugRef.current)
           setBoardRefreshKey((n) => n + 1)
+          setDetailRefreshKey((n) => n + 1)
+          if (msg.type === 'review_created' && msg.review_id) {
+            flash(`New review: ${msg.title || msg.review_id}`, 'Open →', () => {
+              if (msg.project_slug && projectSlugRef.current !== 'all') {
+                setProjectSlug(msg.project_slug)
+              }
+              setSelectedReviewId(msg.review_id)
+              setTriage(false)
+            })
+          }
         }
       } catch {
         // ignore keepalives
       }
     }
     return () => es.close()
-  }, [projectSlug, loadProjects, loadWorkspace])
+  }, [loadProjects, loadWorkspace, flash])
 
-  // Global Cmd+K search shortcut
+  // Global Cmd+K / Ctrl+K command palette shortcut
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault()
-        document.getElementById('global-search')?.focus()
+        setPaletteOpen((o) => !o)
       }
     }
     window.addEventListener('keydown', onKey)
@@ -269,20 +405,32 @@ export default function App() {
   }, [])
 
   const activeProject = projects.find((p) => p.slug === projectSlug)
-  const projectName = projectSlug === 'all' ? 'All Projects' : activeProject?.name || overview?.project.name || projectSlug || 'Review Hub'
+  const projectName =
+    projectSlug === 'all' ? 'All Projects' : activeProject?.name || overview?.project.name || projectSlug || 'Review Hub'
   const departments = overview?.departments || []
   const deptDefs = useMemo(
     () => departments.map((d) => ({ id: d.id, name: d.name, agents: d.agents })),
     [departments],
   )
-  const deptName = (id: string) => departments.find((d) => d.id === id)?.name || id
+  const deptName = useCallback(
+    (id: string) => departments.find((d) => d.id === id)?.name || id,
+    [departments],
+  )
 
   const waitingReviews = overview?.reviews_waiting || []
   const needsCount = overview?.counts.needs_you || 0
 
+  // Dynamic browser tab title with live Needs-You count
+  useEffect(() => {
+    const prefix = needsCount > 0 ? `(${needsCount}) ` : ''
+    document.title = `${prefix}${projectName} · Review Hub`
+  }, [needsCount, projectName])
+
   const openReview = (id: string, fromTriage = false) => {
     setSelectedReviewId(id)
     setTriage(fromTriage)
+    if (fromTriage) setTriageSkipped([])
+    setMobileMenuOpen(false)
   }
 
   const refreshAll = useCallback(
@@ -290,6 +438,7 @@ export default function App() {
       if (msg) flash(msg)
       await loadProjects()
       if (projectSlug) await loadWorkspace(projectSlug)
+      setBoardRefreshKey((n) => n + 1)
     },
     [flash, loadProjects, loadWorkspace, projectSlug],
   )
@@ -299,15 +448,50 @@ export default function App() {
     const ov = await api.getOverview(projectSlug)
     setOverview(ov)
     const remaining = ov.reviews_waiting.filter((r) => r.id !== selectedReviewId)
-    if (remaining.length > 0) {
-      setSelectedReviewId(remaining[0].id)
+    const unskipped = remaining.filter((r) => !triageSkipped.includes(r.id))
+    const next = unskipped[0] || remaining[0]
+    if (next) {
+      setSelectedReviewId(next.id)
     } else {
       setSelectedReviewId(null)
       setTriage(false)
+      setTriageSkipped([])
       setView('needs')
       flash('Triage queue cleared!')
     }
     loadProjects()
+  }
+
+  const handleTriageSkip = () => {
+    if (!selectedReviewId || waitingReviews.length <= 1) return
+    const nextSkipped = Array.from(new Set([...triageSkipped, selectedReviewId]))
+    setTriageSkipped(nextSkipped)
+    const unskipped = waitingReviews.filter((r) => !nextSkipped.includes(r.id))
+    if (unskipped.length > 0) {
+      setSelectedReviewId(unskipped[0].id)
+    } else {
+      // Wrap around cleanly
+      setTriageSkipped([selectedReviewId])
+      const other = waitingReviews.find((r) => r.id !== selectedReviewId)
+      if (other) setSelectedReviewId(other.id)
+    }
+  }
+
+  const copyPowWowReviewPrompt = async (r: ReviewSummary) => {
+    const pwQs =
+      r.latest_feedback?.answers
+        .filter((a) => a.pow_wow)
+        .map((a) => `- ${a.question}${a.comment ? ` (${a.comment})` : ''}`) || []
+    const text = [
+      `Pow wow on review ${r.id} (${r.title}):`,
+      ...(pwQs.length ? pwQs : ['(Flagged for discussion)']),
+    ].join('\n')
+    try {
+      await navigator.clipboard.writeText(text)
+      flash('Pow Wow prompt copied to clipboard')
+    } catch {
+      flash('Could not copy to clipboard')
+    }
   }
 
   const agents = useMemo(
@@ -315,50 +499,125 @@ export default function App() {
     [reviews],
   )
 
-  const filteredReviews = useMemo(() => {
+  // Group into threads FIRST, then filter—so round pills stay intact even when filtering by status!
+  const displayCards = useMemo(() => {
     const needle = search.trim().toLowerCase()
-    return reviews.filter((r) => {
+    const matchesSearch = (r: ReviewSummary) => {
+      if (!needle) return true
+      const qText = (r.questions || []).map((x) => `${x.q} ${x.options.join(' ')}`).join(' ')
+      return `${r.title} ${r.id} ${r.work_order} ${r.dept} ${r.agent} ${r.note} ${r.thread_key} ${qText}`
+        .toLowerCase()
+        .includes(needle)
+    }
+    const matchesReview = (r: ReviewSummary) => {
+      if (statusFilter === 'all' && hideSuperseded && r.status === 'superseded') return false
       if (statusFilter !== 'all' && r.status !== statusFilter) return false
       if (deptFilter && r.dept !== deptFilter) return false
       if (agentFilter && r.agent !== agentFilter) return false
-      if (needle && !`${r.title} ${r.id} ${r.work_order} ${r.dept} ${r.agent} ${r.note} ${r.thread_key}`.toLowerCase().includes(needle)) {
+      return matchesSearch(r)
+    }
+
+    let cards: Array<{ lead: ReviewSummary; rounds: ReviewSummary[] }>
+    if (!groupedByThread) {
+      cards = reviews.filter(matchesReview).map((r) => ({ lead: r, rounds: [r] }))
+    } else {
+      const byKey = new Map<string, ReviewSummary[]>()
+      const order: string[] = []
+      for (const r of reviews) {
+        const key = r.thread_key ? `thread:${r.project_slug}:${r.thread_key}` : `single:${r.id}`
+        if (!byKey.has(key)) {
+          byKey.set(key, [])
+          order.push(key)
+        }
+        byKey.get(key)!.push(r)
+      }
+      cards = []
+      for (const k of order) {
+        const rounds = byKey.get(k)!
+        const lead = rounds[0]
+        if (deptFilter && lead.dept !== deptFilter) continue
+        if (agentFilter && !rounds.some((r) => r.agent === agentFilter)) continue
+        if (statusFilter === 'all' && hideSuperseded && lead.status === 'superseded') continue
+        if (statusFilter !== 'all' && !rounds.some((r) => r.status === statusFilter)) continue
+        if (needle && !rounds.some(matchesSearch)) continue
+        // If filtering by a specific status, prefer showing the matching round as lead
+        const displayLead = statusFilter !== 'all' ? rounds.find((r) => r.status === statusFilter) || lead : lead
+        cards.push({ lead: displayLead, rounds })
+      }
+    }
+
+    const attnRank = (s: string) =>
+      s === 'needs_review' ? 0 : s === 'pow_wow' ? 1 : s === 'changes_requested' ? 2 : s === 'answered' ? 3 : 4
+
+    cards.sort((a, b) => {
+      if (sortBy === 'attention') {
+        return attnRank(a.lead.status) - attnRank(b.lead.status) || b.lead.created_at.localeCompare(a.lead.created_at)
+      }
+      if (sortBy === 'updated') return b.lead.updated_at.localeCompare(a.lead.updated_at)
+      if (sortBy === 'work_order') {
+        return (a.lead.work_order || 'ZZZ').localeCompare(b.lead.work_order || 'ZZZ')
+      }
+      if (sortBy === 'redlines') {
+        return b.lead.redline_count - a.lead.redline_count || b.lead.created_at.localeCompare(a.lead.created_at)
+      }
+      return b.lead.created_at.localeCompare(a.lead.created_at)
+    })
+    return cards
+  }, [reviews, groupedByThread, statusFilter, hideSuperseded, deptFilter, agentFilter, search, sortBy])
+
+  const filteredTickets = useMemo(() => {
+    const q = ticketSearch.trim().toLowerCase()
+    return tickets.filter((t) => {
+      if (ticketStatusFilter !== 'all' && t.status !== ticketStatusFilter) return false
+      if (ticketPriorityFilter !== 'all' && t.priority !== ticketPriorityFilter) return false
+      if (ticketAreaFilter && t.area !== ticketAreaFilter) return false
+      if (q && !`${t.id} ${t.title} ${t.details} ${t.area} ${t.type} ${t.filed_as} ${t.review_id}`.toLowerCase().includes(q)) {
         return false
       }
       return true
     })
-  }, [reviews, statusFilter, deptFilter, agentFilter, search])
+  }, [tickets, ticketSearch, ticketStatusFilter, ticketPriorityFilter, ticketAreaFilter])
 
-  // Real thread grouping: collapses reviews sharing thread_key into one card with round links
-  const displayCards = useMemo(() => {
-    if (!groupedByThread) {
-      return filteredReviews.map((r) => ({ lead: r, rounds: [r] }))
+  const projectMilestones = useMemo(() => {
+    const ms = new Set<string>()
+    if (overview?.project.milestone) ms.add(overview.project.milestone)
+    for (const d of departments) {
+      for (const k of Object.keys(d.board?.by_milestone || {})) ms.add(k)
     }
-    const byKey = new Map<string, ReviewSummary[]>()
-    const order: string[] = []
-    for (const r of filteredReviews) {
-      const key = r.thread_key ? `thread:${r.project_slug}:${r.thread_key}` : `single:${r.id}`
-      if (!byKey.has(key)) {
-        byKey.set(key, [])
-        order.push(key)
-      }
-      byKey.get(key)!.push(r)
-    }
-    return order.map((k) => {
-      const list = byKey.get(k)!
-      return { lead: list[0], rounds: list }
-    })
-  }, [filteredReviews, groupedByThread])
+    return Array.from(ms).sort()
+  }, [overview, departments])
 
   const selectedSummary = reviews.find((r) => r.id === selectedReviewId)
 
+  const navigateView = (nextView: ViewId) => {
+    setView(nextView)
+    setSelectedReviewId(null)
+    setTriage(false)
+    if (nextView === 'reviews') setDeptFilter('')
+    setMobileMenuOpen(false)
+  }
+
   return (
     <div className="app">
+      {/* Mobile drawer backdrop */}
+      {mobileMenuOpen && (
+        <div className="mobile-drawer-backdrop" onClick={() => setMobileMenuOpen(false)} />
+      )}
+
       {/* Sidebar */}
-      <aside className="sidebar">
+      <aside className={`sidebar ${mobileMenuOpen ? 'open' : ''}`}>
         <div className="brand">
           <span className="brand-mark">R</span>
           <span>review hub</span>
           <small>STUDIO</small>
+          <button
+            className="btn ghost sm mobile-only"
+            style={{ marginLeft: 'auto' }}
+            onClick={() => setMobileMenuOpen(false)}
+            aria-label="Close navigation"
+          >
+            <X size={15} />
+          </button>
         </div>
 
         <div className="workspace">
@@ -371,11 +630,13 @@ export default function App() {
                 setProjectSlug(e.target.value)
                 setSelectedReviewId(null)
                 setDeptFilter('')
+                setMobileMenuOpen(false)
               }}
             >
               {projects.map((p) => (
                 <option key={p.slug} value={p.slug}>
-                  {p.name}{p.needs_you_count > 0 ? ` (${p.needs_you_count})` : ''}
+                  {p.name}
+                  {p.needs_you_count > 0 ? ` (${p.needs_you_count})` : ''}
                 </option>
               ))}
               <option value="all">All Projects</option>
@@ -397,12 +658,7 @@ export default function App() {
             <button
               key={id}
               className={`nav-item ${view === id && !selectedReviewId ? 'active' : ''}`}
-              onClick={() => {
-                setView(id)
-                setSelectedReviewId(null)
-                setTriage(false)
-                if (id === 'reviews') setDeptFilter('')
-              }}
+              onClick={() => navigateView(id)}
             >
               <Icon />
               <span>{label}</span>
@@ -424,6 +680,7 @@ export default function App() {
                 setStatusFilter('all')
                 setSelectedReviewId(null)
                 setView('reviews')
+                setMobileMenuOpen(false)
               }}
             >
               <i
@@ -442,10 +699,15 @@ export default function App() {
         </div>
 
         <div className="sidebar-foot">
-          <span className="live-dot" title="Connected to Review Hub API" />
+          <span
+            className={`live-dot ${sseStatus === 'error' ? 'offline' : sseStatus === 'connecting' ? 'connecting' : ''}`}
+            title={`SSE stream: ${sseStatus}`}
+          />
           <div style={{ minWidth: 0 }}>
             <div style={{ fontSize: 11.5, fontWeight: 600 }}>Guenhyvar Hub</div>
-            <span className="muted" style={{ fontSize: 10.5 }}>Live SQLite + API</span>
+            <span className="muted" style={{ fontSize: 10.5 }}>
+              {sseStatus === 'connected' ? 'Live SSE connected' : sseStatus === 'error' ? 'Reconnecting…' : 'Connecting…'}
+            </span>
           </div>
         </div>
       </aside>
@@ -453,6 +715,14 @@ export default function App() {
       {/* Main Content */}
       <main className="main">
         <header className="topbar">
+          <button
+            className="btn ghost sm mobile-only"
+            onClick={() => setMobileMenuOpen(true)}
+            aria-label="Open menu"
+          >
+            <Menu size={17} />
+          </button>
+
           <div className="crumb">
             {projectName} <span style={{ padding: '0 6px', color: '#555b61' }}>/</span>{' '}
             <strong>
@@ -471,37 +741,42 @@ export default function App() {
           </div>
 
           <div className="top-actions">
-            <div className="search-box">
+            <button
+              className="search-trigger"
+              onClick={() => setPaletteOpen(true)}
+              title="Open Command Palette (⌘K)"
+            >
               <Search size={13} />
-              <input
-                id="global-search"
-                placeholder="Search reviews..."
-                value={search}
-                onChange={(e) => {
-                  setSearch(e.target.value)
-                  if (e.target.value) {
-                    setView('reviews')
-                    setSelectedReviewId(null)
-                  }
-                }}
-              />
+              <span>Jump or search…</span>
               <kbd>⌘K</kbd>
-            </div>
+            </button>
             {waitingReviews.length > 0 && (
               <button className="btn" onClick={() => openReview(waitingReviews[0].id, true)}>
                 <Sparkles size={13} color="var(--orange)" /> Start Triage <span className="mono">{waitingReviews.length}</span>
               </button>
             )}
-            <button className="btn primary" onClick={() => setTicketOpen(true)}>
+            <button className="btn primary" onClick={() => setTicketModalCtx({ open: true })}>
               <Plus size={14} /> Ticket
             </button>
           </div>
         </header>
 
+        {connectionErr && (
+          <div className="conn-banner">
+            <AlertTriangle size={14} />
+            <span style={{ flex: 1 }}>{connectionErr}</span>
+            <button className="btn sm" onClick={() => refreshAll()}>
+              <RefreshCw size={12} /> Retry
+            </button>
+          </div>
+        )}
+
         {selectedReviewId ? (
           <ReviewDetail
             reviewId={selectedReviewId}
             projectName={projectName}
+            deptName={deptName}
+            refreshKey={detailRefreshKey}
             triage={triage}
             triageRemaining={waitingReviews.length}
             onBack={() => {
@@ -510,7 +785,15 @@ export default function App() {
             }}
             onOpenReview={(id) => openReview(id, false)}
             onTriageNext={handleTriageNext}
+            onTriageSkip={handleTriageSkip}
             onMutated={(msg) => refreshAll(msg)}
+            onCreateTicket={(opts) =>
+              setTicketModalCtx({
+                open: true,
+                mediaFilename: opts?.mediaFilename,
+                detailsPrefix: opts?.detailsPrefix,
+              })
+            }
           />
         ) : (
           <div className="content">
@@ -535,7 +818,7 @@ export default function App() {
                     <div className="hero-icon"><Sparkles size={18} /></div>
                     <div>
                       <h2>{waitingReviews.length} review{waitingReviews.length === 1 ? '' : 's'} waiting for your input</h2>
-                      <p>Step through them back-to-back in Triage Mode using 1–4, P (Pow Wow), and ⌘↵.</p>
+                      <p>Step through them back-to-back in Triage Mode using J/K, 1–5, P (Pow Wow), S (Skip), and ⌘↵.</p>
                     </div>
                     <button className="btn primary" onClick={() => openReview(waitingReviews[0].id, true)}>
                       Review Next ({waitingReviews.length}) <ArrowRight size={13} />
@@ -581,6 +864,16 @@ export default function App() {
                             <button
                               className="btn ghost sm"
                               onClick={async () => {
+                                await navigator.clipboard.writeText(`Pow wow on ${d.ref_id || d.title}: ${d.title}`).catch(() => {})
+                                flash('Pow Wow prompt copied')
+                              }}
+                              title="Copy prompt for chat"
+                            >
+                              <ClipboardCopy size={12} /> Copy
+                            </button>
+                            <button
+                              className="btn ghost sm"
+                              onClick={async () => {
                                 await api.answerDecision(d.id, { answer: 'Resolved in chat', resolve: true })
                                 refreshAll('Marked Pow Wow resolved')
                               }}
@@ -608,8 +901,24 @@ export default function App() {
                             </div>
                           </div>
                           <div className="row-actions">
+                            <button
+                              className="btn ghost sm"
+                              onClick={() => copyPowWowReviewPrompt(r)}
+                              title="Copy Pow Wow prompt for chat"
+                            >
+                              <ClipboardCopy size={12} /> Copy
+                            </button>
+                            <button
+                              className="btn ghost sm"
+                              onClick={async () => {
+                                await api.updateReview(r.id, { status: 'approved' })
+                                refreshAll('Marked Pow Wow review resolved')
+                              }}
+                            >
+                              Mark resolved
+                            </button>
                             <button className="btn sm" onClick={() => openReview(r.id)}>
-                              Open Review <ArrowRight size={12} />
+                              Open <ArrowRight size={12} />
                             </button>
                           </div>
                         </div>
@@ -618,7 +927,7 @@ export default function App() {
                   </>
                 )}
 
-                {/* Reviews Waiting */}
+                {/* Reviews Waiting (full-row clickable!) */}
                 {waitingReviews.length > 0 && (
                   <>
                     <div className="section-head">
@@ -638,16 +947,31 @@ export default function App() {
                     </div>
                     <div className="review-list">
                       {waitingReviews.map((r) => (
-                        <div className="review-row" key={r.id}>
+                        <div
+                          className="review-row clickable"
+                          key={r.id}
+                          onClick={() => openReview(r.id)}
+                          role="button"
+                          tabIndex={0}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter' || e.key === ' ') {
+                              e.preventDefault()
+                              openReview(r.id)
+                            }
+                          }}
+                        >
                           {r.thumb_url ? (
                             <img className="thumb" src={r.thumb_url} alt="" loading="lazy" />
                           ) : (
                             <div className="thumb-placeholder">
-                              {r.thumb_kind === 'video' ? <Film size={18} /> : <ImageIcon size={18} />}
+                              <MediaPlaceholderIcon r={r} />
                             </div>
                           )}
                           <div className="review-info">
                             <div className="row-title">{r.title}</div>
+                            {r.questions[0]?.q && (
+                              <div className="row-preview muted">Q1: {r.questions[0].q}</div>
+                            )}
                             <div className="row-meta">
                               {r.work_order && <span className="pill mono">{r.work_order}</span>}
                               <span className="pill">{deptName(r.dept)}</span>
@@ -657,7 +981,7 @@ export default function App() {
                               <span>· {formatRelativeTime(r.created_at)}</span>
                             </div>
                           </div>
-                          <div className="row-actions">
+                          <div className="row-actions" onClick={(e) => e.stopPropagation()}>
                             <button className="btn sm" onClick={() => openReview(r.id)}>
                               Open Review <ArrowRight size={12} />
                             </button>
@@ -731,7 +1055,7 @@ export default function App() {
                   ))}
                 </div>
 
-                {/* Recently Submitted */}
+                {/* Recently Submitted (includes feedback, decisions, redlines & tickets!) */}
                 {(overview?.recent_submissions.length || 0) > 0 && (
                   <div>
                     <button className="btn ghost sm" onClick={() => setShowRecent((s) => !s)} style={{ marginBottom: 10 }}>
@@ -740,7 +1064,7 @@ export default function App() {
                     </button>
                     {showRecent && (
                       <div className="queue">
-                        {overview?.recent_submissions.slice(0, 10).map((s) => (
+                        {overview?.recent_submissions.slice(0, 12).map((s) => (
                           <div className="queue-row" key={`${s.kind}-${s.id}`}>
                             <div style={{ minWidth: 0, flex: 1 }}>
                               <div className="row-title">{s.title}</div>
@@ -774,14 +1098,14 @@ export default function App() {
                     <div className="eyebrow">{projectName} / LIBRARY</div>
                     <h1>{deptFilter ? `${deptName(deptFilter)} Reviews` : 'All Reviews'}</h1>
                     <p className="subtitle">
-                      Filter by status, department, or submitting agent. Group multi-round reviews into threads.
+                      Filter by status, department, or agent. Group multi-round reviews into threads or switch to dense list view.
                     </p>
                   </div>
                 </div>
 
                 <div className="filters">
                   <input
-                    placeholder="Filter by title, work order, agent, note..."
+                    placeholder="Filter title, WO, agent, question, note…"
                     value={search}
                     onChange={(e) => setSearch(e.target.value)}
                   />
@@ -789,9 +1113,10 @@ export default function App() {
                     ['all', 'All'],
                     ['needs_review', 'Needs Review'],
                     ['pow_wow', 'Pow Wow'],
-                    ['changes_requested', 'Changes Requested'],
+                    ['changes_requested', 'Changes'],
                     ['answered', 'Answered'],
                     ['approved', 'Approved'],
+                    ['superseded', 'Superseded'],
                   ].map(([k, lbl]) => (
                     <button
                       key={k}
@@ -815,73 +1140,151 @@ export default function App() {
                       ))}
                     </select>
                   )}
+                  <select
+                    aria-label="Sort reviews"
+                    value={sortBy}
+                    onChange={(e) => setSortBy(e.target.value as SortId)}
+                    style={{ height: 32, fontSize: 12 }}
+                  >
+                    <option value="newest">Sort: Newest</option>
+                    <option value="attention">Sort: Needs attention</option>
+                    <option value="updated">Sort: Recently updated</option>
+                    <option value="work_order">Sort: Work Order</option>
+                    <option value="redlines">Sort: Most redlines</option>
+                  </select>
+                  {statusFilter === 'all' && (
+                    <button
+                      className={`btn sm ${hideSuperseded ? 'selected' : ''}`}
+                      onClick={() => setHideSuperseded((h) => !h)}
+                      title="Hide superseded earlier rounds"
+                    >
+                      {hideSuperseded ? 'Hiding superseded' : 'Showing superseded'}
+                    </button>
+                  )}
                   <button
                     className={`btn sm ${groupedByThread ? 'selected' : ''}`}
                     style={{ marginLeft: 'auto' }}
                     onClick={() => setGroupedByThread((g) => !g)}
                   >
-                    <Layers size={13} /> {groupedByThread ? 'Grouped by thread' : 'Flat chronological'}
+                    <Layers size={13} /> {groupedByThread ? 'Threads' : 'Flat'}
                   </button>
+                  <div className="seg-group" role="group" aria-label="Layout">
+                    <button
+                      className={`btn sm ${libraryLayout === 'grid' ? 'selected' : ''}`}
+                      onClick={() => setLibraryLayout('grid')}
+                      title="Gallery grid"
+                    >
+                      <Grid2X2 size={13} />
+                    </button>
+                    <button
+                      className={`btn sm ${libraryLayout === 'list' ? 'selected' : ''}`}
+                      onClick={() => setLibraryLayout('list')}
+                      title="Compact list"
+                    >
+                      <List size={13} />
+                    </button>
+                  </div>
                 </div>
 
                 <div className="section-head">
                   <h2>{displayCards.length} {groupedByThread ? 'threads / reviews' : 'reviews'}</h2>
-                  <span className="subcount mono">({filteredReviews.length} total)</span>
+                  <span className="subcount mono">({reviews.length} total in project)</span>
                 </div>
 
-                <div className="gallery">
-                  {displayCards.map(({ lead, rounds }) => (
-                    <div className="gallery-card" key={lead.id} onClick={() => openReview(lead.id)}>
-                      <div className="gallery-thumb">
-                        {lead.thumb_url ? (
-                          lead.thumb_kind === 'video' && !lead.thumb_url.includes('/thumb') ? (
-                            <video src={lead.thumb_url} muted preload="metadata" />
+                {libraryLayout === 'list' ? (
+                  <div className="panel" style={{ overflowX: 'auto' }}>
+                    <table className="table">
+                      <thead>
+                        <tr>
+                          <th>WO</th>
+                          <th>Title</th>
+                          <th>Status</th>
+                          <th>Dept</th>
+                          <th>Agent</th>
+                          <th className="num">Media / Qs / RL</th>
+                          <th className="num">Created</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {displayCards.map(({ lead, rounds }) => (
+                          <tr key={lead.id} className="clickable" onClick={() => openReview(lead.id)}>
+                            <td className="mono">{lead.work_order || '—'}</td>
+                            <td>
+                              <strong>{lead.title}</strong>
+                              {rounds.length > 1 && (
+                                <span className="pill blue" style={{ marginLeft: 7 }}>{rounds.length} rounds</span>
+                              )}
+                            </td>
+                            <td>
+                              <span className={`pill ${statusPillClass(lead.status)}`}>{formatStatusLabel(lead.status)}</span>
+                            </td>
+                            <td className="muted">{deptName(lead.dept)}</td>
+                            <td className="muted">{lead.agent || '—'}</td>
+                            <td className="num mono muted">
+                              {lead.media_count}f · {lead.question_count}q · {lead.redline_count}rl
+                            </td>
+                            <td className="num muted">{formatRelativeTime(lead.created_at)}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                ) : (
+                  <div className="gallery">
+                    {displayCards.map(({ lead, rounds }) => (
+                      <div className="gallery-card" key={lead.id} onClick={() => openReview(lead.id)}>
+                        <div className="gallery-thumb">
+                          {lead.thumb_url ? (
+                            lead.thumb_kind === 'video' && !lead.thumb_url.includes('/thumb') ? (
+                              <video src={lead.thumb_url} muted preload="metadata" />
+                            ) : (
+                              <img src={lead.thumb_url} alt="" loading="lazy" />
+                            )
                           ) : (
-                            <img src={lead.thumb_url} alt="" loading="lazy" />
-                          )
-                        ) : (
-                          <div className="empty-thumb"><ImageIcon size={24} /></div>
-                        )}
-                      </div>
-                      <div className="gallery-copy">
-                        <div className="row-meta">
-                          {lead.work_order && <span className="pill mono">{lead.work_order}</span>}
-                          <span className={`pill ${statusPillClass(lead.status)}`}>{formatStatusLabel(lead.status)}</span>
-                          <span className="pill">{deptName(lead.dept)}</span>
-                          {rounds.length > 1 && (
-                            <span className="pill blue">{rounds.length} rounds</span>
+                            <div className="empty-thumb">
+                              <MediaPlaceholderIcon r={lead} />
+                            </div>
                           )}
                         </div>
-                        <h3>{lead.title}</h3>
-                        {lead.note && <div className="gallery-note">{lead.note}</div>}
-                        <div className="row-meta">
-                          {lead.agent && <span>{lead.agent} ·</span>}
-                          <span>{lead.media_count} file{lead.media_count === 1 ? '' : 's'}</span>
-                          {lead.question_count > 0 && <span>· {lead.question_count} Qs</span>}
-                          {lead.redline_count > 0 && <span>· {lead.redline_count} redlines</span>}
-                          <span style={{ marginLeft: 'auto' }}>{formatRelativeTime(lead.created_at)}</span>
-                        </div>
-                        {rounds.length > 1 && (
-                          <div className="thread-rounds-strip" onClick={(e) => e.stopPropagation()}>
-                            {rounds.slice(0, 5).map((rd, idx) => (
-                              <button
-                                key={rd.id}
-                                className={`btn ghost sm mono ${idx === 0 ? 'primary' : ''}`}
-                                onClick={() => openReview(rd.id)}
-                                title={rd.title}
-                              >
-                                {rd.round_label || `v${rounds.length - idx}`}
-                              </button>
-                            ))}
-                            {rounds.length > 5 && <span className="muted" style={{ fontSize: 11 }}>+{rounds.length - 5}</span>}
+                        <div className="gallery-copy">
+                          <div className="row-meta">
+                            {lead.work_order && <span className="pill mono">{lead.work_order}</span>}
+                            <span className={`pill ${statusPillClass(lead.status)}`}>{formatStatusLabel(lead.status)}</span>
+                            <span className="pill">{deptName(lead.dept)}</span>
+                            {rounds.length > 1 && <span className="pill blue">{rounds.length} rounds</span>}
                           </div>
-                        )}
+                          <h3>{lead.title}</h3>
+                          {lead.note && <div className="gallery-note">{lead.note}</div>}
+                          <div className="row-meta">
+                            {lead.agent && <span>{lead.agent} ·</span>}
+                            <span>{lead.media_count} file{lead.media_count === 1 ? '' : 's'}</span>
+                            {lead.question_count > 0 && <span>· {lead.question_count} Qs</span>}
+                            {lead.redline_count > 0 && <span>· {lead.redline_count} redlines</span>}
+                            <span style={{ marginLeft: 'auto' }}>{formatRelativeTime(lead.created_at)}</span>
+                          </div>
+                          {rounds.length > 1 && (
+                            <div className="thread-rounds-strip" onClick={(e) => e.stopPropagation()}>
+                              {rounds.slice(0, 5).map((rd, idx) => (
+                                <button
+                                  key={rd.id}
+                                  className={`btn ghost sm mono ${idx === 0 ? 'primary' : ''}`}
+                                  onClick={() => openReview(rd.id)}
+                                  title={rd.title}
+                                >
+                                  {rd.round_label || `v${rounds.length - idx}`}
+                                </button>
+                              ))}
+                              {rounds.length > 5 && <span className="muted" style={{ fontSize: 11 }}>+{rounds.length - 5}</span>}
+                            </div>
+                          )}
+                        </div>
                       </div>
-                    </div>
-                  ))}
-                </div>
+                    ))}
+                  </div>
+                )}
+
                 {displayCards.length === 0 && (
-                  <div className="panel" style={{ padding: 36, textAlign: 'center' }}>
+                  <div className="panel" style={{ padding: 36, textAlign: 'center', marginTop: 14 }}>
                     <AlertTriangle size={20} className="muted" style={{ marginBottom: 8 }} />
                     <div>No reviews match your current filters.</div>
                   </div>
@@ -900,11 +1303,11 @@ export default function App() {
                   setView('reviews')
                 }}
                 onOpenReview={(rid) => openReview(rid)}
-                onNewTicket={() => setTicketOpen(true)}
+                onNewTicket={() => setTicketModalCtx({ open: true })}
               />
             )}
 
-            {/* VIEW 4: TICKETS */}
+            {/* VIEW 4: TICKETS (with filters, inline edit, screenshot previews & delete!) */}
             {view === 'tickets' && (
               <>
                 <div className="page-title">
@@ -915,16 +1318,61 @@ export default function App() {
                       Bugs, ideas, art notes, and tasks filed for agents to pick up and triage into the backlog.
                     </p>
                   </div>
-                  <button className="btn primary" onClick={() => setTicketOpen(true)}>
+                  <button className="btn primary" onClick={() => setTicketModalCtx({ open: true })}>
                     <Plus size={14} /> New Ticket
                   </button>
                 </div>
 
+                {tickets.length > 0 && (
+                  <div className="filters">
+                    <input
+                      placeholder="Filter tickets…"
+                      value={ticketSearch}
+                      onChange={(e) => setTicketSearch(e.target.value)}
+                    />
+                    {['all', 'inbox', 'collected', 'filed'].map((st) => (
+                      <button
+                        key={st}
+                        className={`btn sm ${ticketStatusFilter === st ? 'selected' : ''}`}
+                        onClick={() => setTicketStatusFilter(st)}
+                      >
+                        {st === 'all' ? 'All statuses' : st}
+                      </button>
+                    ))}
+                    <select
+                      aria-label="Filter tickets by priority"
+                      value={ticketPriorityFilter}
+                      onChange={(e) => setTicketPriorityFilter(e.target.value)}
+                      style={{ height: 32, fontSize: 12 }}
+                    >
+                      <option value="all">All priorities</option>
+                      <option value="now">now</option>
+                      <option value="soon">soon</option>
+                      <option value="later">later</option>
+                    </select>
+                    <select
+                      aria-label="Filter tickets by area"
+                      value={ticketAreaFilter}
+                      onChange={(e) => setTicketAreaFilter(e.target.value)}
+                      style={{ height: 32, fontSize: 12 }}
+                    >
+                      <option value="">All areas</option>
+                      {departments.map((d) => (
+                        <option key={d.id} value={d.id}>{d.name}</option>
+                      ))}
+                      <option value="unsure">unsure</option>
+                      <option value="kit">kit</option>
+                    </select>
+                  </div>
+                )}
+
                 <div className="panel" style={{ overflowX: 'auto' }}>
-                  {tickets.length === 0 ? (
+                  {filteredTickets.length === 0 ? (
                     <div style={{ padding: 40, textAlign: 'center' }}>
                       <ClipboardList size={24} className="muted" style={{ marginBottom: 8 }} />
-                      <div style={{ fontWeight: 600 }}>No tickets yet</div>
+                      <div style={{ fontWeight: 600 }}>
+                        {tickets.length === 0 ? 'No tickets yet' : 'No tickets match your filters'}
+                      </div>
                       <p className="subtitle" style={{ marginTop: 4 }}>
                         Click <strong>+ Ticket</strong> from anywhere to send work to the studio.
                       </p>
@@ -941,35 +1389,88 @@ export default function App() {
                           <th>Milestone</th>
                           <th>Status</th>
                           <th>Filed As</th>
+                          <th></th>
                         </tr>
                       </thead>
                       <tbody>
-                        {tickets.map((t) => (
+                        {filteredTickets.map((t) => (
                           <tr key={t.id}>
                             <td className="mono">{t.id}</td>
                             <td>
                               <strong>{t.title}</strong>
-                              {t.details && <div className="muted" style={{ fontSize: 11.5, marginTop: 3 }}>{t.details}</div>}
-                              {t.review_id && (
-                                <button
-                                  className="btn ghost sm"
-                                  style={{ marginTop: 4, paddingLeft: 0 }}
-                                  onClick={() => openReview(t.review_id)}
-                                >
-                                  Linked review: {t.review_id} <ArrowRight size={11} />
-                                </button>
+                              {t.details && (
+                                <div className="muted" style={{ fontSize: 11.5, marginTop: 3, whiteSpace: 'pre-wrap' }}>
+                                  {t.details}
+                                </div>
                               )}
+                              <div className="row-meta" style={{ marginTop: 5 }}>
+                                {t.review_id && (
+                                  <button
+                                    className="btn ghost sm"
+                                    style={{ paddingLeft: 0 }}
+                                    onClick={() => openReview(t.review_id)}
+                                  >
+                                    Review: {t.review_id} <ArrowRight size={11} />
+                                  </button>
+                                )}
+                                {t.media_filename && <span className="pill mono">{t.media_filename}</span>}
+                                {t.attachment_url && (
+                                  <button
+                                    className="btn ghost sm"
+                                    onClick={() => setPreviewTicketShot(t.attachment_url!)}
+                                  >
+                                    <ImageIcon size={12} /> Screenshot
+                                  </button>
+                                )}
+                              </div>
                             </td>
                             <td><span className="pill">{t.type}</span></td>
                             <td>{t.area}</td>
-                            <td><span className={`pill ${t.priority === 'now' ? 'red' : ''}`}>{t.priority}</span></td>
+                            <td>
+                              <select
+                                aria-label="Ticket priority"
+                                className={`inline-select ${t.priority === 'now' ? 'red' : ''}`}
+                                value={t.priority}
+                                onChange={async (e) => {
+                                  await api.updateTicket(t.id, { priority: e.target.value })
+                                  refreshAll('Updated ticket priority')
+                                }}
+                              >
+                                <option value="now">now</option>
+                                <option value="soon">soon</option>
+                                <option value="later">later</option>
+                              </select>
+                            </td>
                             <td className="mono">{t.milestone}</td>
                             <td>
-                              <span className={`pill ${t.status === 'filed' ? 'green' : t.status === 'collected' ? 'blue' : 'amber'}`}>
-                                {t.status}
-                              </span>
+                              <select
+                                aria-label="Ticket status"
+                                className={`inline-select ${statusPillClass(t.status)}`}
+                                value={t.status}
+                                onChange={async (e) => {
+                                  await api.updateTicket(t.id, { status: e.target.value })
+                                  refreshAll('Updated ticket status')
+                                }}
+                              >
+                                <option value="inbox">inbox</option>
+                                <option value="collected">collected</option>
+                                <option value="filed">filed</option>
+                              </select>
                             </td>
                             <td className="mono">{t.filed_as || '—'}</td>
+                            <td style={{ textAlign: 'right' }}>
+                              <button
+                                className="btn ghost sm"
+                                title="Delete ticket"
+                                onClick={async () => {
+                                  if (!window.confirm(`Delete ticket ${t.id}?`)) return
+                                  await api.deleteTicket(t.id)
+                                  refreshAll('Ticket deleted')
+                                }}
+                              >
+                                <Trash2 size={13} />
+                              </button>
+                            </td>
                           </tr>
                         ))}
                       </tbody>
@@ -982,21 +1483,73 @@ export default function App() {
         )}
       </main>
 
+      <CommandPalette
+        open={paletteOpen}
+        onClose={() => setPaletteOpen(false)}
+        reviews={reviews}
+        departments={departments}
+        tickets={tickets}
+        waitingCount={waitingReviews.length}
+        onOpenReview={(id) => openReview(id, false)}
+        onOpenDept={(depId) => {
+          setDeptFilter(depId)
+          setStatusFilter('all')
+          setSelectedReviewId(null)
+          setView('reviews')
+        }}
+        onNavigate={navigateView}
+        onStartTriage={() => waitingReviews[0] && openReview(waitingReviews[0].id, true)}
+        onNewTicket={() => setTicketModalCtx({ open: true })}
+      />
+
       <TicketModal
-        open={ticketOpen}
-        projectSlug={projectSlug || 'mend-river'}
+        open={ticketModalCtx.open}
+        projectSlug={projectSlug}
         projectName={projectName}
+        projects={projects}
         departments={deptDefs}
+        milestones={projectMilestones}
         defaultArea={selectedSummary?.dept || deptFilter || 'unsure'}
         linkedReviewId={selectedReviewId || ''}
         linkedReviewTitle={selectedSummary?.title || ''}
-        onClose={() => setTicketOpen(false)}
+        linkedMediaFilename={ticketModalCtx.mediaFilename}
+        initialDetailsPrefix={ticketModalCtx.detailsPrefix}
+        onClose={() => setTicketModalCtx({ open: false })}
         onCreated={() => refreshAll('Ticket added to inbox')}
       />
 
+      {previewTicketShot && (
+        <div className="modal-backdrop" onClick={() => setPreviewTicketShot(null)}>
+          <div className="studio" style={{ height: 'auto', maxHeight: '90vh' }} onClick={(e) => e.stopPropagation()}>
+            <div className="studio-bar">
+              <strong>Ticket Screenshot</strong>
+              <button className="btn ghost sm" style={{ marginLeft: 'auto' }} onClick={() => setPreviewTicketShot(null)}>
+                <X size={15} />
+              </button>
+            </div>
+            <div style={{ padding: 14, textAlign: 'center', background: '#141517', overflow: 'auto' }}>
+              <img src={previewTicketShot} alt="Ticket attachment" style={{ maxWidth: '100%', maxHeight: '76vh' }} />
+            </div>
+          </div>
+        </div>
+      )}
+
       {notice && (
         <div className="notice">
-          <Check size={14} /> {notice}
+          <Check size={14} />
+          <span>{notice.msg}</span>
+          {notice.actionLabel && notice.onAction && (
+            <button
+              className="btn sm primary"
+              style={{ marginLeft: 6 }}
+              onClick={() => {
+                notice.onAction?.()
+                setNotice(null)
+              }}
+            >
+              {notice.actionLabel}
+            </button>
+          )}
         </div>
       )}
     </div>

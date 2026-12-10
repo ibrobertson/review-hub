@@ -1,35 +1,54 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   ArrowLeft,
+  ArrowLeftRight,
   Box,
   Check,
   ChevronLeft,
   ChevronRight,
+  ClipboardCopy,
   Code2,
+  Columns2,
   Download,
+  Edit3,
   FileText,
   Film,
+  Grid2X2,
+  History,
   Image as ImageIcon,
+  Layers,
+  Link2,
   MessageSquare,
   Music,
   Paperclip,
+  Plus,
+  Quote,
+  SkipForward,
+  Sparkles,
+  Ticket,
   Trash2,
   X,
 } from 'lucide-react'
 import type { AnswerItem, MediaItem, RedlineEntry, ReviewDetailPayload } from '../types'
 import { api, formatRelativeTime, formatStatusLabel, statusPillClass } from '../api'
-import { MarkdownView } from './MarkdownView'
-import { RedlineStudio } from './RedlineStudio'
+import { extractMarkdownHeadings, MarkdownView } from './MarkdownView'
+import { RedlineStudio, type CapturedFrameInput } from './RedlineStudio'
+import { ModelViewerCard } from './ModelViewerCard'
+import { AudioPlayerCard } from './AudioPlayerCard'
 
 interface ReviewDetailProps {
   reviewId: string
   projectName: string
+  deptName: (id: string) => string
+  refreshKey?: number
   triage: boolean
   triageRemaining: number
   onBack: () => void
   onOpenReview: (id: string) => void
   onTriageNext: () => void
+  onTriageSkip?: () => void
   onMutated: (toast: string) => void
+  onCreateTicket?: (opts?: { mediaFilename?: string; detailsPrefix?: string }) => void
 }
 
 interface QuestionDraft {
@@ -39,96 +58,237 @@ interface QuestionDraft {
   powWow: boolean
 }
 
+interface StoredDraft {
+  drafts: QuestionDraft[]
+  generalComment: string
+  savedAt: number
+}
+
+const DRAFT_KEY_PREFIX = 'rh-draft:'
+
+function loadStoredDraft(reviewId: string): StoredDraft | null {
+  try {
+    const raw = window.localStorage.getItem(`${DRAFT_KEY_PREFIX}${reviewId}`)
+    if (!raw) return null
+    return JSON.parse(raw) as StoredDraft
+  } catch {
+    return null
+  }
+}
+
+function saveStoredDraft(reviewId: string, draft: StoredDraft) {
+  try {
+    window.localStorage.setItem(`${DRAFT_KEY_PREFIX}${reviewId}`, JSON.stringify(draft))
+  } catch {
+    // ignore quota errors
+  }
+}
+
+function clearStoredDraft(reviewId: string) {
+  try {
+    window.localStorage.removeItem(`${DRAFT_KEY_PREFIX}${reviewId}`)
+  } catch {
+    // ignore
+  }
+}
+
 export function ReviewDetail({
   reviewId,
   projectName,
+  deptName,
+  refreshKey = 0,
   triage,
   triageRemaining,
   onBack,
   onOpenReview,
   onTriageNext,
+  onTriageSkip,
   onMutated,
+  onCreateTicket,
 }: ReviewDetailProps) {
   const [data, setData] = useState<ReviewDetailPayload | null>(null)
   const [loading, setLoading] = useState(true)
+  const [loadError, setLoadError] = useState('')
+  const [submitError, setSubmitError] = useState('')
+
+  // Media view & compare state
   const [mode, setMode] = useState<'grid' | 'side' | 'wipe'>('grid')
+  const [gridCols, setGridCols] = useState<1 | 2 | 3>(2)
   const [wipePos, setWipePos] = useState(50)
+  const [wiping, setWiping] = useState(false)
+  const [leftSourceRoundId, setLeftSourceRoundId] = useState<string>('') // '' = current review
   const [leftIdx, setLeftIdx] = useState(0)
   const [rightIdx, setRightIdx] = useState(1)
   const wipeRef = useRef<HTMLDivElement>(null)
   const [wipeWidth, setWipeWidth] = useState(800)
 
-  const [studioIdx, setStudioIdx] = useState<number | null>(null)
+  // Sibling round cache (for Cross-Round Compare + Previous Round Notes drawer)
+  const [roundCache, setRoundCache] = useState<Record<string, ReviewDetailPayload>>({})
+  const [showPrevRoundDrawer, setShowPrevRoundDrawer] = useState(false)
+
+  // Redline studio modal state
+  const [studioState, setStudioState] = useState<{
+    index: number
+    editingRedline?: RedlineEntry | null
+    capturedFrame?: CapturedFrameInput | null
+  } | null>(null)
   const [previewRedline, setPreviewRedline] = useState<RedlineEntry | null>(null)
 
+  // Attachments & Doc review mode
   const [openAttId, setOpenAttId] = useState<number | null>(null)
+  const [activeDocAttId, setActiveDocAttId] = useState<number | null>(null)
   const [attTexts, setAttTexts] = useState<Record<number, { text: string; kind: string; truncated: boolean }>>({})
 
+  // Feedback form state
   const [drafts, setDrafts] = useState<QuestionDraft[]>([])
   const [generalComment, setGeneralComment] = useState('')
   const [editing, setEditing] = useState(true)
+  const [hasUnsavedDraft, setHasUnsavedDraft] = useState(false)
+  const [restoredDraft, setRestoredDraft] = useState(false)
+  const [activeQIdx, setActiveQIdx] = useState(0)
   const [submitting, setSubmitting] = useState(false)
+  const [copiedMsg, setCopiedMsg] = useState('')
 
-  const load = useCallback(async () => {
-    setLoading(true)
-    try {
-      const res = await api.getReview(reviewId)
-      setData(res)
-      const latest = res.feedback_history[0]
-      const qs = res.review.questions || []
-      if (latest) {
-        setDrafts(
-          qs.map((q, i) => {
-            const prev = latest.answers.find((a) => a.q_index === i)
-            if (!prev) {
-              const def = q.proposal >= 0 && q.options[q.proposal] ? q.options[q.proposal] : q.options.length ? '' : '__other'
-              return { choice: def, other: '', comment: '', powWow: false }
-            }
-            if (prev.pow_wow) {
-              const def = q.proposal >= 0 && q.options[q.proposal] ? q.options[q.proposal] : ''
-              return { choice: def, other: '', comment: prev.comment || '', powWow: true }
-            }
-            if (q.options.length === 0) {
-              return { choice: '__other', other: prev.answer || '', comment: prev.comment || '', powWow: false }
-            }
-            if (q.options.includes(prev.answer)) {
-              return { choice: prev.answer, other: '', comment: prev.comment || '', powWow: false }
-            }
-            return {
-              choice: '__other',
-              other: (prev.answer || '').replace(/^Other:\s*/i, ''),
-              comment: prev.comment || '',
-              powWow: false,
-            }
-          }),
-        )
-        setGeneralComment(latest.general_comment || '')
-        setEditing(false)
-      } else {
-        setDrafts(
-          qs.map((q) => ({
-            choice: q.proposal >= 0 && q.options[q.proposal] ? q.options[q.proposal] : q.options.length ? '' : '__other',
-            other: '',
-            comment: '',
-            powWow: false,
-          })),
-        )
-        setGeneralComment('')
-        setEditing(true)
+  const flashCopied = (msg: string) => {
+    setCopiedMsg(msg)
+    window.setTimeout(() => setCopiedMsg((c) => (c === msg ? '' : c)), 2000)
+  }
+
+  const fetchRoundIfNeeded = useCallback(
+    async (rid: string) => {
+      if (!rid || rid === reviewId) return
+      if (roundCache[rid]) return
+      try {
+        const res = await api.getReview(rid)
+        setRoundCache((prev) => ({ ...prev, [rid]: res }))
+      } catch {
+        // ignore
       }
-      setLeftIdx(0)
-      setRightIdx(1)
-      setMode('grid')
-      setOpenAttId(null)
-    } finally {
-      setLoading(false)
+    },
+    [reviewId, roundCache],
+  )
+
+  const loadAttachmentText = useCallback(async (att: MediaItem) => {
+    if (att.kind !== 'markdown' && att.kind !== 'code') return
+    try {
+      const res = await api.getMediaText(att.id)
+      setAttTexts((prev) => ({ ...prev, [att.id]: res }))
+    } catch {
+      setAttTexts((prev) => ({
+        ...prev,
+        [att.id]: { text: 'Failed to load file preview.', kind: 'code', truncated: false },
+      }))
     }
-  }, [reviewId])
+  }, [])
+
+  const load = useCallback(
+    async (preserveDraft = false) => {
+      if (!preserveDraft) setLoading(true)
+      setLoadError('')
+      try {
+        const res = await api.getReview(reviewId)
+        setData(res)
+
+        if (!preserveDraft) {
+          const latest = res.feedback_history[0]
+          const qs = res.review.questions || []
+          const stored = loadStoredDraft(reviewId)
+
+          if (stored && stored.drafts.length === qs.length) {
+            setDrafts(stored.drafts)
+            setGeneralComment(stored.generalComment)
+            setEditing(true)
+            setHasUnsavedDraft(true)
+            setRestoredDraft(true)
+          } else if (latest) {
+            setDrafts(
+              qs.map((q, i) => {
+                const prev = latest.answers.find((a) => a.q_index === i)
+                if (!prev) {
+                  const def =
+                    q.proposal >= 0 && q.options[q.proposal] ? q.options[q.proposal] : q.options.length ? '' : '__other'
+                  return { choice: def, other: '', comment: '', powWow: false }
+                }
+                if (prev.pow_wow) {
+                  const def = q.proposal >= 0 && q.options[q.proposal] ? q.options[q.proposal] : ''
+                  return { choice: def, other: '', comment: prev.comment || '', powWow: true }
+                }
+                if (q.options.length === 0) {
+                  return { choice: '__other', other: prev.answer || '', comment: prev.comment || '', powWow: false }
+                }
+                if (q.options.includes(prev.answer)) {
+                  return { choice: prev.answer, other: '', comment: prev.comment || '', powWow: false }
+                }
+                return {
+                  choice: '__other',
+                  other: (prev.answer || '').replace(/^Other:\s*/i, ''),
+                  comment: prev.comment || '',
+                  powWow: false,
+                }
+              }),
+            )
+            setGeneralComment(latest.general_comment || '')
+            setEditing(false)
+            setHasUnsavedDraft(false)
+            setRestoredDraft(false)
+          } else {
+            setDrafts(
+              qs.map((q) => ({
+                choice:
+                  q.proposal >= 0 && q.options[q.proposal] ? q.options[q.proposal] : q.options.length ? '' : '__other',
+                other: '',
+                comment: '',
+                powWow: false,
+              })),
+            )
+            setGeneralComment('')
+            setEditing(true)
+            setHasUnsavedDraft(false)
+            setRestoredDraft(false)
+          }
+
+          setLeftSourceRoundId('')
+          setLeftIdx(0)
+          setRightIdx(res.media.filter((m) => m.kind === 'image').length > 1 ? 1 : 0)
+          setMode('grid')
+          setActiveQIdx(0)
+          setOpenAttId(null)
+          setShowPrevRoundDrawer(false)
+
+          // Auto-expand doc review mode when there's no primary visual media
+          const docAtts = res.attachments.filter((a) => a.kind === 'markdown' || a.kind === 'code')
+          if (res.media.length === 0 && docAtts.length > 0) {
+            setActiveDocAttId(docAtts[0].id)
+            loadAttachmentText(docAtts[0])
+          } else {
+            setActiveDocAttId(null)
+          }
+        }
+      } catch (ex) {
+        setLoadError(String(ex))
+      } finally {
+        setLoading(false)
+      }
+    },
+    [reviewId, loadAttachmentText],
+  )
 
   useEffect(() => {
-    load()
-  }, [load])
+    load(false)
+  }, [reviewId]) // eslint-disable-line react-hooks/exhaustive-deps
 
+  // Silent refresh on external SSE events without clobbering active draft edits
+  useEffect(() => {
+    if (refreshKey > 0) load(true)
+  }, [refreshKey]) // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Persist dirty drafts to localStorage
+  useEffect(() => {
+    if (!data || !hasUnsavedDraft) return
+    saveStoredDraft(reviewId, { drafts, generalComment, savedAt: Date.now() })
+  }, [reviewId, data, drafts, generalComment, hasUnsavedDraft])
+
+  // Track wipe container width
   useEffect(() => {
     if (!wipeRef.current) return
     const obs = new ResizeObserver((entries) => {
@@ -136,27 +296,68 @@ export function ReviewDetail({
     })
     obs.observe(wipeRef.current)
     return () => obs.disconnect()
-  }, [mode, data])
+  }, [mode, data, leftSourceRoundId])
+
+  // Load sibling round when user selects it for cross-round compare or opens Previous Round drawer
+  const prevRound = useMemo(() => {
+    if (!data || data.thread_rounds.length <= 1) return null
+    const myIdx = data.thread_rounds.findIndex((r) => r.id === data.review.id)
+    if (myIdx >= 0 && myIdx + 1 < data.thread_rounds.length) return data.thread_rounds[myIdx + 1]
+    return null
+  }, [data])
+
+  useEffect(() => {
+    if (leftSourceRoundId) fetchRoundIfNeeded(leftSourceRoundId)
+  }, [leftSourceRoundId, fetchRoundIfNeeded])
+
+  useEffect(() => {
+    if (showPrevRoundDrawer && prevRound) fetchRoundIfNeeded(prevRound.id)
+  }, [showPrevRoundDrawer, prevRound, fetchRoundIfNeeded])
+
+  const confirmLeaveIfDirty = useCallback(
+    (action: () => void) => {
+      if (hasUnsavedDraft && !window.confirm('You have unsaved draft answers (saved locally in this browser). Leave this review?')) {
+        return
+      }
+      action()
+    },
+    [hasUnsavedDraft],
+  )
 
   const buildAnswers = useCallback((): AnswerItem[] => {
     if (!data) return []
     return data.review.questions.map((q, i) => {
       const d = drafts[i] || { choice: '', other: '', comment: '', powWow: false }
       if (d.powWow) {
-        return { q_index: i, question: q.q, answer: 'POW WOW', is_proposal: false, pow_wow: true, comment: d.comment.trim() }
+        return {
+          q_index: i,
+          question: q.q,
+          answer: 'POW WOW',
+          is_proposal: false,
+          pow_wow: true,
+          comment: d.comment.trim(),
+        }
       }
       let ans = d.choice
       if (ans === '__other') {
         ans = q.options.length > 0 ? (d.other.trim() ? `Other: ${d.other.trim()}` : '') : d.other.trim()
       }
       const isProposal = q.proposal >= 0 && q.options[q.proposal] === ans
-      return { q_index: i, question: q.q, answer: ans, is_proposal: isProposal, pow_wow: false, comment: d.comment.trim() }
+      return {
+        q_index: i,
+        question: q.q,
+        answer: ans,
+        is_proposal: isProposal,
+        pow_wow: false,
+        comment: d.comment.trim(),
+      }
     })
   }, [data, drafts])
 
   const submit = useCallback(
     async (decision: 'approved' | 'changes_requested' | 'answered', advance = false) => {
       if (!data || submitting) return
+      setSubmitError('')
       setSubmitting(true)
       try {
         await api.submitFeedback(data.review.id, {
@@ -164,14 +365,23 @@ export function ReviewDetail({
           general_comment: generalComment.trim(),
           decision,
         })
-        onMutated(decision === 'approved' ? 'Approved & saved' : decision === 'changes_requested' ? 'Changes requested' : 'Feedback saved')
+        clearStoredDraft(data.review.id)
+        setHasUnsavedDraft(false)
+        setRestoredDraft(false)
+        onMutated(
+          decision === 'approved'
+            ? 'Approved & saved'
+            : decision === 'changes_requested'
+              ? 'Changes requested'
+              : 'Feedback saved',
+        )
         if (advance) {
           onTriageNext()
         } else {
-          await load()
+          await load(false)
         }
       } catch (ex) {
-        alert(`Failed to save feedback: ${ex}`)
+        setSubmitError(String(ex))
       } finally {
         setSubmitting(false)
       }
@@ -179,9 +389,29 @@ export function ReviewDetail({
     [data, submitting, buildAnswers, generalComment, onMutated, onTriageNext, load],
   )
 
-  // Keyboard shortcuts (triage + older/newer)
+  const acceptAllProposals = useCallback(() => {
+    if (!data) return
+    setEditing(true)
+    setHasUnsavedDraft(true)
+    setDrafts((prev) =>
+      data.review.questions.map((q, i) => {
+        const cur = prev[i] || { choice: '', other: '', comment: '', powWow: false }
+        if (q.proposal >= 0 && q.options[q.proposal]) {
+          return { ...cur, choice: q.options[q.proposal], powWow: false }
+        }
+        return cur
+      }),
+    )
+  }, [data])
+
+  const updateQuestionDraft = (idx: number, patch: Partial<QuestionDraft>) => {
+    setHasUnsavedDraft(true)
+    setDrafts((prev) => prev.map((x, i) => (i === idx ? { ...x, ...patch } : x)))
+  }
+
+  // Multi-question keyboard shortcuts (works in both Triage and normal mode!)
   useEffect(() => {
-    if (!data || studioIdx !== null) return
+    if (!data || studioState !== null) return
     const onKey = (e: KeyboardEvent) => {
       const t = e.target as HTMLElement
       if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
@@ -190,24 +420,37 @@ export function ReviewDetail({
         return
       }
       if (['INPUT', 'TEXTAREA', 'SELECT'].includes(t.tagName)) return
-      if (triage && /^[1-4]$/.test(e.key) && data.review.questions.length > 0) {
-        const opt = data.review.questions[0].options[Number(e.key) - 1]
+      const qCount = data.review.questions.length
+      if (qCount > 0 && e.key.toLowerCase() === 'j') {
+        e.preventDefault()
+        setActiveQIdx((i) => Math.min(qCount - 1, i + 1))
+      } else if (qCount > 0 && e.key.toLowerCase() === 'k') {
+        e.preventDefault()
+        setActiveQIdx((i) => Math.max(0, i - 1))
+      } else if (/^[1-5]$/.test(e.key) && qCount > 0) {
+        const q = data.review.questions[activeQIdx]
+        const opt = q?.options[Number(e.key) - 1]
         if (opt) {
           setEditing(true)
-          setDrafts((prev) => prev.map((d, i) => (i === 0 ? { ...d, choice: opt, powWow: false } : d)))
+          setHasUnsavedDraft(true)
+          setDrafts((prev) => prev.map((d, i) => (i === activeQIdx ? { ...d, choice: opt, powWow: false } : d)))
         }
-      } else if (triage && e.key.toLowerCase() === 'p' && data.review.questions.length > 0) {
+      } else if (e.key.toLowerCase() === 'p' && qCount > 0) {
         setEditing(true)
-        setDrafts((prev) => prev.map((d, i) => (i === 0 ? { ...d, powWow: !d.powWow } : d)))
+        setHasUnsavedDraft(true)
+        setDrafts((prev) => prev.map((d, i) => (i === activeQIdx ? { ...d, powWow: !d.powWow } : d)))
+      } else if (triage && e.key.toLowerCase() === 's' && onTriageSkip) {
+        e.preventDefault()
+        onTriageSkip()
       } else if (!triage && e.key === 'ArrowLeft' && data.nav.older_id) {
-        onOpenReview(data.nav.older_id)
+        confirmLeaveIfDirty(() => onOpenReview(data.nav.older_id!))
       } else if (!triage && e.key === 'ArrowRight' && data.nav.newer_id) {
-        onOpenReview(data.nav.newer_id)
+        confirmLeaveIfDirty(() => onOpenReview(data.nav.newer_id!))
       }
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [data, studioIdx, triage, submit, onOpenReview])
+  }, [data, studioState, triage, submit, onOpenReview, onTriageSkip, activeQIdx, confirmLeaveIfDirty])
 
   const toggleAttachment = async (att: MediaItem) => {
     if (openAttId === att.id) {
@@ -216,12 +459,7 @@ export function ReviewDetail({
     }
     setOpenAttId(att.id)
     if ((att.kind === 'markdown' || att.kind === 'code') && !attTexts[att.id]) {
-      try {
-        const res = await api.getMediaText(att.id)
-        setAttTexts((prev) => ({ ...prev, [att.id]: res }))
-      } catch {
-        setAttTexts((prev) => ({ ...prev, [att.id]: { text: 'Failed to load file preview.', kind: 'code', truncated: false } }))
-      }
+      await loadAttachmentText(att)
     }
   }
 
@@ -229,36 +467,127 @@ export function ReviewDetail({
     if (!data || !window.confirm('Delete this redline?')) return
     await api.deleteRedline(data.review.id, rlId)
     onMutated('Redline deleted')
-    await load()
+    await load(true)
   }
 
-  if (loading || !data) {
+  const handleStatusChange = async (newStatus: string) => {
+    if (!data || newStatus === data.review.status) return
+    await api.updateReview(data.review.id, { status: newStatus })
+    onMutated(`Status changed to ${formatStatusLabel(newStatus)}`)
+    await load(true)
+  }
+
+  const quoteSelectionToComment = () => {
+    const sel = window.getSelection()?.toString().trim()
+    if (!sel) {
+      flashCopied('Highlight text first to quote')
+      return
+    }
+    const quoted = sel
+      .split('\n')
+      .map((l) => `> ${l}`)
+      .join('\n')
+    setEditing(true)
+    setHasUnsavedDraft(true)
+    setGeneralComment((prev) => (prev ? `${prev}\n\n${quoted}\n` : `${quoted}\n`))
+    flashCopied('Quoted into comment')
+  }
+
+  const copyReviewLink = async () => {
+    try {
+      await navigator.clipboard.writeText(window.location.href)
+      flashCopied('Link copied')
+    } catch {
+      flashCopied('Copy failed')
+    }
+  }
+
+  const copyPowWowPrompt = async () => {
+    if (!data) return
+    const latest = data.feedback_history[0]
+    const pwQs = latest?.answers.filter((a) => a.pow_wow).map((a) => `- ${a.question}${a.comment ? ` (${a.comment})` : ''}`) || []
+    const text = [
+      `Pow wow on review ${data.review.id} (${data.review.title}):`,
+      ...(pwQs.length ? pwQs : ['(Flagged for discussion)']),
+    ].join('\n')
+    try {
+      await navigator.clipboard.writeText(text)
+      flashCopied('Pow Wow prompt copied')
+    } catch {
+      flashCopied('Copy failed')
+    }
+  }
+
+  const updateWipeFromPointer = (clientX: number) => {
+    const el = wipeRef.current
+    if (!el) return
+    const rect = el.getBoundingClientRect()
+    const pct = Math.max(2, Math.min(98, ((clientX - rect.left) / rect.width) * 100))
+    setWipePos(Math.round(pct))
+  }
+
+  if (loading && !data) {
     return (
       <div className="content detail-content">
         <p className="muted">Loading review…</p>
       </div>
     )
   }
+  if (loadError && !data) {
+    return (
+      <div className="content detail-content">
+        <div className="panel" style={{ padding: 24 }}>
+          <h2 style={{ marginBottom: 8 }}>Couldn't load review</h2>
+          <p className="muted" style={{ marginBottom: 14 }}>{loadError}</p>
+          <div style={{ display: 'flex', gap: 8 }}>
+            <button className="btn" onClick={onBack}>Back</button>
+            <button className="btn primary" onClick={() => load(false)}>Retry</button>
+          </div>
+        </div>
+      </div>
+    )
+  }
+  if (!data) return null
 
-  const { review, media, attachments, feedback_history, redlines, thread_rounds, nav } = data
+  const { review, media, attachments, feedback_history, redlines, tickets, thread_rounds, nav } = data
   const visualMedia = media.filter((m) => m.kind === 'image' || m.kind === 'video')
   const imageMedia = media.filter((m) => m.kind === 'image')
   const audioMedia = media.filter((m) => m.kind === 'audio')
-  const otherMedia = media.filter((m) => !['image', 'video', 'audio'].includes(m.kind))
+  const model3dMedia = media.filter((m) => m.kind === 'model3d')
+  const otherMedia = media.filter((m) => !['image', 'video', 'audio', 'model3d'].includes(m.kind))
+  const docAttachments = attachments.filter((a) => a.kind === 'markdown' || a.kind === 'code')
+  const isDocReviewMode = media.length === 0 && docAttachments.length > 0
   const latestFb = feedback_history[0]
 
+  // Images available for Left side of compare (current review OR chosen previous round!)
+  const leftPool: MediaItem[] =
+    leftSourceRoundId && roundCache[leftSourceRoundId]
+      ? roundCache[leftSourceRoundId].media.filter((m) => m.kind === 'image')
+      : imageMedia
+  const leftImg = leftPool[Math.min(leftIdx, Math.max(0, leftPool.length - 1))]
+  const rightImg = imageMedia[Math.min(rightIdx, Math.max(0, imageMedia.length - 1))]
+  const canCompare = imageMedia.length >= 2 || (imageMedia.length >= 1 && thread_rounds.length > 1)
+
   const redlineCountFor = (mediaId: number) => redlines.filter((r) => r.media_id === mediaId).length
+  const hasAnyProposal = review.questions.some((q) => q.proposal >= 0 && q.options[q.proposal])
+  const prevRoundDetail = prevRound ? roundCache[prevRound.id] : null
+  const activeDocAtt = docAttachments.find((a) => a.id === activeDocAttId) || docAttachments[0]
+  const activeDocLoaded = activeDocAtt ? attTexts[activeDocAtt.id] : undefined
+  const docHeadings = useMemo(
+    () => (activeDocAtt?.kind === 'markdown' && activeDocLoaded?.text ? extractMarkdownHeadings(activeDocLoaded.text) : []),
+    [activeDocAtt, activeDocLoaded],
+  )
 
   return (
     <div className="content detail-content">
       {/* Header */}
       <div className="detail-top">
-        <button className="btn ghost" onClick={onBack} title="Back">
+        <button className="btn ghost" onClick={() => confirmLeaveIfDirty(onBack)} title="Back">
           <ArrowLeft size={16} />
         </button>
         <div className="detail-title">
           <div className="eyebrow">
-            {projectName} / {review.dept}
+            {projectName} / {deptName(review.dept)}
             {review.work_order && (
               <>
                 {' '}/ <span className="mono">{review.work_order}</span>
@@ -266,40 +595,52 @@ export function ReviewDetail({
             )}
             {triage && (
               <span className="pill amber" style={{ marginLeft: 10 }}>
-                Triage Queue · {triageRemaining} remaining
+                Triage Queue · {triageRemaining} waiting
               </span>
             )}
           </div>
           <h1>{review.title}</h1>
           <div className="detail-meta">
-            <span className={`pill ${statusPillClass(review.status)}`}>{formatStatusLabel(review.status)}</span>
+            <select
+              aria-label="Review status"
+              className={`status-select ${statusPillClass(review.status)}`}
+              value={review.status}
+              onChange={(e) => handleStatusChange(e.target.value)}
+            >
+              <option value="needs_review">Needs Review</option>
+              <option value="pow_wow">Pow Wow</option>
+              <option value="changes_requested">Changes Requested</option>
+              <option value="answered">Answered</option>
+              <option value="approved">Approved</option>
+              <option value="superseded">Superseded</option>
+            </select>
             {review.agent && <span className="pill">{review.agent}</span>}
-            <span className="pill">{review.dept}</span>
-            {review.work_order && <span className="pill mono">{review.work_order}</span>}
             {review.round_label && <span className="pill blue">{review.round_label}</span>}
-            <span className="muted mono" style={{ fontSize: 11 }}>{review.created_at.replace('T', ' ').slice(0, 16)}</span>
+            <span className="muted mono" style={{ fontSize: 11 }} title={review.created_at}>
+              {formatRelativeTime(review.created_at)} · {review.created_at.replace('T', ' ').slice(0, 16)}
+            </span>
+            <button className="btn ghost sm" onClick={copyReviewLink} title="Copy direct link to this review">
+              <Link2 size={12} /> Copy link
+            </button>
+            {review.status === 'pow_wow' && (
+              <button className="btn amber sm" onClick={copyPowWowPrompt} title="Copy Pow Wow prompt for chat">
+                <ClipboardCopy size={12} /> Copy Pow Wow
+              </button>
+            )}
+            {copiedMsg && <span className="pill green">{copiedMsg}</span>}
           </div>
         </div>
 
         <div className="detail-nav">
-          {thread_rounds.length > 1 && (
-            <select
-              aria-label="Switch iteration round"
-              value={review.id}
-              onChange={(e) => onOpenReview(e.target.value)}
-              style={{ maxWidth: 260, fontSize: 12 }}
-            >
-              {thread_rounds.map((r, i) => (
-                <option key={r.id} value={r.id}>
-                  {r.round_label || r.title} {i === 0 ? '(latest)' : ''} — {formatStatusLabel(r.status)}
-                </option>
-              ))}
-            </select>
+          {triage && onTriageSkip && triageRemaining > 1 && (
+            <button className="btn sm" onClick={onTriageSkip} title="Skip to next waiting review (S)">
+              <SkipForward size={13} /> Skip
+            </button>
           )}
           <button
             className="btn sm"
             disabled={!nav.older_id}
-            onClick={() => nav.older_id && onOpenReview(nav.older_id)}
+            onClick={() => nav.older_id && confirmLeaveIfDirty(() => onOpenReview(nav.older_id!))}
             title="Older in department (←)"
           >
             <ChevronLeft size={13} /> Older
@@ -310,7 +651,7 @@ export function ReviewDetail({
           <button
             className="btn sm"
             disabled={!nav.newer_id}
-            onClick={() => nav.newer_id && onOpenReview(nav.newer_id)}
+            onClick={() => nav.newer_id && confirmLeaveIfDirty(() => onOpenReview(nav.newer_id!))}
             title="Newer in department (→)"
           >
             Newer <ChevronRight size={13} />
@@ -318,218 +659,576 @@ export function ReviewDetail({
         </div>
       </div>
 
+      {/* Round Timeline Bar (when part of a multi-round thread) */}
+      {thread_rounds.length > 1 && (
+        <div className="round-timeline">
+          <span className="eyebrow" style={{ marginRight: 6 }}>
+            <Layers size={12} style={{ verticalAlign: -2, marginRight: 4 }} />
+            Thread ({thread_rounds.length} rounds)
+          </span>
+          <div className="round-pills">
+            {[...thread_rounds].reverse().map((r, idx) => {
+              const isCurrent = r.id === review.id
+              return (
+                <button
+                  key={r.id}
+                  className={`round-pill ${isCurrent ? 'active' : ''}`}
+                  onClick={() => !isCurrent && confirmLeaveIfDirty(() => onOpenReview(r.id))}
+                  title={`${r.title} (${formatStatusLabel(r.status)})`}
+                >
+                  <span className={`round-dot ${statusPillClass(r.status)}`} />
+                  <span>{r.round_label || `Round ${idx + 1}`}</span>
+                </button>
+              )
+            })}
+          </div>
+          {prevRound && (
+            <div style={{ marginLeft: 'auto', display: 'flex', gap: 6 }}>
+              <button
+                className={`btn sm ${showPrevRoundDrawer ? 'selected' : 'ghost'}`}
+                onClick={() => setShowPrevRoundDrawer((s) => !s)}
+              >
+                <History size={12} /> {showPrevRoundDrawer ? 'Hide' : 'Prev Round'} Notes
+              </button>
+              {imageMedia.length >= 1 && (
+                <button
+                  className="btn sm"
+                  onClick={() => {
+                    setLeftSourceRoundId(prevRound.id)
+                    setLeftIdx(0)
+                    setRightIdx(0)
+                    setMode('wipe')
+                  }}
+                >
+                  <Columns2 size={12} /> Compare vs {prevRound.round_label || 'Prev'}
+                </button>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Collapsible Previous Round Feedback & Redlines Drawer */}
+      {showPrevRoundDrawer && prevRound && (
+        <div className="panel prev-round-drawer">
+          <div className="panel-heading">
+            <span>
+              <History size={13} style={{ verticalAlign: -2, marginRight: 6 }} />
+              Previous Round: {prevRound.round_label || prevRound.title}
+            </span>
+            <button className="btn ghost sm" onClick={() => setShowPrevRoundDrawer(false)}>
+              <X size={13} />
+            </button>
+          </div>
+          <div style={{ padding: 14 }}>
+            {!prevRoundDetail ? (
+              <span className="muted">Loading previous round feedback…</span>
+            ) : (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                {prevRoundDetail.feedback_history[0] ? (
+                  <div className="history-card" style={{ marginTop: 0 }}>
+                    <div className="row-meta" style={{ marginBottom: 6 }}>
+                      <span className={`pill ${statusPillClass(prevRoundDetail.feedback_history[0].decision)}`}>
+                        {formatStatusLabel(prevRoundDetail.feedback_history[0].decision)}
+                      </span>
+                      <span>{formatRelativeTime(prevRoundDetail.feedback_history[0].created_at)}</span>
+                    </div>
+                    {prevRoundDetail.feedback_history[0].answers.map((a, i) => (
+                      <div key={i} style={{ marginTop: 5, fontSize: 12 }}>
+                        <span className="muted">{i + 1}. {a.question}:</span>{' '}
+                        <strong>{a.pow_wow ? 'Pow Wow' : a.answer}</strong>
+                        {a.comment && <span className="muted"> — {a.comment}</span>}
+                      </div>
+                    ))}
+                    {prevRoundDetail.feedback_history[0].general_comment && (
+                      <div style={{ marginTop: 6 }}>
+                        <span className="muted">Note:</span> {prevRoundDetail.feedback_history[0].general_comment}
+                      </div>
+                    )}
+                  </div>
+                ) : (
+                  <div className="muted" style={{ fontSize: 12 }}>No feedback was recorded on the previous round.</div>
+                )}
+                {prevRoundDetail.redlines.length > 0 && (
+                  <div>
+                    <div className="eyebrow" style={{ marginBottom: 6 }}>
+                      Previous Round Redlines ({prevRoundDetail.redlines.length})
+                    </div>
+                    <div className="redline-thumbs">
+                      {prevRoundDetail.redlines.map((rl) => (
+                        <div className="redline-thumb-card" key={rl.id}>
+                          {rl.image_url && (
+                            <img src={rl.image_url} alt={rl.media_filename} onClick={() => setPreviewRedline(rl)} />
+                          )}
+                          <div className="redline-thumb-meta">
+                            <span>{rl.media_filename}</span>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
       {/* Main 2-column workspace */}
       <div className="workspace-grid">
-        {/* Left: Media, Compare, Audio, Attachments */}
+        {/* Left: Media / Auto-Expanded Doc Review / 3D / Audio / Compare / Attachments */}
         <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
-          <div className="panel">
-            <div className="panel-heading">
-              <span>
-                Media & Visuals{' '}
-                <span className="muted mono" style={{ fontWeight: 400, marginLeft: 6 }}>
-                  {media.length} file{media.length === 1 ? '' : 's'}
-                </span>
-              </span>
-              {imageMedia.length >= 2 && (
-                <div style={{ display: 'flex', gap: 5 }}>
-                  {([
-                    ['grid', 'Grid'],
-                    ['side', 'Side-by-Side'],
-                    ['wipe', 'Before / After Wipe'],
-                  ] as const).map(([m, lbl]) => (
-                    <button
-                      key={m}
-                      className={`btn sm ${mode === m ? 'primary' : 'ghost'}`}
-                      onClick={() => setMode(m)}
-                    >
-                      {lbl}
-                    </button>
+          {isDocReviewMode && activeDocAtt ? (
+            <div className="panel doc-review-panel">
+              <div className="panel-heading">
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                  <FileText size={15} color="var(--blue)" />
+                  {docAttachments.length === 1 ? (
+                    <span>{activeDocAtt.filename}</span>
+                  ) : (
+                    <div style={{ display: 'flex', gap: 5 }}>
+                      {docAttachments.map((att) => (
+                        <button
+                          key={att.id}
+                          className={`btn sm ${att.id === activeDocAtt.id ? 'primary' : 'ghost'}`}
+                          onClick={() => {
+                            setActiveDocAttId(att.id)
+                            if (!attTexts[att.id]) loadAttachmentText(att)
+                          }}
+                        >
+                          {att.filename}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+                <div style={{ display: 'flex', gap: 6 }}>
+                  <button
+                    className="btn sm"
+                    onClick={quoteSelectionToComment}
+                    title="Highlight text in the doc and click to quote it into your feedback comment"
+                  >
+                    <Quote size={12} /> Quote Selection
+                  </button>
+                  <a className="btn ghost sm" href={activeDocAtt.url} download={activeDocAtt.filename} title="Download">
+                    <Download size={13} />
+                  </a>
+                </div>
+              </div>
+
+              {/* Jump TOC bar for long Markdown docs */}
+              {docHeadings.length > 2 && (
+                <div className="doc-toc">
+                  <span className="eyebrow" style={{ marginRight: 4 }}>Jump:</span>
+                  {docHeadings.slice(0, 14).map((h) => (
+                    <a key={h.id} href={`#${h.id}`} className="doc-toc-link">
+                      {h.text}
+                    </a>
                   ))}
                 </div>
               )}
-            </div>
 
-            {mode === 'wipe' && imageMedia.length >= 2 ? (
-              <div className="wipe-wrap">
-                <div className="wipe-controls">
-                  <span className="muted" style={{ fontSize: 11.5 }}>Left (Before):</span>
-                  <select value={leftIdx} onChange={(e) => setLeftIdx(Number(e.target.value))} style={{ fontSize: 12 }}>
-                    {imageMedia.map((im, i) => (
-                      <option key={im.id} value={i}>{im.caption || im.filename}</option>
-                    ))}
-                  </select>
-                  <span className="muted" style={{ fontSize: 11.5 }}>Right (After):</span>
-                  <select value={rightIdx} onChange={(e) => setRightIdx(Number(e.target.value))} style={{ fontSize: 12 }}>
-                    {imageMedia.map((im, i) => (
-                      <option key={im.id} value={i}>{im.caption || im.filename}</option>
-                    ))}
-                  </select>
-                </div>
-                <div className="wipe-stage" ref={wipeRef}>
-                  <img src={imageMedia[rightIdx]?.url} alt="Right comparison" />
-                  <div className="wipe-overlay" style={{ width: `${wipePos}%` }}>
-                    <img
-                      src={imageMedia[leftIdx]?.url}
-                      alt="Left comparison"
-                      style={{ width: wipeWidth }}
-                    />
-                  </div>
-                </div>
-                <input
-                  className="wipe-slider"
-                  type="range"
-                  min={2}
-                  max={98}
-                  value={wipePos}
-                  onChange={(e) => setWipePos(Number(e.target.value))}
-                />
+              <div className="doc-review-body">
+                {!activeDocLoaded ? (
+                  <span className="muted">Loading document…</span>
+                ) : activeDocAtt.kind === 'markdown' ? (
+                  <MarkdownView text={activeDocLoaded.text} />
+                ) : (
+                  <pre className="code-block">{activeDocLoaded.text}</pre>
+                )}
               </div>
-            ) : (
-              <>
-                {visualMedia.length > 0 && (
-                  <div className={`media-grid ${visualMedia.length === 1 && mode === 'grid' ? 'single' : ''}`}>
-                    {(mode === 'side' ? imageMedia.slice(0, 2) : visualMedia).map((m) => {
-                      const idxInVisual = visualMedia.findIndex((x) => x.id === m.id)
-                      const rlCount = redlineCountFor(m.id)
-                      return (
+            </div>
+          ) : (
+            <div className="panel">
+              <div className="panel-heading sticky-panel-heading">
+                <span>
+                  Media & Visuals{' '}
+                  <span className="muted mono" style={{ fontWeight: 400, marginLeft: 6 }}>
+                    {media.length} file{media.length === 1 ? '' : 's'}
+                  </span>
+                </span>
+                <div style={{ display: 'flex', gap: 5, alignItems: 'center', flexWrap: 'wrap' }}>
+                  {mode === 'grid' && visualMedia.length > 2 && (
+                    <div className="seg-group" role="group" aria-label="Grid columns">
+                      {([1, 2, 3] as const).map((cols) => (
                         <button
-                          key={m.id}
-                          className="media-card"
-                          onClick={() => setStudioIdx(idxInVisual)}
-                          title="Click to inspect, zoom, or annotate"
+                          key={cols}
+                          className={`btn sm ${gridCols === cols ? 'selected' : 'ghost'}`}
+                          onClick={() => setGridCols(cols)}
+                          title={`${cols} column${cols > 1 ? 's' : ''}`}
                         >
-                          {m.kind === 'video' ? (
-                            <video src={m.url} loop muted autoPlay playsInline preload="metadata" />
-                          ) : (
-                            <img src={m.url} alt={m.caption || m.filename} loading="lazy" />
-                          )}
-                          <div className="media-caption">
-                            <span>{m.caption || m.filename}</span>
-                            <span style={{ display: 'flex', gap: 5, flex: 'none' }}>
-                              {m.kind === 'video' && (
-                                <span className="pill blue"><Film size={10} /> Clip</span>
-                              )}
-                              {rlCount > 0 && (
-                                <span className="pill red">{rlCount} redline{rlCount > 1 ? 's' : ''}</span>
-                              )}
-                            </span>
-                          </div>
+                          <Grid2X2 size={11} /> {cols}x
                         </button>
-                      )
-                    })}
-                  </div>
-                )}
-
-                {audioMedia.length > 0 && (
-                  <div style={{ padding: 13, display: 'flex', flexDirection: 'column', gap: 10 }}>
-                    {audioMedia.map((a) => (
-                      <div className="audio-card" key={a.id}>
-                        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                          <Music size={15} color="var(--orange)" />
-                          <strong>{a.caption || a.filename}</strong>
-                          <span className="muted mono" style={{ marginLeft: 'auto', fontSize: 11 }}>{a.filename}</span>
-                        </div>
-                        <audio controls src={a.url} preload="metadata" />
-                      </div>
-                    ))}
-                  </div>
-                )}
-
-                {otherMedia.length > 0 && (
-                  <div style={{ padding: 13, display: 'flex', flexDirection: 'column', gap: 8 }}>
-                    {otherMedia.map((m) => (
-                      <div className="audio-card" key={m.id} style={{ flexDirection: 'row', alignItems: 'center' }}>
-                        <Box size={16} color="var(--blue)" />
-                        <div>
-                          <strong>{m.caption || m.filename}</strong>
-                          <div className="muted mono" style={{ fontSize: 11 }}>{m.filename} · {m.kind}</div>
-                        </div>
-                        <a className="btn sm" style={{ marginLeft: 'auto', textDecoration: 'none' }} href={m.url} download={m.filename}>
-                          <Download size={12} /> Download
-                        </a>
-                      </div>
-                    ))}
-                  </div>
-                )}
-
-                {media.length === 0 && (
-                  <div style={{ padding: 24, textAlign: 'center' }} className="muted">
-                    <ImageIcon size={20} style={{ marginBottom: 6 }} />
-                    <div>Text-only review (no images or clips attached).</div>
-                  </div>
-                )}
-              </>
-            )}
-
-            {/* Attached reference files */}
-            {attachments.length > 0 && (
-              <>
-                <div className="panel-heading" style={{ borderTop: '1px solid var(--line)' }}>
-                  <span>Attachments ({attachments.length})</span>
-                  <Paperclip size={14} className="muted" />
-                </div>
-                {attachments.map((att) => {
-                  const isOpen = openAttId === att.id
-                  const loaded = attTexts[att.id]
-                  const canPreview = att.kind === 'markdown' || att.kind === 'code' || att.kind === 'audio'
-                  return (
-                    <div key={att.id}>
-                      <div className="attachment-row" style={{ cursor: canPreview ? 'pointer' : 'default' }} onClick={() => canPreview && toggleAttachment(att)}>
-                        {att.kind === 'markdown' ? <FileText size={15} color="var(--blue)" /> : att.kind === 'audio' ? <Music size={15} color="var(--orange)" /> : <Code2 size={15} className="muted" />}
-                        <span style={{ flex: 1 }}>
-                          <strong style={{ fontSize: 12.5 }}>{att.filename}</strong>
-                          {att.caption && att.caption !== 'Attached file' && att.caption !== 'attached file' && (
-                            <span className="muted"> — {att.caption}</span>
-                          )}
-                        </span>
-                        {canPreview && (
-                          <span className="muted" style={{ fontSize: 11 }}>{isOpen ? 'Hide' : 'Preview'}</span>
-                        )}
-                        <a
-                          className="btn ghost sm"
-                          href={att.url}
-                          download={att.filename}
-                          onClick={(e) => e.stopPropagation()}
-                          title="Download file"
-                        >
-                          <Download size={13} />
-                        </a>
-                      </div>
-                      {isOpen && (
-                        <div className="attachment-preview">
-                          {att.kind === 'audio' ? (
-                            <audio controls src={att.url} style={{ width: '100%' }} />
-                          ) : !loaded ? (
-                            <span className="muted">Loading preview…</span>
-                          ) : att.kind === 'markdown' ? (
-                            <MarkdownView text={loaded.text} />
-                          ) : (
-                            <pre className="code-block">{loaded.text}</pre>
-                          )}
-                        </div>
-                      )}
+                      ))}
                     </div>
-                  )
-                })}
-              </>
-            )}
-          </div>
+                  )}
+                  {canCompare && (
+                    <div style={{ display: 'flex', gap: 5 }}>
+                      {([
+                        ['grid', 'Grid'],
+                        ['side', 'Side-by-Side'],
+                        ['wipe', 'Before / After Wipe'],
+                      ] as const).map(([m, lbl]) => (
+                        <button
+                          key={m}
+                          className={`btn sm ${mode === m ? 'primary' : 'ghost'}`}
+                          onClick={() => setMode(m)}
+                        >
+                          {lbl}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              </div>
 
-          {/* Saved Redlines & Video Comments gallery */}
+              {/* Shared Compare Selector Bar for BOTH Side-by-Side and Wipe */}
+              {(mode === 'wipe' || mode === 'side') && canCompare && (
+                <div className="wipe-controls" style={{ padding: '10px 14px', borderBottom: '1px solid var(--line)', marginBottom: 0 }}>
+                  {thread_rounds.length > 1 && (
+                    <select
+                      aria-label="Left comparison round"
+                      value={leftSourceRoundId}
+                      onChange={(e) => {
+                        setLeftSourceRoundId(e.target.value)
+                        setLeftIdx(0)
+                      }}
+                      style={{ fontSize: 12 }}
+                    >
+                      <option value="">Left: This round</option>
+                      {thread_rounds
+                        .filter((r) => r.id !== review.id)
+                        .map((r) => (
+                          <option key={r.id} value={r.id}>
+                            Left: {r.round_label || r.title}
+                          </option>
+                        ))}
+                    </select>
+                  )}
+                  <span className="muted" style={{ fontSize: 11.5 }}>Left:</span>
+                  <select
+                    aria-label="Left image"
+                    value={Math.min(leftIdx, Math.max(0, leftPool.length - 1))}
+                    onChange={(e) => setLeftIdx(Number(e.target.value))}
+                    style={{ fontSize: 12, maxWidth: 220 }}
+                  >
+                    {leftPool.map((im, i) => (
+                      <option key={im.id} value={i}>
+                        {im.caption || im.filename}
+                      </option>
+                    ))}
+                  </select>
+                  {!leftSourceRoundId && (
+                    <button
+                      className="btn ghost sm"
+                      onClick={() => {
+                        const tmp = leftIdx
+                        setLeftIdx(rightIdx)
+                        setRightIdx(tmp)
+                      }}
+                      title="Swap left and right images"
+                    >
+                      <ArrowLeftRight size={13} />
+                    </button>
+                  )}
+                  <span className="muted" style={{ fontSize: 11.5 }}>Right:</span>
+                  <select
+                    aria-label="Right image"
+                    value={Math.min(rightIdx, Math.max(0, imageMedia.length - 1))}
+                    onChange={(e) => setRightIdx(Number(e.target.value))}
+                    style={{ fontSize: 12, maxWidth: 220 }}
+                  >
+                    {imageMedia.map((im, i) => (
+                      <option key={im.id} value={i}>
+                        {im.caption || im.filename}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+
+              {mode === 'wipe' && canCompare ? (
+                <div className="wipe-wrap">
+                  {!leftImg || !rightImg ? (
+                    <p className="muted">Loading comparison images…</p>
+                  ) : (
+                    <>
+                      <div
+                        className="wipe-stage"
+                        ref={wipeRef}
+                        onPointerDown={(e) => {
+                          e.currentTarget.setPointerCapture(e.pointerId)
+                          setWiping(true)
+                          updateWipeFromPointer(e.clientX)
+                        }}
+                        onPointerMove={(e) => {
+                          if (wiping) updateWipeFromPointer(e.clientX)
+                        }}
+                        onPointerUp={() => setWiping(false)}
+                        title="Drag anywhere across the image to compare"
+                      >
+                        <img src={rightImg.url} alt="Right comparison" draggable={false} />
+                        <div className="wipe-overlay" style={{ width: `${wipePos}%` }}>
+                          <img
+                            src={leftImg.url}
+                            alt="Left comparison"
+                            draggable={false}
+                            style={{ width: wipeWidth }}
+                          />
+                        </div>
+                        <div className="wipe-handle" style={{ left: `${wipePos}%` }}>
+                          <ArrowLeftRight size={13} />
+                        </div>
+                        <span className="wipe-badge left">
+                          {leftSourceRoundId ? 'Prev: ' : ''}
+                          {leftImg.caption || leftImg.filename}
+                        </span>
+                        <span className="wipe-badge right">{rightImg.caption || rightImg.filename}</span>
+                      </div>
+                      <input
+                        className="wipe-slider"
+                        type="range"
+                        min={2}
+                        max={98}
+                        value={wipePos}
+                        onChange={(e) => setWipePos(Number(e.target.value))}
+                      />
+                    </>
+                  )}
+                </div>
+              ) : mode === 'side' && canCompare ? (
+                <div className="media-grid">
+                  {[
+                    { img: leftImg, label: leftSourceRoundId ? 'Previous Round' : 'Left', isCurrent: !leftSourceRoundId },
+                    { img: rightImg, label: 'Right', isCurrent: true },
+                  ].map(({ img, label, isCurrent }, idx) =>
+                    img ? (
+                      <button
+                        key={`${label}-${img.id}-${idx}`}
+                        className="media-card"
+                        onClick={() => {
+                          if (!isCurrent) return
+                          const vIdx = visualMedia.findIndex((x) => x.id === img.id)
+                          if (vIdx >= 0) setStudioState({ index: vIdx })
+                        }}
+                        title={isCurrent ? 'Click to inspect or annotate' : 'From previous round'}
+                      >
+                        <img src={img.url} alt={img.caption || img.filename} />
+                        <div className="media-caption">
+                          <span>
+                            <span className="pill" style={{ marginRight: 6 }}>{label}</span>
+                            {img.caption || img.filename}
+                          </span>
+                        </div>
+                      </button>
+                    ) : (
+                      <div key={idx} className="media-card" style={{ padding: 24, textAlign: 'center' }}>
+                        <span className="muted">Loading…</span>
+                      </div>
+                    ),
+                  )}
+                </div>
+              ) : (
+                <>
+                  {visualMedia.length > 0 && (
+                    <div
+                      className={`media-grid ${
+                        visualMedia.length === 1 ? 'single' : gridCols === 1 ? 'single' : gridCols === 3 ? 'cols-3' : ''
+                      }`}
+                    >
+                      {visualMedia.map((m, idxInVisual) => {
+                        const rlCount = redlineCountFor(m.id)
+                        return (
+                          <button
+                            key={m.id}
+                            className="media-card"
+                            onClick={() => setStudioState({ index: idxInVisual })}
+                            title="Click to inspect, zoom, or annotate"
+                          >
+                            {m.kind === 'video' ? (
+                              <video src={m.url} loop muted autoPlay playsInline preload="metadata" />
+                            ) : (
+                              <img src={m.url} alt={m.caption || m.filename} loading="lazy" />
+                            )}
+                            <div className="media-caption">
+                              <span>{m.caption || m.filename}</span>
+                              <span style={{ display: 'flex', gap: 5, flex: 'none' }}>
+                                {m.kind === 'video' && (
+                                  <span className="pill blue"><Film size={10} /> Clip</span>
+                                )}
+                                {rlCount > 0 && (
+                                  <span className="pill red">{rlCount} redline{rlCount > 1 ? 's' : ''}</span>
+                                )}
+                              </span>
+                            </div>
+                          </button>
+                        )
+                      })}
+                    </div>
+                  )}
+
+                  {/* Inline Interactive 3D Models (.glb / .gltf) */}
+                  {model3dMedia.length > 0 && (
+                    <div style={{ padding: 13, display: 'flex', flexDirection: 'column', gap: 12 }}>
+                      {model3dMedia.map((m) => (
+                        <ModelViewerCard
+                          key={m.id}
+                          media={m}
+                          onCaptureRedline={(dataUrl, med) =>
+                            setStudioState({
+                              index: 0,
+                              capturedFrame: {
+                                dataUrl,
+                                time: null,
+                                w: 1280,
+                                h: 720,
+                                kind: 'model3d_redline',
+                                mediaId: med.id,
+                                mediaFilename: med.filename,
+                              },
+                            })
+                          }
+                        />
+                      ))}
+                    </div>
+                  )}
+
+                  {/* Audio players with A/B auto-pause, loop & timestamped notes */}
+                  {audioMedia.length > 0 && (
+                    <div style={{ padding: 13, display: 'flex', flexDirection: 'column', gap: 10 }}>
+                      {audioMedia.map((a) => (
+                        <AudioPlayerCard
+                          key={a.id}
+                          reviewId={review.id}
+                          media={a}
+                          onSaved={(msg) => {
+                            onMutated(msg)
+                            load(true)
+                          }}
+                        />
+                      ))}
+                    </div>
+                  )}
+
+                  {otherMedia.length > 0 && (
+                    <div style={{ padding: 13, display: 'flex', flexDirection: 'column', gap: 8 }}>
+                      {otherMedia.map((m) => (
+                        <div className="audio-card" key={m.id} style={{ flexDirection: 'row', alignItems: 'center' }}>
+                          <Box size={16} color="var(--blue)" />
+                          <div>
+                            <strong>{m.caption || m.filename}</strong>
+                            <div className="muted mono" style={{ fontSize: 11 }}>{m.filename} · {m.kind}</div>
+                          </div>
+                          <a className="btn sm" style={{ marginLeft: 'auto', textDecoration: 'none' }} href={m.url} download={m.filename}>
+                            <Download size={12} /> Download
+                          </a>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  {media.length === 0 && (
+                    <div style={{ padding: 24, textAlign: 'center' }} className="muted">
+                      <ImageIcon size={20} style={{ marginBottom: 6 }} />
+                      <div>Text-only review (no images or clips attached).</div>
+                    </div>
+                  )}
+                </>
+              )}
+
+              {/* Attached reference files */}
+              {attachments.length > 0 && (
+                <>
+                  <div className="panel-heading" style={{ borderTop: '1px solid var(--line)' }}>
+                    <span>Attachments ({attachments.length})</span>
+                    <Paperclip size={14} className="muted" />
+                  </div>
+                  {attachments.map((att) => {
+                    const isOpen = openAttId === att.id
+                    const loaded = attTexts[att.id]
+                    const canPreview = att.kind === 'markdown' || att.kind === 'code' || att.kind === 'audio'
+                    return (
+                      <div key={att.id}>
+                        <div
+                          className="attachment-row"
+                          style={{ cursor: canPreview ? 'pointer' : 'default' }}
+                          onClick={() => canPreview && toggleAttachment(att)}
+                        >
+                          {att.kind === 'markdown' ? (
+                            <FileText size={15} color="var(--blue)" />
+                          ) : att.kind === 'audio' ? (
+                            <Music size={15} color="var(--orange)" />
+                          ) : (
+                            <Code2 size={15} className="muted" />
+                          )}
+                          <span style={{ flex: 1 }}>
+                            <strong style={{ fontSize: 12.5 }}>{att.filename}</strong>
+                            {att.caption && att.caption !== 'Attached file' && att.caption !== 'attached file' && (
+                              <span className="muted"> — {att.caption}</span>
+                            )}
+                          </span>
+                          {canPreview && (
+                            <span className="muted" style={{ fontSize: 11 }}>{isOpen ? 'Hide' : 'Preview'}</span>
+                          )}
+                          <a
+                            className="btn ghost sm"
+                            href={att.url}
+                            download={att.filename}
+                            onClick={(e) => e.stopPropagation()}
+                            title="Download file"
+                          >
+                            <Download size={13} />
+                          </a>
+                        </div>
+                        {isOpen && (
+                          <div className="attachment-preview">
+                            {att.kind === 'audio' ? (
+                              <AudioPlayerCard
+                                reviewId={review.id}
+                                media={att}
+                                onSaved={(msg) => {
+                                  onMutated(msg)
+                                  load(true)
+                                }}
+                              />
+                            ) : !loaded ? (
+                              <span className="muted">Loading preview…</span>
+                            ) : att.kind === 'markdown' ? (
+                              <MarkdownView text={loaded.text} />
+                            ) : (
+                              <pre className="code-block">{loaded.text}</pre>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    )
+                  })}
+                </>
+              )}
+            </div>
+          )}
+
+          {/* Saved Redlines, Video & Audio Notes gallery */}
           {redlines.length > 0 && (
             <div className="panel">
               <div className="panel-heading">
-                <span>Saved Redlines & Video Notes ({redlines.length})</span>
+                <span>Saved Redlines & Notes ({redlines.length})</span>
               </div>
               <div style={{ padding: 13 }}>
                 <div className="redline-thumbs">
                   {redlines.map((rl) => (
                     <div className="redline-thumb-card" key={rl.id}>
                       {rl.image_url ? (
-                        <img src={rl.image_url} alt={rl.media_filename} onClick={() => setPreviewRedline(rl)} />
+                        <img
+                          src={`${rl.image_url}?t=${encodeURIComponent(rl.created_at)}`}
+                          alt={rl.media_filename}
+                          onClick={() => setPreviewRedline(rl)}
+                        />
                       ) : (
                         <div style={{ padding: 12, fontSize: 12 }}>
-                          <div className="eyebrow" style={{ marginBottom: 6 }}>Video Comments · {rl.media_filename}</div>
+                          <div className="eyebrow" style={{ marginBottom: 6 }}>
+                            {rl.kind === 'audio_comments' ? 'Audio Notes' : 'Video Comments'} · {rl.media_filename}
+                          </div>
                           {rl.annotations.map((c, idx) => (
                             <div key={idx} style={{ marginBottom: 4 }}>
                               <span className="pill amber mono" style={{ marginRight: 6 }}>
@@ -545,14 +1244,70 @@ export function ReviewDetail({
                         <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                           {rl.media_filename} · {rl.collected_at ? 'Picked up' : 'Waiting for agent'}
                         </span>
-                        <button className="btn ghost sm" onClick={() => handleDeleteRedline(rl.id)} title="Delete">
-                          <Trash2 size={12} />
-                        </button>
+                        <div style={{ display: 'flex', gap: 3 }}>
+                          {!rl.collected_at && rl.kind !== 'audio_comments' && (
+                            <button
+                              className="btn ghost sm"
+                              onClick={() => {
+                                const mIdx = Math.max(0, visualMedia.findIndex((m) => m.id === rl.media_id))
+                                setStudioState({ index: mIdx, editingRedline: rl })
+                              }}
+                              title="Edit redline"
+                            >
+                              <Edit3 size={12} />
+                            </button>
+                          )}
+                          <button className="btn ghost sm" onClick={() => handleDeleteRedline(rl.id)} title="Delete">
+                            <Trash2 size={12} />
+                          </button>
+                        </div>
                       </div>
                     </div>
                   ))}
                 </div>
               </div>
+            </div>
+          )}
+
+          {/* Linked Tickets filed from this review */}
+          {(tickets.length > 0 || onCreateTicket) && (
+            <div className="panel">
+              <div className="panel-heading">
+                <span>
+                  <Ticket size={14} style={{ verticalAlign: -2, marginRight: 6 }} />
+                  Linked Tickets ({tickets.length})
+                </span>
+                {onCreateTicket && (
+                  <button className="btn ghost sm" onClick={() => onCreateTicket()}>
+                    <Plus size={12} /> File Ticket
+                  </button>
+                )}
+              </div>
+              {tickets.length === 0 ? (
+                <div style={{ padding: '12px 15px', fontSize: 12 }} className="muted">
+                  No tickets linked to this review yet.
+                </div>
+              ) : (
+                <div style={{ display: 'flex', flexDirection: 'column' }}>
+                  {tickets.map((t) => (
+                    <div className="queue-row" key={t.id} style={{ padding: '10px 15px' }}>
+                      <div style={{ minWidth: 0, flex: 1 }}>
+                        <div className="row-title" style={{ fontSize: 12.5 }}>
+                          <span className="mono muted" style={{ marginRight: 6 }}>{t.id}</span>
+                          {t.title}
+                        </div>
+                        <div className="row-meta">
+                          <span className="pill">{t.type}</span>
+                          <span className={`pill ${t.priority === 'now' ? 'red' : ''}`}>{t.priority}</span>
+                          <span className={`pill ${statusPillClass(t.status)}`}>{t.status}</span>
+                          {t.media_filename && <span className="mono">{t.media_filename}</span>}
+                          {t.filed_as && <span className="mono">→ {t.filed_as}</span>}
+                        </div>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
           )}
         </div>
@@ -561,21 +1316,46 @@ export function ReviewDetail({
         <div className="panel feedback">
           <div className="panel-heading">
             <span>Brief & Feedback</span>
-            <MessageSquare size={14} className="muted" />
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+              {redlines.length > 0 && (
+                <span className="pill red">{redlines.length} redline{redlines.length === 1 ? '' : 's'}</span>
+              )}
+              <MessageSquare size={14} className="muted" />
+            </div>
           </div>
           <div className="feedback-scroll">
             <div className="eyebrow">Agent Note {review.agent ? `· ${review.agent}` : ''}</div>
-            <div className="feedback-note">{review.note || 'No note provided.'}</div>
+            <div className="feedback-note">
+              {review.note ? <MarkdownView text={review.note} /> : <span className="muted">No note provided.</span>}
+            </div>
+
+            {restoredDraft && editing && (
+              <div className="draft-banner">
+                <span>Restored unsaved draft</span>
+                <button
+                  className="btn ghost sm"
+                  onClick={() => {
+                    clearStoredDraft(review.id)
+                    setRestoredDraft(false)
+                    setHasUnsavedDraft(false)
+                    load(false)
+                  }}
+                >
+                  Discard draft
+                </button>
+              </div>
+            )}
 
             {/* Latest submitted summary banner */}
             {latestFb && !editing && (
               <div className="history-card" style={{ borderColor: '#2f5543', background: '#19231f', marginTop: 14 }}>
                 <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
-                  <span className="pill green">
+                  <span className={`pill ${statusPillClass(latestFb.decision)}`}>
                     <Check size={11} /> {formatStatusLabel(latestFb.decision)}
                   </span>
                   <span className="muted mono" style={{ fontSize: 10.5 }}>
-                    {latestFb.collected_at ? `Picked up by ${latestFb.collected_by || 'agent'}` : 'Waiting for agent'} · {formatRelativeTime(latestFb.created_at)}
+                    {latestFb.collected_at ? `Picked up by ${latestFb.collected_by || 'agent'}` : 'Waiting for agent'} ·{' '}
+                    {formatRelativeTime(latestFb.created_at)}
                   </span>
                 </div>
                 {latestFb.answers.map((a, i) => (
@@ -590,7 +1370,7 @@ export function ReviewDetail({
                 {latestFb.general_comment && (
                   <div style={{ marginTop: 8, paddingTop: 7, borderTop: '1px solid var(--line-soft)' }}>
                     <div className="muted" style={{ fontSize: 11 }}>General note</div>
-                    <div>{latestFb.general_comment}</div>
+                    <div style={{ whiteSpace: 'pre-wrap' }}>{latestFb.general_comment}</div>
                   </div>
                 )}
                 <button className="btn sm" style={{ marginTop: 10 }} onClick={() => setEditing(true)}>
@@ -603,17 +1383,32 @@ export function ReviewDetail({
             {editing && (
               <>
                 {review.questions.length > 0 && (
-                  <div style={{ marginTop: 18, fontWeight: 650, fontSize: 13 }}>
-                    Questions & Decisions <span className="muted mono">({review.questions.length})</span>
+                  <div style={{ marginTop: 18, display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                    <div style={{ fontWeight: 650, fontSize: 13 }}>
+                      Questions <span className="muted mono">({review.questions.length})</span>
+                    </div>
+                    <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+                      {hasAnyProposal && (
+                        <button className="btn ghost sm" onClick={acceptAllProposals} title="Select the agent's proposal on every question">
+                          <Sparkles size={11} /> Accept Proposals
+                        </button>
+                      )}
+                      <span className="muted mono" style={{ fontSize: 10 }} title="Keyboard: J/K switch question, 1-5 pick option, P Pow Wow">
+                        J/K · 1-5 · P
+                      </span>
+                    </div>
                   </div>
                 )}
 
                 {review.questions.map((q, i) => {
                   const d = drafts[i] || { choice: '', other: '', comment: '', powWow: false }
-                  const updateDraft = (patch: Partial<QuestionDraft>) =>
-                    setDrafts((prev) => prev.map((x, idx) => (idx === i ? { ...x, ...patch } : x)))
+                  const isFocused = i === activeQIdx
                   return (
-                    <div className={`question-card ${d.powWow ? 'pow' : ''}`} key={i}>
+                    <div
+                      className={`question-card ${d.powWow ? 'pow' : ''} ${isFocused && review.questions.length > 1 ? 'focused-q' : ''}`}
+                      key={i}
+                      onClick={() => setActiveQIdx(i)}
+                    >
                       <h3>
                         <span className="muted mono">0{i + 1} </span>
                         {q.q}
@@ -625,9 +1420,10 @@ export function ReviewDetail({
                               type="radio"
                               name={`q-${review.id}-${i}`}
                               checked={d.choice === opt}
-                              onChange={() => updateDraft({ choice: opt })}
+                              onChange={() => updateQuestionDraft(i, { choice: opt })}
                             />
                             <span>
+                              {isFocused && j < 5 && <kbd style={{ marginRight: 5 }}>{j + 1}</kbd>}
                               {opt}{' '}
                               {j === q.proposal && <span className="pill green" style={{ marginLeft: 4 }}>Proposed</span>}
                             </span>
@@ -641,7 +1437,7 @@ export function ReviewDetail({
                                 type="radio"
                                 name={`q-${review.id}-${i}`}
                                 checked={d.choice === '__other'}
-                                onChange={() => updateDraft({ choice: '__other' })}
+                                onChange={() => updateQuestionDraft(i, { choice: '__other' })}
                               />
                               <span>Other</span>
                             </label>
@@ -650,7 +1446,7 @@ export function ReviewDetail({
                                 type="text"
                                 placeholder="Type your answer..."
                                 value={d.other}
-                                onChange={(e) => updateDraft({ choice: '__other', other: e.target.value })}
+                                onChange={(e) => updateQuestionDraft(i, { choice: '__other', other: e.target.value })}
                               />
                             )}
                           </>
@@ -659,7 +1455,7 @@ export function ReviewDetail({
                             type="text"
                             placeholder="Your answer..."
                             value={d.other}
-                            onChange={(e) => updateDraft({ choice: '__other', other: e.target.value })}
+                            onChange={(e) => updateQuestionDraft(i, { choice: '__other', other: e.target.value })}
                           />
                         )}
                       </div>
@@ -668,14 +1464,14 @@ export function ReviewDetail({
                         type="text"
                         placeholder="Optional comment on this question..."
                         value={d.comment}
-                        onChange={(e) => updateDraft({ comment: e.target.value })}
+                        onChange={(e) => updateQuestionDraft(i, { comment: e.target.value })}
                       />
 
                       <label className="pow-toggle">
                         <input
                           type="checkbox"
                           checked={d.powWow}
-                          onChange={(e) => updateDraft({ powWow: e.target.checked })}
+                          onChange={(e) => updateQuestionDraft(i, { powWow: e.target.checked })}
                         />
                         Pow Wow — talk this one through in chat instead
                       </label>
@@ -688,11 +1484,20 @@ export function ReviewDetail({
                   <textarea
                     rows={3}
                     value={generalComment}
-                    onChange={(e) => setGeneralComment(e.target.value)}
+                    onChange={(e) => {
+                      setHasUnsavedDraft(true)
+                      setGeneralComment(e.target.value)
+                    }}
                     placeholder="Overall notes, tweaks, or follow-up direction for the agent..."
                   />
                 </div>
               </>
+            )}
+
+            {submitError && (
+              <div style={{ marginTop: 10, padding: '8px 10px', borderRadius: 6, background: '#4a2626', color: '#f6a09a', fontSize: 12 }}>
+                Failed to save: {submitError}
+              </div>
             )}
 
             {/* Prior feedback log (if more than 1 entry) */}
@@ -706,7 +1511,13 @@ export function ReviewDetail({
                     <div className="row-meta">
                       <span className="pill">{formatStatusLabel(fb.decision)}</span>
                       <span className="mono">{formatRelativeTime(fb.created_at)}</span>
-                      <span>{fb.collected_at ? 'Picked up' : 'Superseded'}</span>
+                      <span>
+                        {fb.collected_by === 'superseded'
+                          ? 'Superseded'
+                          : fb.collected_at
+                            ? `Picked up by ${fb.collected_by || 'agent'}`
+                            : 'Superseded'}
+                      </span>
                     </div>
                     {fb.general_comment && <p style={{ marginTop: 5 }}>{fb.general_comment}</p>}
                   </div>
@@ -719,31 +1530,25 @@ export function ReviewDetail({
             <div className="feedback-footer">
               {review.questions.length > 0 ? (
                 <>
-                  <button className="btn primary" disabled={submitting} onClick={() => submit('answered', false)}>
-                    {submitting ? 'Saving…' : 'Submit Answers'}
+                  <button className="btn success" disabled={submitting} onClick={() => submit('approved', triage)} title="Submit answers and mark review Approved">
+                    <Check size={14} /> {triage ? 'Approve & Next' : 'Approve'}
                   </button>
-                  <button className="btn danger" disabled={submitting} onClick={() => submit('changes_requested', false)}>
-                    Changes Needed
+                  <button className="btn primary" disabled={submitting} onClick={() => submit('answered', triage)} title="Submit answers (⌘↵)">
+                    {submitting ? 'Saving…' : triage ? 'Submit & Next →' : 'Submit'}
+                  </button>
+                  <button className="btn danger" disabled={submitting} onClick={() => submit('changes_requested', triage)}>
+                    Changes
                   </button>
                 </>
               ) : (
                 <>
-                  <button className="btn success" disabled={submitting} onClick={() => submit('approved', false)}>
-                    <Check size={14} /> Looks Good
+                  <button className="btn success" disabled={submitting} onClick={() => submit('approved', triage)}>
+                    <Check size={14} /> {triage ? 'Looks Good & Next' : 'Looks Good'}
                   </button>
-                  <button className="btn danger" disabled={submitting} onClick={() => submit('changes_requested', false)}>
+                  <button className="btn danger" disabled={submitting} onClick={() => submit('changes_requested', triage)}>
                     Changes Needed
                   </button>
                 </>
-              )}
-              {triage && (
-                <button
-                  className="btn primary"
-                  disabled={submitting}
-                  onClick={() => submit(review.questions.length ? 'answered' : 'approved', true)}
-                >
-                  Submit & Next →
-                </button>
               )}
             </div>
           )}
@@ -751,16 +1556,31 @@ export function ReviewDetail({
       </div>
 
       {/* Full-screen Redline & Video Studio */}
-      {studioIdx !== null && visualMedia.length > 0 && (
+      {studioState !== null && (visualMedia.length > 0 || studioState.capturedFrame) && (
         <RedlineStudio
           reviewId={review.id}
           mediaList={visualMedia}
-          initialIndex={studioIdx}
-          onClose={() => setStudioIdx(null)}
+          initialIndex={studioState.index}
+          existingRedlines={redlines}
+          editingRedline={studioState.editingRedline || null}
+          initialCapturedFrame={studioState.capturedFrame || null}
+          onClose={() => setStudioState(null)}
           onSaved={(msg) => {
             onMutated(msg)
-            load()
+            load(true)
           }}
+          onCreateTicket={
+            onCreateTicket
+              ? (mediaFilename, ts) =>
+                  onCreateTicket({
+                    mediaFilename,
+                    detailsPrefix:
+                      ts !== null && ts !== undefined
+                        ? `Timestamp: ${Math.floor(ts / 60)}:${(ts % 60).toFixed(1).padStart(4, '0')}\n`
+                        : '',
+                  })
+              : undefined
+          }
         />
       )}
 
@@ -770,12 +1590,31 @@ export function ReviewDetail({
           <div className="studio" style={{ height: 'auto', maxHeight: '92vh' }} onClick={(e) => e.stopPropagation()}>
             <div className="studio-bar">
               <strong>Saved Redline: {previewRedline.media_filename}</strong>
-              <button className="btn ghost sm" style={{ marginLeft: 'auto' }} onClick={() => setPreviewRedline(null)}>
-                <X size={15} />
-              </button>
+              <div style={{ marginLeft: 'auto', display: 'flex', gap: 6 }}>
+                {!previewRedline.collected_at && previewRedline.kind !== 'audio_comments' && (
+                  <button
+                    className="btn sm"
+                    onClick={() => {
+                      const rl = previewRedline
+                      setPreviewRedline(null)
+                      const mIdx = Math.max(0, visualMedia.findIndex((m) => m.id === rl.media_id))
+                      setStudioState({ index: mIdx, editingRedline: rl })
+                    }}
+                  >
+                    <Edit3 size={12} /> Edit
+                  </button>
+                )}
+                <button className="btn ghost sm" onClick={() => setPreviewRedline(null)}>
+                  <X size={15} />
+                </button>
+              </div>
             </div>
             <div style={{ overflow: 'auto', padding: 14, textAlign: 'center', background: '#141517' }}>
-              <img src={previewRedline.image_url} alt={previewRedline.media_filename} style={{ maxWidth: '100%', maxHeight: '78vh' }} />
+              <img
+                src={`${previewRedline.image_url}?t=${encodeURIComponent(previewRedline.created_at)}`}
+                alt={previewRedline.media_filename}
+                style={{ maxWidth: '100%', maxHeight: '78vh' }}
+              />
             </div>
           </div>
         </div>
