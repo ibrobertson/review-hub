@@ -31,6 +31,12 @@ Data lives in `/srv/docker/review-hub/data/` (SQLite database + uploaded media +
 | `POST /api/tickets` | File a new ticket (supports pasted screenshot `attachment_data_url` and `media_filename`) |
 | `PATCH /api/tickets/{id}` / `DELETE /api/tickets/{id}` | Edit ticket priority/status/details or delete a ticket |
 | `GET /api/events` | Server-Sent Events stream for live UI/agent updates |
+| `POST /api/auth/setup` / `login` / `logout` | First-run Owner setup (also creates initial Agent API key), cookie login & logout |
+| `POST /api/auth/share-session` | Redeem a scoped Share Link token (`/?share=<token>`) into an `HttpOnly` guest cookie |
+| `GET/POST/PATCH/DELETE /api/admin/users` | Owner-only Friend account management & per-project/thread/review grants |
+| `GET/POST/DELETE /api/admin/shares` | Owner-only scoped Share Link management (`viewer` or advisory `commenter`) |
+| `GET/POST/DELETE /api/admin/api-keys` | Owner-only Agent API key management (`X-API-Key` / `REVIEW_HUB_API_KEY`) |
+| `POST /api/reviews/{id}/feedback/{fid}/forward` | Owner forwards a friend's advisory feedback into `/api/inbox` for AI agents (same for `/redlines/{rid}/forward`) |
 
 ## Legacy Migration
 

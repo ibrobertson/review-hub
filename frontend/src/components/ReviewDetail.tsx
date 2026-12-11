@@ -23,23 +23,28 @@ import {
   Paperclip,
   Plus,
   Quote,
+  Send,
+  Share2,
   SkipForward,
   Sparkles,
   Ticket,
   Trash2,
+  Users,
   X,
 } from 'lucide-react'
-import type { AnswerItem, MediaItem, RedlineEntry, ReviewDetailPayload } from '../types'
+import type { AnswerItem, AuthState, MediaItem, RedlineEntry, ReviewDetailPayload } from '../types'
 import { api, formatRelativeTime, formatStatusLabel, statusPillClass } from '../api'
 import { extractMarkdownHeadings, MarkdownView } from './MarkdownView'
 import { RedlineStudio, type CapturedFrameInput } from './RedlineStudio'
 import { ModelViewerCard } from './ModelViewerCard'
 import { AudioPlayerCard } from './AudioPlayerCard'
+import { ShareModal } from './ShareModal'
 
 interface ReviewDetailProps {
   reviewId: string
   projectName: string
   deptName: (id: string) => string
+  auth: AuthState | null
   refreshKey?: number
   triage: boolean
   triageRemaining: number
@@ -96,6 +101,7 @@ export function ReviewDetail({
   reviewId,
   projectName,
   deptName,
+  auth,
   refreshKey = 0,
   triage,
   triageRemaining,
@@ -110,6 +116,14 @@ export function ReviewDetail({
   const [loading, setLoading] = useState(true)
   const [loadError, setLoadError] = useState('')
   const [submitError, setSubmitError] = useState('')
+  const [shareOpen, setShareOpen] = useState(false)
+  const [guestName, setGuestName] = useState(() => {
+    try {
+      return window.localStorage.getItem('rh-guest-name') || ''
+    } catch {
+      return ''
+    }
+  })
 
   // Media view & compare state
   const [mode, setMode] = useState<'grid' | 'side' | 'wipe'>('grid')
@@ -190,7 +204,8 @@ export function ReviewDetail({
         setData(res)
 
         if (!preserveDraft) {
-          const latest = res.feedback_history[0]
+          const officialHistory = res.feedback_history.filter((f) => !f.advisory)
+          const latest = res.my_permission === 'owner' ? officialHistory[0] : undefined
           const qs = res.review.questions || []
           const stored = loadStoredDraft(reviewId)
 
@@ -357,25 +372,40 @@ export function ReviewDetail({
   const submit = useCallback(
     async (decision: 'approved' | 'changes_requested' | 'answered', advance = false) => {
       if (!data || submitting) return
+      const isAdvisoryActor = (data.my_permission || 'owner') !== 'owner'
+      if (isAdvisoryActor && auth?.kind === 'share' && !guestName.trim()) {
+        setSubmitError('Please enter your name above so the creator knows who left this feedback.')
+        return
+      }
       setSubmitError('')
       setSubmitting(true)
       try {
+        if (guestName.trim()) {
+          try {
+            window.localStorage.setItem('rh-guest-name', guestName.trim())
+          } catch {
+            // ignore
+          }
+        }
         await api.submitFeedback(data.review.id, {
           answers: buildAnswers(),
           general_comment: generalComment.trim(),
-          decision,
+          decision: isAdvisoryActor ? 'answered' : decision,
+          author_name: auth?.kind === 'share' ? guestName.trim() : undefined,
         })
         clearStoredDraft(data.review.id)
         setHasUnsavedDraft(false)
         setRestoredDraft(false)
         onMutated(
-          decision === 'approved'
-            ? 'Approved & saved'
-            : decision === 'changes_requested'
-              ? 'Changes requested'
-              : 'Feedback saved',
+          isAdvisoryActor
+            ? 'Advisory feedback shared with creator'
+            : decision === 'approved'
+              ? 'Approved & saved'
+              : decision === 'changes_requested'
+                ? 'Changes requested'
+                : 'Feedback saved',
         )
-        if (advance) {
+        if (advance && !isAdvisoryActor) {
           onTriageNext()
         } else {
           await load(false)
@@ -386,7 +416,7 @@ export function ReviewDetail({
         setSubmitting(false)
       }
     },
-    [data, submitting, buildAnswers, generalComment, onMutated, onTriageNext, load],
+    [data, submitting, buildAnswers, generalComment, onMutated, onTriageNext, load, auth, guestName],
   )
 
   const acceptAllProposals = useCallback(() => {
@@ -561,13 +591,18 @@ export function ReviewDetail({
   if (!data) return null
 
   const { review, media, attachments, feedback_history, redlines, tickets, thread_rounds, nav } = data
+  const myPerm = data.my_permission || (auth?.is_privileged ? 'owner' : 'viewer')
+  const isOwner = myPerm === 'owner'
+  const canComment = myPerm === 'owner' || myPerm === 'commenter'
+  const officialFeedback = feedback_history.filter((f) => !f.advisory)
+  const advisoryFeedback = feedback_history.filter((f) => f.advisory)
   const visualMedia = media.filter((m) => m.kind === 'image' || m.kind === 'video')
   const imageMedia = media.filter((m) => m.kind === 'image')
   const audioMedia = media.filter((m) => m.kind === 'audio')
   const model3dMedia = media.filter((m) => m.kind === 'model3d')
   const otherMedia = media.filter((m) => !['image', 'video', 'audio', 'model3d'].includes(m.kind))
   const isDocReviewMode = media.length === 0 && docAttachments.length > 0
-  const latestFb = feedback_history[0]
+  const latestFb = officialFeedback[0]
 
   // Images available for Left side of compare (current review OR chosen previous round!)
   const leftPool: MediaItem[] =
@@ -605,28 +640,39 @@ export function ReviewDetail({
           </div>
           <h1>{review.title}</h1>
           <div className="detail-meta">
-            <select
-              aria-label="Review status"
-              className={`status-select ${statusPillClass(review.status)}`}
-              value={review.status}
-              onChange={(e) => handleStatusChange(e.target.value)}
-            >
-              <option value="needs_review">Needs Review</option>
-              <option value="pow_wow">Pow Wow</option>
-              <option value="changes_requested">Changes Requested</option>
-              <option value="answered">Answered</option>
-              <option value="approved">Approved</option>
-              <option value="superseded">Superseded</option>
-            </select>
+            {isOwner ? (
+              <select
+                aria-label="Review status"
+                className={`status-select ${statusPillClass(review.status)}`}
+                value={review.status}
+                onChange={(e) => handleStatusChange(e.target.value)}
+              >
+                <option value="needs_review">Needs Review</option>
+                <option value="pow_wow">Pow Wow</option>
+                <option value="changes_requested">Changes Requested</option>
+                <option value="answered">Answered</option>
+                <option value="approved">Approved</option>
+                <option value="superseded">Superseded</option>
+              </select>
+            ) : (
+              <span className={`pill ${myPerm === 'commenter' ? 'amber' : 'blue'}`}>
+                {myPerm === 'commenter' ? 'Shared · Advisory Commenter' : 'Shared · Read-Only Viewer'}
+              </span>
+            )}
             {review.agent && <span className="pill">{review.agent}</span>}
             {review.round_label && <span className="pill blue">{review.round_label}</span>}
             <span className="muted mono" style={{ fontSize: 11 }} title={review.created_at}>
               {formatRelativeTime(review.created_at)} · {review.created_at.replace('T', ' ').slice(0, 16)}
             </span>
+            {isOwner && (
+              <button className="btn sm" onClick={() => setShareOpen(true)} title="Share this review or thread with friends">
+                <Share2 size={12} /> Share
+              </button>
+            )}
             <button className="btn ghost sm" onClick={copyReviewLink} title="Copy direct link to this review">
               <Link2 size={12} /> Copy link
             </button>
-            {review.status === 'pow_wow' && (
+            {isOwner && review.status === 'pow_wow' && (
               <button className="btn amber sm" onClick={copyPowWowPrompt} title="Copy Pow Wow prompt for chat">
                 <ClipboardCopy size={12} /> Copy Pow Wow
               </button>
@@ -1246,24 +1292,51 @@ export function ReviewDetail({
                       )}
                       <div className="redline-thumb-meta">
                         <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                          {rl.media_filename} · {rl.collected_at ? 'Picked up' : 'Waiting for agent'}
+                          {rl.advisory && (
+                            <span className="pill amber" style={{ marginRight: 5, padding: '0 5px' }}>
+                              {rl.author_name || 'Friend'}
+                            </span>
+                          )}
+                          {rl.media_filename} ·{' '}
+                          {rl.collected_at
+                            ? 'Picked up'
+                            : rl.advisory && !rl.forwarded_at
+                              ? 'Advisory'
+                              : 'Waiting for agent'}
                         </span>
                         <div style={{ display: 'flex', gap: 3 }}>
-                          {!rl.collected_at && rl.kind !== 'audio_comments' && (
+                          {isOwner && rl.advisory && !rl.forwarded_at && (
                             <button
-                              className="btn ghost sm"
-                              onClick={() => {
-                                const mIdx = Math.max(0, visualMedia.findIndex((m) => m.id === rl.media_id))
-                                setStudioState({ index: mIdx, editingRedline: rl })
+                              className="btn primary sm"
+                              onClick={async () => {
+                                await api.forwardRedline(review.id, rl.id)
+                                onMutated(`Sent ${rl.author_name || 'friend'}'s redline to agent inbox`)
+                                load(true)
                               }}
-                              title="Edit redline"
+                              title="Forward this friend's redline to your AI agents"
                             >
-                              <Edit3 size={12} />
+                              <Send size={11} /> Send to Agent
                             </button>
                           )}
-                          <button className="btn ghost sm" onClick={() => handleDeleteRedline(rl.id)} title="Delete">
-                            <Trash2 size={12} />
-                          </button>
+                          {!rl.collected_at &&
+                            rl.kind !== 'audio_comments' &&
+                            (isOwner || (auth?.kind === 'friend' && rl.author_user_id === auth.user?.id && rl.advisory)) && (
+                              <button
+                                className="btn ghost sm"
+                                onClick={() => {
+                                  const mIdx = Math.max(0, visualMedia.findIndex((m) => m.id === rl.media_id))
+                                  setStudioState({ index: mIdx, editingRedline: rl })
+                                }}
+                                title="Edit redline"
+                              >
+                                <Edit3 size={12} />
+                              </button>
+                            )}
+                          {(isOwner || (auth?.kind === 'friend' && rl.author_user_id === auth.user?.id && rl.advisory)) && (
+                            <button className="btn ghost sm" onClick={() => handleDeleteRedline(rl.id)} title="Delete">
+                              <Trash2 size={12} />
+                            </button>
+                          )}
                         </div>
                       </div>
                     </div>
@@ -1273,8 +1346,8 @@ export function ReviewDetail({
             </div>
           )}
 
-          {/* Linked Tickets filed from this review */}
-          {(tickets.length > 0 || onCreateTicket) && (
+          {/* Linked Tickets filed from this review (Owner only) */}
+          {isOwner && (tickets.length > 0 || onCreateTicket) && (
             <div className="panel">
               <div className="panel-heading">
                 <span>
@@ -1350,8 +1423,8 @@ export function ReviewDetail({
               </div>
             )}
 
-            {/* Latest submitted summary banner */}
-            {latestFb && !editing && (
+            {/* Latest official summary banner (Owner) */}
+            {isOwner && latestFb && !editing && (
               <div className="history-card" style={{ borderColor: '#2f5543', background: '#19231f', marginTop: 14 }}>
                 <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
                   <span className={`pill ${statusPillClass(latestFb.decision)}`}>
@@ -1383,8 +1456,90 @@ export function ReviewDetail({
               </div>
             )}
 
+            {/* Advisory Friend & Guest Feedback cards (visible to Owner + friends; Owner can click Send to Agent) */}
+            {advisoryFeedback.length > 0 && (
+              <div style={{ marginTop: 14 }}>
+                <div className="eyebrow" style={{ marginBottom: 6, display: 'flex', alignItems: 'center', gap: 6 }}>
+                  <Users size={12} color="var(--amber)" /> Friend &amp; Guest Feedback ({advisoryFeedback.length})
+                </div>
+                {advisoryFeedback.map((fb) => (
+                  <div className="history-card" key={fb.id} style={{ borderColor: '#554629', background: '#211d16' }}>
+                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+                      <span className="pill amber">
+                        {fb.author_role === 'guest' ? 'Guest' : 'Friend'} · {fb.author_name || 'Guest'}
+                      </span>
+                      <span className="muted mono" style={{ fontSize: 10.5 }}>
+                        {fb.collected_at
+                          ? `Picked up by ${fb.collected_by || 'agent'}`
+                          : fb.forwarded_at
+                            ? 'Sent to agent ✓'
+                            : 'Advisory only'}{' '}
+                        · {formatRelativeTime(fb.created_at)}
+                      </span>
+                    </div>
+                    {fb.answers
+                      .filter((a) => a.answer || a.comment)
+                      .map((a, i) => (
+                        <div key={i} style={{ marginTop: 7, paddingTop: 6, borderTop: '1px solid var(--line-soft)' }}>
+                          <div className="muted" style={{ fontSize: 11 }}>{a.question}</div>
+                          {a.answer && <div style={{ fontWeight: 600, marginTop: 2 }}>{a.answer}</div>}
+                          {a.comment && <div className="muted" style={{ fontSize: 11.5, marginTop: 2 }}>{a.comment}</div>}
+                        </div>
+                      ))}
+                    {fb.general_comment && (
+                      <div style={{ marginTop: 7, paddingTop: 6, borderTop: '1px solid var(--line-soft)', whiteSpace: 'pre-wrap' }}>
+                        {fb.general_comment}
+                      </div>
+                    )}
+                    {isOwner && !fb.forwarded_at && (
+                      <button
+                        className="btn primary sm"
+                        style={{ marginTop: 9 }}
+                        onClick={async () => {
+                          await api.forwardFeedback(review.id, fb.id)
+                          onMutated(`Sent ${fb.author_name || 'friend'}'s feedback to agent inbox`)
+                          load(true)
+                        }}
+                      >
+                        <Send size={11} /> Send to Agent
+                      </button>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {/* Read-only notice for Viewer role */}
+            {!canComment && (
+              <div className="history-card" style={{ marginTop: 14 }}>
+                <div style={{ fontWeight: 600, marginBottom: 4 }}>Read-only showcase</div>
+                <p className="muted" style={{ fontSize: 12 }}>
+                  You can inspect all media, zoom/pan, wipe-compare, scrub clips, and orbit 3D models. Commenting and redlining are disabled for this link.
+                </p>
+              </div>
+            )}
+
+            {/* Advisory banner + Guest Name input for Friends / Share Commenters */}
+            {!isOwner && canComment && (
+              <div className="history-card" style={{ borderColor: '#554629', background: '#211d16', marginTop: 14 }}>
+                <div style={{ fontSize: 12, color: '#e8be63', fontWeight: 600 }}>Advisory Feedback Mode</div>
+                <p className="muted" style={{ fontSize: 11.5, marginTop: 3 }}>
+                  Your notes and redlines are shared with the creator under your name and won't directly trigger AI agents.
+                </p>
+                {auth?.kind === 'share' && (
+                  <input
+                    type="text"
+                    placeholder="Your name (e.g. Alex)…"
+                    value={guestName}
+                    onChange={(e) => setGuestName(e.target.value)}
+                    style={{ width: '100%', padding: '7px 9px', marginTop: 8, fontSize: 12 }}
+                  />
+                )}
+              </div>
+            )}
+
             {/* Editable Questions Form */}
-            {editing && (
+            {canComment && (editing || !isOwner) && (
               <>
                 {review.questions.length > 0 && (
                   <div style={{ marginTop: 18, display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
@@ -1471,14 +1626,16 @@ export function ReviewDetail({
                         onChange={(e) => updateQuestionDraft(i, { comment: e.target.value })}
                       />
 
-                      <label className="pow-toggle">
-                        <input
-                          type="checkbox"
-                          checked={d.powWow}
-                          onChange={(e) => updateQuestionDraft(i, { powWow: e.target.checked })}
-                        />
-                        Pow Wow — talk this one through in chat instead
-                      </label>
+                      {isOwner && (
+                        <label className="pow-toggle">
+                          <input
+                            type="checkbox"
+                            checked={d.powWow}
+                            onChange={(e) => updateQuestionDraft(i, { powWow: e.target.checked })}
+                          />
+                          Pow Wow — talk this one through in chat instead
+                        </label>
+                      )}
                     </div>
                   )
                 })}
@@ -1504,13 +1661,13 @@ export function ReviewDetail({
               </div>
             )}
 
-            {/* Prior feedback log (if more than 1 entry) */}
-            {feedback_history.length > 1 && (
+            {/* Prior official feedback log (Owner only, if more than 1 entry) */}
+            {isOwner && officialFeedback.length > 1 && (
               <details style={{ marginTop: 14 }}>
                 <summary className="muted" style={{ cursor: 'pointer', fontSize: 11.5 }}>
-                  Previous submissions ({feedback_history.length - 1})
+                  Previous submissions ({officialFeedback.length - 1})
                 </summary>
-                {feedback_history.slice(1).map((fb) => (
+                {officialFeedback.slice(1).map((fb) => (
                   <div className="history-card" key={fb.id}>
                     <div className="row-meta">
                       <span className="pill">{formatStatusLabel(fb.decision)}</span>
@@ -1530,9 +1687,13 @@ export function ReviewDetail({
             )}
           </div>
 
-          {editing && (
+          {canComment && (editing || !isOwner) && (
             <div className="feedback-footer">
-              {review.questions.length > 0 ? (
+              {!isOwner ? (
+                <button className="btn primary" disabled={submitting} onClick={() => submit('answered', false)}>
+                  <Send size={13} /> {submitting ? 'Sending…' : 'Send Advisory Feedback'}
+                </button>
+              ) : review.questions.length > 0 ? (
                 <>
                   <button className="btn success" disabled={submitting} onClick={() => submit('approved', triage)} title="Submit answers and mark review Approved">
                     <Check size={14} /> {triage ? 'Approve & Next' : 'Approve'}
@@ -1568,13 +1729,15 @@ export function ReviewDetail({
           existingRedlines={redlines}
           editingRedline={studioState.editingRedline || null}
           initialCapturedFrame={studioState.capturedFrame || null}
+          readOnly={!canComment}
+          guestName={auth?.kind === 'share' ? guestName.trim() : ''}
           onClose={() => setStudioState(null)}
           onSaved={(msg) => {
             onMutated(msg)
             load(true)
           }}
           onCreateTicket={
-            onCreateTicket
+            isOwner && onCreateTicket
               ? (mediaFilename, ts) =>
                   onCreateTicket({
                     mediaFilename,
@@ -1585,6 +1748,19 @@ export function ReviewDetail({
                   })
               : undefined
           }
+        />
+      )}
+
+      {/* Share Modal (Owner only) */}
+      {isOwner && (
+        <ShareModal
+          open={shareOpen}
+          projectSlug={review.project_slug}
+          reviewId={review.id}
+          reviewTitle={review.title}
+          threadKey={review.thread_key}
+          onClose={() => setShareOpen(false)}
+          onChanged={(msg) => onMutated(msg)}
         />
       )}
 

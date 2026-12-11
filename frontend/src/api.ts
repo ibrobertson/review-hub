@@ -1,29 +1,119 @@
 import type {
   AnswerItem,
+  ApiKeyRecord,
+  AuthState,
   BoardPayload,
   DecisionItem,
   FeedbackEntry,
+  GrantRecord,
   ProjectOverviewPayload,
   ProjectSummary,
   RedlineEntry,
   ReviewDetailPayload,
   ReviewSummary,
+  ShareLinkRecord,
   TicketItem,
+  UserRecord,
 } from './types'
 
 async function req<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, {
+    credentials: 'same-origin',
     headers: { 'Content-Type': 'application/json', ...(init?.headers || {}) },
     ...init,
   })
   if (!res.ok) {
     const text = await res.text().catch(() => res.statusText)
-    throw new Error(`${res.status}: ${text}`)
+    let msg = text
+    try {
+      const parsed = JSON.parse(text)
+      if (parsed?.detail) msg = String(parsed.detail)
+    } catch {
+      // keep raw text
+    }
+    throw new Error(`${res.status}: ${msg}`)
   }
   return res.json() as Promise<T>
 }
 
 export const api = {
+  // Auth & sessions
+  getMe: () => req<AuthState>('/api/auth/me'),
+  setupOwner: (payload: { username: string; display_name: string; password: string }) =>
+    req<{ actor: AuthState; api_key: string; api_key_meta: ApiKeyRecord }>('/api/auth/setup', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  login: (payload: { username: string; password: string }) =>
+    req<{ actor: AuthState }>('/api/auth/login', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  logout: () => req<{ ok: boolean }>('/api/auth/logout', { method: 'POST' }),
+  changePassword: (payload: { current_password: string; new_password: string }) =>
+    req<{ ok: boolean }>('/api/auth/password', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  redeemShare: (token: string) =>
+    req<{
+      actor: AuthState
+      target: { scope_type: string; project_slug: string; review_id: string; thread_key: string }
+    }>('/api/auth/share-session', {
+      method: 'POST',
+      body: JSON.stringify({ token }),
+    }),
+
+  // Admin: Users, Grants, Share Links, API Keys
+  listUsers: () => req<{ users: UserRecord[] }>('/api/admin/users'),
+  createUser: (payload: {
+    username: string
+    display_name: string
+    password: string
+    grants?: Array<{ scope_type: string; project_slug: string; scope_value: string; permission: string }>
+  }) =>
+    req<{ user: UserRecord }>('/api/admin/users', { method: 'POST', body: JSON.stringify(payload) }),
+  updateUser: (userId: number, payload: { display_name?: string; active?: boolean; password?: string }) =>
+    req<{ user: UserRecord }>(`/api/admin/users/${userId}`, { method: 'PATCH', body: JSON.stringify(payload) }),
+  deleteUser: (userId: number) =>
+    req<{ deleted: number }>(`/api/admin/users/${userId}`, { method: 'DELETE' }),
+  addGrant: (
+    userId: number,
+    payload: { scope_type: string; project_slug: string; scope_value: string; permission: string },
+  ) =>
+    req<{ grant: GrantRecord }>(`/api/admin/users/${userId}/grants`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  deleteGrant: (grantId: number) =>
+    req<{ deleted: number }>(`/api/admin/grants/${grantId}`, { method: 'DELETE' }),
+
+  listShares: (params?: { review_id?: string; project?: string }) => {
+    const qs = new URLSearchParams()
+    if (params?.review_id) qs.set('review_id', params.review_id)
+    if (params?.project) qs.set('project', params.project)
+    return req<{ shares: ShareLinkRecord[] }>(`/api/admin/shares${qs.toString() ? `?${qs}` : ''}`)
+  },
+  createShare: (payload: {
+    label: string
+    scope_type: 'project' | 'thread' | 'review'
+    project_slug: string
+    scope_value: string
+    permission: 'viewer' | 'commenter'
+    expires_in_days?: number | null
+  }) => req<{ share: ShareLinkRecord }>('/api/admin/shares', { method: 'POST', body: JSON.stringify(payload) }),
+  revokeShare: (shareId: number) =>
+    req<{ revoked: number }>(`/api/admin/shares/${shareId}`, { method: 'DELETE' }),
+
+  listApiKeys: () => req<{ api_keys: ApiKeyRecord[] }>('/api/admin/api-keys'),
+  createApiKey: (name: string) =>
+    req<{ key: string; api_key: ApiKeyRecord }>('/api/admin/api-keys', {
+      method: 'POST',
+      body: JSON.stringify({ name }),
+    }),
+  revokeApiKey: (keyId: number) =>
+    req<{ revoked: number }>(`/api/admin/api-keys/${keyId}`, { method: 'DELETE' }),
+
   getProjects: () => req<{ projects: ProjectSummary[] }>('/api/projects'),
   getOverview: (slug: string) => req<ProjectOverviewPayload>(`/api/projects/${encodeURIComponent(slug)}/overview`),
   getReviews: (params: { project?: string; dept?: string; status?: string; agent?: string; q?: string }) => {
@@ -43,11 +133,16 @@ export const api = {
     }),
   submitFeedback: (
     reviewId: string,
-    payload: { answers: AnswerItem[]; general_comment: string; decision: string },
+    payload: { answers: AnswerItem[]; general_comment: string; decision: string; author_name?: string },
   ) =>
     req<{ feedback: FeedbackEntry; review_status: string }>(
       `/api/reviews/${encodeURIComponent(reviewId)}/feedback`,
       { method: 'POST', body: JSON.stringify(payload) },
+    ),
+  forwardFeedback: (reviewId: string, feedbackId: number) =>
+    req<{ feedback: FeedbackEntry }>(
+      `/api/reviews/${encodeURIComponent(reviewId)}/feedback/${feedbackId}/forward`,
+      { method: 'POST' },
     ),
   createRedline: (
     reviewId: string,
@@ -59,12 +154,18 @@ export const api = {
       annotations: Array<Record<string, unknown>>
       overall_comment: string
       frame_data_url?: string | null
+      author_name?: string
     },
   ) =>
     req<{ redline: RedlineEntry }>(`/api/reviews/${encodeURIComponent(reviewId)}/redlines`, {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
+  forwardRedline: (reviewId: string, redlineId: number) =>
+    req<{ redline: RedlineEntry }>(
+      `/api/reviews/${encodeURIComponent(reviewId)}/redlines/${redlineId}/forward`,
+      { method: 'POST' },
+    ),
   updateRedline: (
     reviewId: string,
     redlineId: number,

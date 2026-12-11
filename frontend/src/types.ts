@@ -40,6 +40,11 @@ export interface FeedbackEntry {
   answers: AnswerItem[]
   general_comment: string
   decision: string
+  author_name?: string
+  author_user_id?: number | null
+  author_role?: 'owner' | 'friend' | 'guest'
+  advisory?: boolean
+  forwarded_at?: string | null
   collected_at: string | null
   collected_by: string
   created_at: string
@@ -109,6 +114,11 @@ export interface RedlineEntry {
   overall_comment: string
   image_url: string
   base_frame_url?: string
+  author_name?: string
+  author_user_id?: number | null
+  author_role?: 'owner' | 'friend' | 'guest'
+  advisory?: boolean
+  forwarded_at?: string | null
   collected_at: string | null
   collected_by: string
   created_at: string
@@ -162,6 +172,7 @@ export interface ThreadRound {
 }
 
 export interface ReviewDetailPayload {
+  my_permission?: 'owner' | 'commenter' | 'viewer'
   review: {
     id: string
     project_slug: string
@@ -225,6 +236,9 @@ export interface RecentSubmission {
   dept: string
   work_order: string
   decision: string
+  author_name?: string
+  advisory?: boolean
+  forwarded_at?: string | null
   collected_at: string | null
   collected_by: string
   created_at: string
@@ -265,4 +279,71 @@ export interface BoardPayload {
   roadmap_html: string
   board_updated_at: string
   tickets: TicketItem[]
+}
+
+export interface GrantRecord {
+  id?: number
+  user_id?: number
+  scope_type: 'project' | 'thread' | 'review'
+  project_slug: string
+  scope_value: string
+  permission: 'viewer' | 'commenter'
+  created_at?: string
+}
+
+export interface AuthState {
+  needs_setup: boolean
+  authenticated: boolean
+  kind: 'owner' | 'agent' | 'friend' | 'share' | 'setup_open' | 'anonymous'
+  is_owner: boolean
+  is_privileged: boolean
+  user: {
+    id: number | null
+    username: string
+    display_name: string
+    role: string
+  } | null
+  share: {
+    id: number
+    label: string
+    scope_type: 'project' | 'thread' | 'review'
+    project_slug: string
+    scope_value: string
+    permission: 'viewer' | 'commenter'
+  } | null
+  grants: GrantRecord[]
+}
+
+export interface UserRecord {
+  id: number
+  username: string
+  display_name: string
+  role: 'owner' | 'friend'
+  active: boolean
+  created_at: string
+  grants: GrantRecord[]
+}
+
+export interface ShareLinkRecord {
+  id: number
+  token: string
+  label: string
+  scope_type: 'project' | 'thread' | 'review'
+  project_slug: string
+  scope_value: string
+  permission: 'viewer' | 'commenter'
+  expires_at: string
+  revoked: boolean
+  use_count: number
+  created_at: string
+  share_path: string
+}
+
+export interface ApiKeyRecord {
+  id: number
+  name: string
+  key_prefix: string
+  last_used_at: string
+  revoked: boolean
+  created_at: string
 }

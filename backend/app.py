@@ -6,18 +6,43 @@ import json
 import mimetypes
 import os
 import re
+import secrets
 import shutil
 import sqlite3
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Query, Request, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+from auth import (
+    Actor,
+    SESSION_COOKIE,
+    accessible_project_slugs,
+    check_login_rate_limit,
+    clear_auth_cookies,
+    clear_login_failures,
+    create_api_key,
+    create_session,
+    has_any_users,
+    hash_password,
+    normalize_username,
+    permission_for_review,
+    record_login_failure,
+    require_authenticated,
+    require_owner,
+    require_privileged,
+    resolve_actor,
+    serialize_actor,
+    set_session_cookie,
+    set_share_cookie,
+    sha256_hex,
+    verify_password,
+)
 from db import (
     DATA_DIR,
     DEFAULT_DEPARTMENTS,
@@ -42,15 +67,17 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# Lightweight SSE broadcast subscribers
-_event_queues: set[asyncio.Queue[dict[str, Any]]] = set()
+# Lightweight SSE broadcast subscribers: (is_privileged, queue)
+_event_queues: set[tuple[bool, asyncio.Queue[dict[str, Any]]]] = set()
 
 
 def broadcast_event(event_type: str, payload: dict[str, Any]) -> None:
     msg = {"type": event_type, "at": utc_now(), **payload}
-    for q in list(_event_queues):
+    # Non-privileged subscribers only get a blind refresh signal (zero cross-project leakage)
+    blind = {"type": "refresh", "at": msg["at"]}
+    for is_priv, q in list(_event_queues):
         try:
-            q.put_nowait(msg)
+            q.put_nowait(msg if is_priv else blind)
         except asyncio.QueueFull:
             pass
 
@@ -236,6 +263,11 @@ def serialize_redline(row: sqlite3.Row) -> dict[str, Any]:
         "overall_comment": row["overall_comment"],
         "image_url": f"/api/redlines/{row['id']}/image" if row["rendered_path"] else "",
         "base_frame_url": f"/api/redlines/{row['id']}/frame" if base_frame_path else "",
+        "author_name": d.get("author_name") or "",
+        "author_user_id": d.get("author_user_id"),
+        "author_role": d.get("author_role") or "owner",
+        "advisory": bool(d.get("advisory", 0)),
+        "forwarded_at": d.get("forwarded_at"),
         "collected_at": row["collected_at"],
         "collected_by": row["collected_by"],
         "created_at": row["created_at"],
@@ -243,12 +275,18 @@ def serialize_redline(row: sqlite3.Row) -> dict[str, Any]:
 
 
 def serialize_feedback(row: sqlite3.Row) -> dict[str, Any]:
+    d = dict(row)
     return {
         "id": row["id"],
         "review_id": row["review_id"],
         "answers": json.loads(row["answers_json"] or "[]"),
         "general_comment": row["general_comment"],
         "decision": row["decision"],
+        "author_name": d.get("author_name") or "",
+        "author_user_id": d.get("author_user_id"),
+        "author_role": d.get("author_role") or "owner",
+        "advisory": bool(d.get("advisory", 0)),
+        "forwarded_at": d.get("forwarded_at"),
         "collected_at": row["collected_at"],
         "collected_by": row["collected_by"],
         "created_at": row["created_at"],
@@ -306,7 +344,7 @@ def serialize_review_summary(conn: sqlite3.Connection, row: sqlite3.Row) -> dict
         "SELECT COUNT(*) FROM redlines WHERE review_id = ?", (row["id"],)
     ).fetchone()[0]
     latest_fb = conn.execute(
-        "SELECT * FROM feedback_entries WHERE review_id = ? ORDER BY created_at DESC, id DESC LIMIT 1",
+        "SELECT * FROM feedback_entries WHERE review_id = ? AND COALESCE(advisory, 0) = 0 ORDER BY created_at DESC, id DESC LIMIT 1",
         (row["id"],),
     ).fetchone()
     questions = json.loads(row["questions_json"] or "[]")
@@ -347,12 +385,16 @@ def serialize_review_summary(conn: sqlite3.Connection, row: sqlite3.Row) -> dict
 def render_answers_markdown(review: sqlite3.Row, fb: sqlite3.Row) -> str:
     answers = json.loads(fb["answers_json"] or "[]")
     filed = fb["created_at"].replace("T", " ").replace("Z", "")[:16]
+    d = dict(fb)
+    author = d.get("author_name") or ""
+    advisory_tag = " (forwarded friend feedback)" if d.get("advisory") else ""
     lines = [
         "---",
         f"answers: {review['id']}",
         f"title: {review['title']}",
         f"dept: {review['dept']}",
         f"decision: {fb['decision']}",
+        *([f"author: {author}{advisory_tag}"] if author else []),
         f"filed: {filed}",
         "---",
         "",
@@ -460,6 +502,7 @@ class FeedbackIn(BaseModel):
     answers: list[AnswerItem] = Field(default_factory=list)
     general_comment: str = ""
     decision: str = "answered"  # approved | changes_requested | answered | pow_wow
+    author_name: str = ""
 
 
 class RedlineIn(BaseModel):
@@ -470,6 +513,7 @@ class RedlineIn(BaseModel):
     annotations: list[dict[str, Any]] = Field(default_factory=list)
     overall_comment: str = ""
     frame_data_url: str | None = None
+    author_name: str = ""
 
 
 class RedlineUpdateIn(BaseModel):
@@ -524,6 +568,59 @@ class InboxAckIn(BaseModel):
     decision_ids: list[int] = Field(default_factory=list)
     ticket_ids: list[str] = Field(default_factory=list)
     collected_by: str = "producer"
+
+
+class SetupOwnerIn(BaseModel):
+    username: str
+    display_name: str = ""
+    password: str
+
+
+class LoginIn(BaseModel):
+    username: str
+    password: str
+
+
+class PasswordChangeIn(BaseModel):
+    current_password: str
+    new_password: str
+
+
+class ShareSessionIn(BaseModel):
+    token: str
+
+
+class GrantIn(BaseModel):
+    scope_type: str  # 'project' | 'thread' | 'review'
+    project_slug: str = ""
+    scope_value: str
+    permission: str = "commenter"  # 'viewer' | 'commenter'
+
+
+class CreateUserIn(BaseModel):
+    username: str
+    display_name: str = ""
+    password: str
+    grants: list[GrantIn] = Field(default_factory=list)
+
+
+class UpdateUserIn(BaseModel):
+    display_name: str | None = None
+    active: bool | None = None
+    password: str | None = None
+
+
+class CreateShareIn(BaseModel):
+    label: str = ""
+    scope_type: str  # 'project' | 'thread' | 'review'
+    project_slug: str = ""
+    scope_value: str
+    permission: str = "commenter"  # 'viewer' | 'commenter'
+    expires_in_days: int | None = None
+
+
+class CreateApiKeyIn(BaseModel):
+    name: str = "Agent Key"
 
 
 # ---- Routes ----
@@ -635,16 +732,446 @@ curl -s -X POST http://guenhyvar:8085/api/reviews \\
 """
 
 
+# ---- Auth, Users, Grants, Share Links & API Keys ----
+
+def _serialize_share(row: sqlite3.Row) -> dict[str, Any]:
+    return {
+        "id": row["id"],
+        "token": row["token"],
+        "label": row["label"],
+        "scope_type": row["scope_type"],
+        "project_slug": row["project_slug"],
+        "scope_value": row["scope_value"],
+        "permission": row["permission"],
+        "expires_at": row["expires_at"],
+        "revoked": bool(row["revoked"]),
+        "use_count": row["use_count"],
+        "created_at": row["created_at"],
+        "share_path": f"/?share={row['token']}",
+    }
+
+
+def _validate_scope(scope_type: str, permission: str) -> None:
+    if scope_type not in ("project", "thread", "review"):
+        raise HTTPException(400, "scope_type must be 'project', 'thread', or 'review'")
+    if permission not in ("viewer", "commenter"):
+        raise HTTPException(400, "permission must be 'viewer' or 'commenter'")
+
+
+@app.get("/api/auth/me")
+def auth_me(request: Request) -> dict[str, Any]:
+    with get_conn() as conn:
+        actor = resolve_actor(request, conn)
+        return serialize_actor(actor, conn)
+
+
+@app.post("/api/auth/setup")
+def auth_setup(body: SetupOwnerIn, request: Request, response: Response) -> dict[str, Any]:
+    username = normalize_username(body.username)
+    if len(body.password) < 6:
+        raise HTTPException(400, "Password must be at least 6 characters.")
+    display_name = body.display_name.strip() or username
+    with get_conn() as conn:
+        if has_any_users(conn):
+            raise HTTPException(409, "Owner account already exists. Please log in.")
+        now = utc_now()
+        cur = conn.execute(
+            """INSERT INTO users (username, display_name, password_hash, role, active, created_at)
+               VALUES (?, ?, ?, 'owner', 1, ?)""",
+            (username, display_name, hash_password(body.password), now),
+        )
+        uid = cur.lastrowid
+        sess = create_session(conn, uid)
+        raw_key, key_row = create_api_key(conn, "Default Agent Key", created_by=uid)
+        set_session_cookie(response, request, sess)
+        actor = Actor(kind="owner", user_id=uid, username=username, display_name=display_name)
+        return {
+            "actor": serialize_actor(actor, conn),
+            "api_key": raw_key,
+            "api_key_meta": {
+                "id": key_row["id"],
+                "name": key_row["name"],
+                "key_prefix": key_row["key_prefix"],
+                "created_at": key_row["created_at"],
+            },
+        }
+
+
+@app.post("/api/auth/login")
+def auth_login(body: LoginIn, request: Request, response: Response) -> dict[str, Any]:
+    client_ip = request.client.host if request.client else "unknown"
+    check_login_rate_limit(client_ip)
+    username = body.username.strip().lower()
+    with get_conn() as conn:
+        row = conn.execute("SELECT * FROM users WHERE username = ? AND active = 1", (username,)).fetchone()
+        if not row or not verify_password(body.password, row["password_hash"]):
+            record_login_failure(client_ip)
+            raise HTTPException(401, "Invalid username or password")
+        clear_login_failures(client_ip)
+        sess = create_session(conn, row["id"])
+        set_session_cookie(response, request, sess)
+        # Re-resolve actor cleanly with grants
+        from auth import _load_user_grants
+        grants = [] if row["role"] == "owner" else _load_user_grants(conn, row["id"])
+        actor = Actor(
+            kind="owner" if row["role"] == "owner" else "friend",
+            user_id=row["id"],
+            username=row["username"],
+            display_name=row["display_name"],
+            grants=grants,
+        )
+        return {"actor": serialize_actor(actor, conn)}
+
+
+@app.post("/api/auth/logout")
+def auth_logout(request: Request, response: Response) -> dict[str, Any]:
+    sess_token = request.cookies.get(SESSION_COOKIE, "").strip()
+    if sess_token:
+        with get_conn() as conn:
+            conn.execute("DELETE FROM sessions WHERE token_hash = ?", (sha256_hex(sess_token),))
+    clear_auth_cookies(response)
+    return {"ok": True}
+
+
+@app.post("/api/auth/password")
+def auth_change_password(body: PasswordChangeIn, request: Request) -> dict[str, Any]:
+    if len(body.new_password) < 6:
+        raise HTTPException(400, "New password must be at least 6 characters.")
+    with get_conn() as conn:
+        actor = resolve_actor(request, conn)
+        if not actor.user_id:
+            raise HTTPException(401, "Login required")
+        row = conn.execute("SELECT * FROM users WHERE id = ?", (actor.user_id,)).fetchone()
+        if not row or not verify_password(body.current_password, row["password_hash"]):
+            raise HTTPException(400, "Current password is incorrect")
+        conn.execute("UPDATE users SET password_hash = ? WHERE id = ?", (hash_password(body.new_password), actor.user_id))
+    return {"ok": True}
+
+
+@app.post("/api/auth/share-session")
+def auth_share_session(body: ShareSessionIn, request: Request, response: Response) -> dict[str, Any]:
+    token = body.token.strip()
+    with get_conn() as conn:
+        srow = conn.execute("SELECT * FROM share_links WHERE token = ? AND revoked = 0", (token,)).fetchone()
+        if not srow or (srow["expires_at"] and srow["expires_at"] < utc_now()):
+            raise HTTPException(404, "This share link is invalid, revoked, or expired.")
+        conn.execute("UPDATE share_links SET use_count = use_count + 1 WHERE id = ?", (srow["id"],))
+        set_share_cookie(response, request, token)
+        # Resolve target route so the frontend jumps straight to the shared item
+        proj = srow["project_slug"]
+        review_id = ""
+        if srow["scope_type"] == "review":
+            review_id = srow["scope_value"]
+            if not proj:
+                r = conn.execute("SELECT project_slug FROM reviews WHERE id = ?", (review_id,)).fetchone()
+                if r:
+                    proj = r["project_slug"]
+        elif srow["scope_type"] == "thread":
+            r = conn.execute(
+                "SELECT id, project_slug FROM reviews WHERE project_slug = ? AND thread_key = ? ORDER BY created_at DESC LIMIT 1",
+                (proj, srow["scope_value"]),
+            ).fetchone()
+            if r:
+                review_id = r["id"]
+                proj = r["project_slug"]
+        elif srow["scope_type"] == "project":
+            proj = srow["scope_value"]
+
+        from auth import Grant
+        actor = Actor(
+            kind="share",
+            display_name="Guest",
+            share_id=srow["id"],
+            share_token=srow["token"],
+            share_label=srow["label"],
+            grants=[
+                Grant(
+                    scope_type=srow["scope_type"],
+                    project_slug=proj,
+                    scope_value=srow["scope_value"],
+                    permission=srow["permission"],
+                )
+            ],
+        )
+        return {
+            "actor": serialize_actor(actor, conn),
+            "target": {
+                "scope_type": srow["scope_type"],
+                "project_slug": proj,
+                "review_id": review_id,
+                "thread_key": srow["scope_value"] if srow["scope_type"] == "thread" else "",
+            },
+        }
+
+
+# ---- Admin: Users, Grants, Share Links & Agent API Keys (Owner Only) ----
+
+@app.get("/api/admin/users")
+def admin_list_users(request: Request) -> dict[str, Any]:
+    with get_conn() as conn:
+        actor = resolve_actor(request, conn)
+        require_owner(actor)
+        users = conn.execute("SELECT id, username, display_name, role, active, created_at FROM users ORDER BY id ASC").fetchall()
+        grants = conn.execute("SELECT * FROM user_grants ORDER BY id DESC").fetchall()
+        by_user: dict[int, list[dict[str, Any]]] = {}
+        for g in grants:
+            by_user.setdefault(g["user_id"], []).append(dict(g))
+        out = []
+        for u in users:
+            item = dict(u)
+            item["active"] = bool(item["active"])
+            item["grants"] = by_user.get(u["id"], [])
+            out.append(item)
+        return {"users": out}
+
+
+@app.post("/api/admin/users")
+def admin_create_user(body: CreateUserIn, request: Request) -> dict[str, Any]:
+    username = normalize_username(body.username)
+    if len(body.password) < 6:
+        raise HTTPException(400, "Password must be at least 6 characters.")
+    display_name = body.display_name.strip() or username
+    with get_conn() as conn:
+        actor = resolve_actor(request, conn)
+        require_owner(actor)
+        if conn.execute("SELECT 1 FROM users WHERE username = ?", (username,)).fetchone():
+            raise HTTPException(409, f"Username '{username}' already exists")
+        now = utc_now()
+        cur = conn.execute(
+            """INSERT INTO users (username, display_name, password_hash, role, active, created_at)
+               VALUES (?, ?, ?, 'friend', 1, ?)""",
+            (username, display_name, hash_password(body.password), now),
+        )
+        uid = cur.lastrowid
+        for g in body.grants:
+            _validate_scope(g.scope_type, g.permission)
+            conn.execute(
+                """INSERT OR REPLACE INTO user_grants (user_id, scope_type, project_slug, scope_value, permission, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?)""",
+                (uid, g.scope_type, g.project_slug.strip(), g.scope_value.strip(), g.permission, now),
+            )
+        user_row = conn.execute(
+            "SELECT id, username, display_name, role, active, created_at FROM users WHERE id = ?", (uid,)
+        ).fetchone()
+        grants = [dict(r) for r in conn.execute("SELECT * FROM user_grants WHERE user_id = ?", (uid,)).fetchall()]
+        res = dict(user_row)
+        res["active"] = bool(res["active"])
+        res["grants"] = grants
+        return {"user": res}
+
+
+@app.patch("/api/admin/users/{user_id}")
+def admin_update_user(user_id: int, body: UpdateUserIn, request: Request) -> dict[str, Any]:
+    with get_conn() as conn:
+        actor = resolve_actor(request, conn)
+        require_owner(actor)
+        row = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
+        if not row:
+            raise HTTPException(404, "User not found")
+        if body.active is False and user_id == actor.user_id:
+            raise HTTPException(400, "You cannot deactivate your own owner account.")
+        if body.display_name is not None:
+            conn.execute("UPDATE users SET display_name = ? WHERE id = ?", (body.display_name.strip() or row["username"], user_id))
+        if body.active is not None:
+            conn.execute("UPDATE users SET active = ? WHERE id = ?", (1 if body.active else 0, user_id))
+            if not body.active:
+                conn.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,))
+        if body.password is not None:
+            if len(body.password) < 6:
+                raise HTTPException(400, "Password must be at least 6 characters.")
+            conn.execute("UPDATE users SET password_hash = ? WHERE id = ?", (hash_password(body.password), user_id))
+        updated = conn.execute(
+            "SELECT id, username, display_name, role, active, created_at FROM users WHERE id = ?", (user_id,)
+        ).fetchone()
+        res = dict(updated)
+        res["active"] = bool(res["active"])
+        res["grants"] = [dict(r) for r in conn.execute("SELECT * FROM user_grants WHERE user_id = ?", (user_id,)).fetchall()]
+        return {"user": res}
+
+
+@app.delete("/api/admin/users/{user_id}")
+def admin_delete_user(user_id: int, request: Request) -> dict[str, Any]:
+    with get_conn() as conn:
+        actor = resolve_actor(request, conn)
+        require_owner(actor)
+        if user_id == actor.user_id:
+            raise HTTPException(400, "You cannot delete your own owner account.")
+        row = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
+        if not row:
+            raise HTTPException(404, "User not found")
+        if row["role"] == "owner":
+            raise HTTPException(400, "Cannot delete an owner account.")
+        conn.execute("DELETE FROM users WHERE id = ?", (user_id,))
+        return {"deleted": user_id}
+
+
+@app.post("/api/admin/users/{user_id}/grants")
+def admin_add_grant(user_id: int, body: GrantIn, request: Request) -> dict[str, Any]:
+    _validate_scope(body.scope_type, body.permission)
+    with get_conn() as conn:
+        actor = resolve_actor(request, conn)
+        require_owner(actor)
+        if not conn.execute("SELECT 1 FROM users WHERE id = ?", (user_id,)).fetchone():
+            raise HTTPException(404, "User not found")
+        proj = body.project_slug.strip()
+        val = body.scope_value.strip()
+        if body.scope_type == "review" and not proj:
+            r = conn.execute("SELECT project_slug FROM reviews WHERE id = ?", (val,)).fetchone()
+            if r:
+                proj = r["project_slug"]
+        elif body.scope_type == "project":
+            proj = val
+        conn.execute(
+            """INSERT OR REPLACE INTO user_grants (user_id, scope_type, project_slug, scope_value, permission, created_at)
+               VALUES (?, ?, ?, ?, ?, ?)""",
+            (user_id, body.scope_type, proj, val, body.permission, utc_now()),
+        )
+        grant = conn.execute(
+            """SELECT * FROM user_grants
+               WHERE user_id = ? AND scope_type = ? AND project_slug = ? AND scope_value = ?""",
+            (user_id, body.scope_type, proj, val),
+        ).fetchone()
+        return {"grant": dict(grant)}
+
+
+@app.delete("/api/admin/grants/{grant_id}")
+def admin_delete_grant(grant_id: int, request: Request) -> dict[str, Any]:
+    with get_conn() as conn:
+        actor = resolve_actor(request, conn)
+        require_owner(actor)
+        conn.execute("DELETE FROM user_grants WHERE id = ?", (grant_id,))
+        return {"deleted": grant_id}
+
+
+@app.get("/api/admin/shares")
+def admin_list_shares(
+    request: Request,
+    review_id: str = Query(""),
+    project: str = Query(""),
+) -> dict[str, Any]:
+    with get_conn() as conn:
+        actor = resolve_actor(request, conn)
+        require_owner(actor)
+        clauses, params = ["revoked = 0"], []
+        if review_id:
+            r = conn.execute("SELECT project_slug, thread_key FROM reviews WHERE id = ?", (review_id,)).fetchone()
+            if r and r["thread_key"]:
+                clauses.append("((scope_type = 'review' AND scope_value = ?) OR (scope_type = 'thread' AND project_slug = ? AND scope_value = ?) OR (scope_type = 'project' AND scope_value = ?))")
+                params.extend([review_id, r["project_slug"], r["thread_key"], r["project_slug"]])
+            elif r:
+                clauses.append("((scope_type = 'review' AND scope_value = ?) OR (scope_type = 'project' AND scope_value = ?))")
+                params.extend([review_id, r["project_slug"]])
+            else:
+                clauses.append("(scope_type = 'review' AND scope_value = ?)")
+                params.append(review_id)
+        elif project and project != "all":
+            clauses.append("(project_slug = ? OR (scope_type = 'project' AND scope_value = ?))")
+            params.extend([project, project])
+        rows = conn.execute(
+            f"SELECT * FROM share_links WHERE {' AND '.join(clauses)} ORDER BY created_at DESC",
+            params,
+        ).fetchall()
+        return {"shares": [_serialize_share(r) for r in rows]}
+
+
+@app.post("/api/admin/shares")
+def admin_create_share(body: CreateShareIn, request: Request) -> dict[str, Any]:
+    _validate_scope(body.scope_type, body.permission)
+    with get_conn() as conn:
+        actor = resolve_actor(request, conn)
+        require_owner(actor)
+        token = secrets.token_urlsafe(24)
+        proj = body.project_slug.strip()
+        val = body.scope_value.strip()
+        if body.scope_type == "review" and not proj:
+            r = conn.execute("SELECT project_slug FROM reviews WHERE id = ?", (val,)).fetchone()
+            if r:
+                proj = r["project_slug"]
+        elif body.scope_type == "project":
+            proj = val
+        expires_at = ""
+        if body.expires_in_days and body.expires_in_days > 0:
+            expires_at = (datetime.now(timezone.utc) + timedelta(days=body.expires_in_days)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        cur = conn.execute(
+            """INSERT INTO share_links
+               (token, label, scope_type, project_slug, scope_value, permission, expires_at, created_by, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (token, body.label.strip(), body.scope_type, proj, val, body.permission, expires_at, actor.user_id, utc_now()),
+        )
+        row = conn.execute("SELECT * FROM share_links WHERE id = ?", (cur.lastrowid,)).fetchone()
+        return {"share": _serialize_share(row)}
+
+
+@app.delete("/api/admin/shares/{share_id}")
+def admin_revoke_share(share_id: int, request: Request) -> dict[str, Any]:
+    with get_conn() as conn:
+        actor = resolve_actor(request, conn)
+        require_owner(actor)
+        conn.execute("UPDATE share_links SET revoked = 1 WHERE id = ?", (share_id,))
+        return {"revoked": share_id}
+
+
+@app.get("/api/admin/api-keys")
+def admin_list_api_keys(request: Request) -> dict[str, Any]:
+    with get_conn() as conn:
+        actor = resolve_actor(request, conn)
+        require_owner(actor)
+        rows = conn.execute(
+            "SELECT id, name, key_prefix, last_used_at, revoked, created_at FROM api_keys ORDER BY created_at DESC"
+        ).fetchall()
+        return {
+            "api_keys": [
+                {**dict(r), "revoked": bool(r["revoked"])}
+                for r in rows
+            ]
+        }
+
+
+@app.post("/api/admin/api-keys")
+def admin_create_api_key(body: CreateApiKeyIn, request: Request) -> dict[str, Any]:
+    with get_conn() as conn:
+        actor = resolve_actor(request, conn)
+        require_owner(actor)
+        raw, row = create_api_key(conn, body.name, created_by=actor.user_id)
+        return {
+            "key": raw,
+            "api_key": {
+                "id": row["id"],
+                "name": row["name"],
+                "key_prefix": row["key_prefix"],
+                "last_used_at": row["last_used_at"],
+                "revoked": bool(row["revoked"]),
+                "created_at": row["created_at"],
+            },
+        }
+
+
+@app.delete("/api/admin/api-keys/{key_id}")
+def admin_revoke_api_key(key_id: int, request: Request) -> dict[str, Any]:
+    with get_conn() as conn:
+        actor = resolve_actor(request, conn)
+        require_owner(actor)
+        conn.execute("UPDATE api_keys SET revoked = 1 WHERE id = ?", (key_id,))
+        return {"revoked": key_id}
+
+
 @app.get("/api/agent-guide", response_class=PlainTextResponse)
 @app.get("/agent-guide.md", response_class=PlainTextResponse)
-def agent_guide() -> str:
+def agent_guide(request: Request) -> str:
+    with get_conn() as conn:
+        require_privileged(resolve_actor(request, conn))
     return AGENT_GUIDE_MD
 
 
 @app.get("/api/events")
 async def sse_events(request: Request) -> StreamingResponse:
+    with get_conn() as conn:
+        actor = resolve_actor(request, conn)
+        require_authenticated(actor)
+        is_priv = actor.is_privileged
     q: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=64)
-    _event_queues.add(q)
+    sub = (is_priv, q)
+    _event_queues.add(sub)
 
     async def gen():
         try:
@@ -658,44 +1185,58 @@ async def sse_events(request: Request) -> StreamingResponse:
                 except asyncio.TimeoutError:
                     yield ": keepalive\n\n"
         finally:
-            _event_queues.discard(q)
+            _event_queues.discard(sub)
 
     return StreamingResponse(gen(), media_type="text/event-stream")
 
 
 @app.get("/api/projects")
-def list_projects() -> dict[str, Any]:
+def list_projects(request: Request) -> dict[str, Any]:
     with get_conn() as conn:
+        actor = resolve_actor(request, conn)
+        require_authenticated(actor)
+        allowed_slugs = accessible_project_slugs(actor, conn)
         rows = conn.execute("SELECT * FROM projects ORDER BY created_at DESC").fetchall()
         out = []
         for p in rows:
             slug = p["slug"]
-            total_reviews = conn.execute(
-                "SELECT COUNT(*) FROM reviews WHERE project_slug = ?", (slug,)
-            ).fetchone()[0]
-            needs_reviews = conn.execute(
-                "SELECT COUNT(*) FROM reviews WHERE project_slug = ? AND status = 'needs_review'",
-                (slug,),
-            ).fetchone()[0]
-            pow_reviews = conn.execute(
-                "SELECT COUNT(*) FROM reviews WHERE project_slug = ? AND status = 'pow_wow'",
-                (slug,),
-            ).fetchone()[0]
-            pending_decisions = conn.execute(
-                "SELECT COUNT(*) FROM decisions WHERE project_slug = ? AND status IN ('pending', 'pow_wow')",
-                (slug,),
-            ).fetchone()[0]
-            latest = conn.execute(
-                "SELECT MAX(created_at) FROM reviews WHERE project_slug = ?", (slug,)
-            ).fetchone()[0] or p["created_at"]
-            board = json.loads(p["board_json"] or "{}")
+            if not actor.is_privileged and slug not in allowed_slugs:
+                continue
+            if actor.is_privileged:
+                total_reviews = conn.execute(
+                    "SELECT COUNT(*) FROM reviews WHERE project_slug = ?", (slug,)
+                ).fetchone()[0]
+                needs_reviews = conn.execute(
+                    "SELECT COUNT(*) FROM reviews WHERE project_slug = ? AND status = 'needs_review'",
+                    (slug,),
+                ).fetchone()[0]
+                pow_reviews = conn.execute(
+                    "SELECT COUNT(*) FROM reviews WHERE project_slug = ? AND status = 'pow_wow'",
+                    (slug,),
+                ).fetchone()[0]
+                pending_decisions = conn.execute(
+                    "SELECT COUNT(*) FROM decisions WHERE project_slug = ? AND status IN ('pending', 'pow_wow')",
+                    (slug,),
+                ).fetchone()[0]
+                latest = conn.execute(
+                    "SELECT MAX(created_at) FROM reviews WHERE project_slug = ?", (slug,)
+                ).fetchone()[0] or p["created_at"]
+            else:
+                revs = conn.execute("SELECT * FROM reviews WHERE project_slug = ?", (slug,)).fetchall()
+                vis = [r for r in revs if permission_for_review(actor, r) is not None]
+                total_reviews = len(vis)
+                needs_reviews = 0
+                pow_reviews = 0
+                pending_decisions = 0
+                latest = max((r["created_at"] for r in vis), default=p["created_at"])
+            board = json.loads(p["board_json"] or "{}") if actor.is_privileged else {}
             out.append({
                 "slug": slug,
                 "name": p["name"],
                 "description": p["description"],
                 "departments": json.loads(p["departments_json"] or "[]"),
                 "milestone": board.get("milestone", ""),
-                "board_updated_at": p["board_updated_at"],
+                "board_updated_at": p["board_updated_at"] if actor.is_privileged else "",
                 "review_count": total_reviews,
                 "needs_review_count": needs_reviews,
                 "pow_wow_count": pow_reviews,
@@ -708,9 +1249,10 @@ def list_projects() -> dict[str, Any]:
 
 
 @app.post("/api/projects")
-def upsert_project(body: ProjectUpsert) -> dict[str, Any]:
+def upsert_project(body: ProjectUpsert, request: Request) -> dict[str, Any]:
     slug = slugify(body.slug)
     with get_conn() as conn:
+        require_privileged(resolve_actor(request, conn))
         row = ensure_project(conn, slug, body.name, body.departments)
         if body.description:
             conn.execute("UPDATE projects SET description = ? WHERE slug = ?", (body.description, slug))
@@ -718,11 +1260,13 @@ def upsert_project(body: ProjectUpsert) -> dict[str, Any]:
 
 
 @app.get("/api/projects/{slug}/overview")
-def project_overview(slug: str) -> dict[str, Any]:
+def project_overview(slug: str, request: Request) -> dict[str, Any]:
     with get_conn() as conn:
+        actor = resolve_actor(request, conn)
+        require_authenticated(actor)
         if slug == "all":
             review_rows = conn.execute("SELECT * FROM reviews ORDER BY created_at DESC").fetchall()
-            decision_rows = conn.execute("SELECT * FROM decisions ORDER BY created_at DESC").fetchall()
+            decision_rows = conn.execute("SELECT * FROM decisions ORDER BY created_at DESC").fetchall() if actor.is_privileged else []
             depts = DEFAULT_DEPARTMENTS
             board: dict[str, Any] = {}
             project_meta = {"slug": "all", "name": "All Projects", "milestone": "", "board_updated_at": ""}
@@ -730,25 +1274,75 @@ def project_overview(slug: str) -> dict[str, Any]:
             p = conn.execute("SELECT * FROM projects WHERE slug = ?", (slug,)).fetchone()
             if not p:
                 raise HTTPException(404, f"Project '{slug}' not found")
+            if not actor.is_privileged and slug not in accessible_project_slugs(actor, conn):
+                raise HTTPException(403, "You do not have access to this project")
             review_rows = conn.execute(
                 "SELECT * FROM reviews WHERE project_slug = ? ORDER BY created_at DESC", (slug,)
             ).fetchall()
-            decision_rows = conn.execute(
-                "SELECT * FROM decisions WHERE project_slug = ? ORDER BY created_at DESC", (slug,)
-            ).fetchall()
+            decision_rows = (
+                conn.execute("SELECT * FROM decisions WHERE project_slug = ? ORDER BY created_at DESC", (slug,)).fetchall()
+                if actor.is_privileged
+                else []
+            )
             depts = json.loads(p["departments_json"] or "[]")
-            board = reconcile_board_with_live_hub(conn, slug, json.loads(p["board_json"] or "{}"))
+            board = (
+                reconcile_board_with_live_hub(conn, slug, json.loads(p["board_json"] or "{}"))
+                if actor.is_privileged
+                else {}
+            )
             project_meta = {
                 "slug": p["slug"],
                 "name": p["name"],
                 "milestone": board.get("milestone", ""),
-                "board_updated_at": p["board_updated_at"],
+                "board_updated_at": p["board_updated_at"] if actor.is_privileged else "",
             }
+
+        if not actor.is_privileged:
+            review_rows = [r for r in review_rows if permission_for_review(actor, r) is not None]
 
         summaries = [serialize_review_summary(conn, r) for r in review_rows]
         decisions = [serialize_decision(d) for d in decision_rows]
 
-        # Build Needs-You sections cleanly
+        if not actor.is_privileged:
+            # Scoped friend/guest overview: no internal studio queue, decisions, or recent_submissions
+            dept_cards = []
+            seen_ids = set()
+            for d in depts:
+                did = d["id"]
+                mine = [r for r in summaries if r["dept"] == did]
+                if not mine:
+                    continue
+                seen_ids.add(did)
+                dept_cards.append({
+                    "id": did,
+                    "name": d["name"],
+                    "agents": [],
+                    "review_count": len(mine),
+                    "waiting_reviews": 0,
+                    "pow_wow_reviews": 0,
+                    "approved_reviews": sum(1 for r in mine if r["status"] == "approved"),
+                    "latest_time": mine[0]["created_at"],
+                    "thumb_url": mine[0]["thumb_url"],
+                    "board": {},
+                })
+            return {
+                "project": project_meta,
+                "counts": {
+                    "total_reviews": len(summaries),
+                    "reviews_waiting": 0,
+                    "pow_wow": 0,
+                    "quick_decisions": 0,
+                    "needs_you": 0,
+                },
+                "pow_wow_reviews": [],
+                "pow_wow_decisions": [],
+                "reviews_waiting": [],
+                "quick_decisions": [],
+                "recent_submissions": [],
+                "departments": dept_cards,
+            }
+
+        # Build Needs-You sections cleanly (Owner / Agent)
         reviews_waiting = [r for r in summaries if r["status"] == "needs_review"]
         pow_wow_reviews = [r for r in summaries if r["status"] == "pow_wow"]
         pow_wow_decisions = [d for d in decisions if d["status"] == "pow_wow" or (d["kind"] == "pow_wow" and d["status"] == "pending")]
@@ -777,6 +1371,9 @@ def project_overview(slug: str) -> dict[str, Any]:
                 "dept": f["review_dept"],
                 "work_order": f["work_order"],
                 "decision": f["decision"],
+                "author_name": dict(f).get("author_name") or "",
+                "advisory": bool(dict(f).get("advisory", 0)),
+                "forwarded_at": dict(f).get("forwarded_at"),
                 "collected_at": f["collected_at"],
                 "collected_by": f["collected_by"],
                 "created_at": f["created_at"],
@@ -792,6 +1389,7 @@ def project_overview(slug: str) -> dict[str, Any]:
             (slug, slug),
         ).fetchall()
         for rl in recent_rl_rows:
+            drl = dict(rl)
             recent_submissions.append({
                 "kind": f"redline:{rl['kind']}",
                 "id": rl["id"],
@@ -801,6 +1399,9 @@ def project_overview(slug: str) -> dict[str, Any]:
                 "dept": rl["review_dept"],
                 "work_order": rl["work_order"],
                 "decision": "redline",
+                "author_name": drl.get("author_name") or "",
+                "advisory": bool(drl.get("advisory", 0)),
+                "forwarded_at": drl.get("forwarded_at"),
                 "collected_at": rl["collected_at"],
                 "collected_by": rl["collected_by"],
                 "created_at": rl["created_at"],
@@ -899,6 +1500,7 @@ def project_overview(slug: str) -> dict[str, Any]:
 
 @app.get("/api/reviews")
 def list_reviews(
+    request: Request,
     project: str = Query("all"),
     dept: str = Query(""),
     status: str = Query(""),
@@ -907,6 +1509,8 @@ def list_reviews(
     thread_key: str = Query(""),
 ) -> dict[str, Any]:
     with get_conn() as conn:
+        actor = resolve_actor(request, conn)
+        require_authenticated(actor)
         clauses = []
         params: list[Any] = []
         if project and project != "all":
@@ -928,6 +1532,8 @@ def list_reviews(
         rows = conn.execute(
             f"SELECT * FROM reviews {where} ORDER BY created_at DESC, id DESC", params
         ).fetchall()
+        if not actor.is_privileged:
+            rows = [r for r in rows if permission_for_review(actor, r) is not None]
         items = [serialize_review_summary(conn, r) for r in rows]
         if q.strip():
             needle = q.strip().lower()
@@ -940,11 +1546,14 @@ def list_reviews(
 
 @app.post("/api/reviews")
 async def create_review(
+    request: Request,
     metadata: str = Form(...),
     files: list[UploadFile] = File(default=[]),
     attachments: list[UploadFile] = File(default=[]),
 ) -> dict[str, Any]:
     """Create a review request (multipart: JSON metadata + primary files + extra attachments)."""
+    with get_conn() as conn:
+        require_privileged(resolve_actor(request, conn))
     try:
         meta = json.loads(metadata)
     except ValueError as exc:
@@ -1057,11 +1666,16 @@ async def create_review(
 
 
 @app.get("/api/reviews/{review_id}")
-def get_review(review_id: str) -> dict[str, Any]:
+def get_review(review_id: str, request: Request) -> dict[str, Any]:
     with get_conn() as conn:
+        actor = resolve_actor(request, conn)
+        require_authenticated(actor)
         row = conn.execute("SELECT * FROM reviews WHERE id = ?", (review_id,)).fetchone()
         if not row:
             raise HTTPException(404, "Review not found")
+        perm = permission_for_review(actor, row)
+        if perm is None:
+            raise HTTPException(403, "You do not have access to this review")
 
         media_rows = conn.execute(
             "SELECT * FROM media_items WHERE review_id = ? ORDER BY is_attachment ASC, sort_order ASC, id ASC",
@@ -1075,36 +1689,46 @@ def get_review(review_id: str) -> dict[str, Any]:
             "SELECT * FROM redlines WHERE review_id = ? ORDER BY created_at DESC, id DESC",
             (review_id,),
         ).fetchall()
-        ticket_rows = conn.execute(
-            "SELECT * FROM tickets WHERE review_id = ? ORDER BY created_at DESC",
-            (review_id,),
-        ).fetchall()
+        ticket_rows = (
+            conn.execute("SELECT * FROM tickets WHERE review_id = ? ORDER BY created_at DESC", (review_id,)).fetchall()
+            if actor.is_privileged
+            else []
+        )
 
-        # Sibling rounds in the same thread
+        # Sibling rounds in the same thread (filtered by actor permissions!)
         siblings = []
         if row["thread_key"]:
             sib_rows = conn.execute(
-                """SELECT id, title, round_label, status, created_at FROM reviews
+                """SELECT * FROM reviews
                    WHERE project_slug = ? AND thread_key = ?
                    ORDER BY created_at DESC, id DESC""",
                 (row["project_slug"], row["thread_key"]),
             ).fetchall()
-            siblings = [dict(s) for s in sib_rows]
+            siblings = [
+                {
+                    "id": s["id"],
+                    "title": s["title"],
+                    "round_label": s["round_label"],
+                    "status": s["status"],
+                    "created_at": s["created_at"],
+                }
+                for s in sib_rows
+                if permission_for_review(actor, s) is not None
+            ]
 
-        # Older / Newer within same department
-        dept_ids = [
-            r["id"]
-            for r in conn.execute(
-                "SELECT id FROM reviews WHERE project_slug = ? AND dept = ? ORDER BY created_at DESC, id DESC",
-                (row["project_slug"], row["dept"]),
-            ).fetchall()
-        ]
+        # Older / Newer within same department (filtered by actor permissions!)
+        dept_rows = conn.execute(
+            "SELECT * FROM reviews WHERE project_slug = ? AND dept = ? ORDER BY created_at DESC, id DESC",
+            (row["project_slug"], row["dept"]),
+        ).fetchall()
+        dept_ids = [r["id"] for r in dept_rows if permission_for_review(actor, r) is not None]
         idx = dept_ids.index(review_id) if review_id in dept_ids else -1
         newer_id = dept_ids[idx - 1] if idx > 0 else None
         older_id = dept_ids[idx + 1] if 0 <= idx < len(dept_ids) - 1 else None
 
         media_list = [serialize_media(m) for m in media_rows]
         return {
+            "my_permission": perm,
             "review": {
                 "id": row["id"],
                 "project_slug": row["project_slug"],
@@ -1136,8 +1760,9 @@ def get_review(review_id: str) -> dict[str, Any]:
 
 
 @app.patch("/api/reviews/{review_id}")
-def update_review(review_id: str, body: ReviewUpdate) -> dict[str, Any]:
+def update_review(review_id: str, body: ReviewUpdate, request: Request) -> dict[str, Any]:
     with get_conn() as conn:
+        require_privileged(resolve_actor(request, conn))
         row = conn.execute("SELECT * FROM reviews WHERE id = ?", (review_id,)).fetchone()
         if not row:
             raise HTTPException(404, "Review not found")
@@ -1153,8 +1778,9 @@ def update_review(review_id: str, body: ReviewUpdate) -> dict[str, Any]:
 
 
 @app.delete("/api/reviews/{review_id}")
-def delete_review(review_id: str) -> dict[str, Any]:
+def delete_review(review_id: str, request: Request) -> dict[str, Any]:
     with get_conn() as conn:
+        require_privileged(resolve_actor(request, conn))
         row = conn.execute("SELECT * FROM reviews WHERE id = ?", (review_id,)).fetchone()
         if not row:
             raise HTTPException(404, "Review not found")
@@ -1169,62 +1795,117 @@ def delete_review(review_id: str) -> dict[str, Any]:
 
 
 @app.post("/api/reviews/{review_id}/feedback")
-def submit_feedback(review_id: str, body: FeedbackIn) -> dict[str, Any]:
+def submit_feedback(review_id: str, body: FeedbackIn, request: Request) -> dict[str, Any]:
     with get_conn() as conn:
+        actor = resolve_actor(request, conn)
+        require_authenticated(actor)
         row = conn.execute("SELECT * FROM reviews WHERE id = ?", (review_id,)).fetchone()
         if not row:
             raise HTTPException(404, "Review not found")
+        perm = permission_for_review(actor, row)
+        if perm not in ("owner", "commenter"):
+            raise HTTPException(403, "Commenter permission required to submit feedback")
+
         now = utc_now()
         answers_dicts = [a.model_dump() for a in body.answers]
-        has_pow_wow = any(a.get("pow_wow") for a in answers_dicts)
-        decision = body.decision
-        if has_pow_wow and decision == "answered":
-            decision = "pow_wow"
+        is_advisory = not actor.is_privileged
 
-        # Supersede any prior uncollected feedback for this review so /api/inbox never delivers duplicates
-        conn.execute(
-            """UPDATE feedback_entries SET collected_at = ?, collected_by = 'superseded'
-               WHERE review_id = ? AND collected_at IS NULL""",
-            (now, review_id),
-        )
-        cur = conn.execute(
-            """INSERT INTO feedback_entries (review_id, answers_json, general_comment, decision, created_at)
-               VALUES (?, ?, ?, ?, ?)""",
-            (review_id, json.dumps(answers_dicts), body.general_comment.strip(), decision, now),
-        )
-        fb_id = cur.lastrowid
+        if is_advisory:
+            author_name = (
+                actor.display_name
+                if actor.kind == "friend"
+                else (body.author_name.strip() or actor.share_label or "Guest")
+            )
+            author_role = "friend" if actor.kind == "friend" else "guest"
+            decision = "advisory"
+            cur = conn.execute(
+                """INSERT INTO feedback_entries
+                   (review_id, answers_json, general_comment, decision, author_name, author_user_id, author_role, advisory, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?)""",
+                (review_id, json.dumps(answers_dicts), body.general_comment.strip(), decision, author_name, actor.user_id, author_role, now),
+            )
+            fb_id = cur.lastrowid
+            fb_row = conn.execute("SELECT * FROM feedback_entries WHERE id = ?", (fb_id,)).fetchone()
+            new_status = row["status"]
+        else:
+            has_pow_wow = any(a.get("pow_wow") for a in answers_dicts)
+            decision = body.decision
+            if has_pow_wow and decision == "answered":
+                decision = "pow_wow"
 
-        new_status = {
-            "approved": "approved",
-            "changes_requested": "changes_requested",
-            "pow_wow": "pow_wow",
-            "answered": "answered",
-        }.get(decision, "answered")
-        if has_pow_wow:
-            new_status = "pow_wow"
+            # Supersede any prior uncollected official feedback for this review so /api/inbox never delivers duplicates
+            conn.execute(
+                """UPDATE feedback_entries SET collected_at = ?, collected_by = 'superseded'
+                   WHERE review_id = ? AND collected_at IS NULL AND COALESCE(advisory, 0) = 0""",
+                (now, review_id),
+            )
+            cur = conn.execute(
+                """INSERT INTO feedback_entries
+                   (review_id, answers_json, general_comment, decision, author_name, author_user_id, author_role, advisory, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?, 'owner', 0, ?)""",
+                (review_id, json.dumps(answers_dicts), body.general_comment.strip(), decision, actor.display_name or "Owner", actor.user_id, now),
+            )
+            fb_id = cur.lastrowid
 
-        conn.execute(
-            "UPDATE reviews SET status = ?, updated_at = ? WHERE id = ?",
-            (new_status, now, review_id),
-        )
-        # If there's a linked 'review' decision item, mark it answered too
-        conn.execute(
-            """UPDATE decisions SET status = ?, updated_at = ?
-               WHERE project_slug = ? AND review_id = ? AND kind = 'review' AND status = 'pending'""",
-            ("pow_wow" if has_pow_wow else "answered", now, row["project_slug"], review_id),
-        )
-        fb_row = conn.execute("SELECT * FROM feedback_entries WHERE id = ?", (fb_id,)).fetchone()
+            new_status = {
+                "approved": "approved",
+                "changes_requested": "changes_requested",
+                "pow_wow": "pow_wow",
+                "answered": "answered",
+            }.get(decision, "answered")
+            if has_pow_wow:
+                new_status = "pow_wow"
 
-    broadcast_event("feedback_submitted", {"project_slug": row["project_slug"], "review_id": review_id, "decision": decision})
+            conn.execute(
+                "UPDATE reviews SET status = ?, updated_at = ? WHERE id = ?",
+                (new_status, now, review_id),
+            )
+            conn.execute(
+                """UPDATE decisions SET status = ?, updated_at = ?
+                   WHERE project_slug = ? AND review_id = ? AND kind = 'review' AND status = 'pending'""",
+                ("pow_wow" if has_pow_wow else "answered", now, row["project_slug"], review_id),
+            )
+            fb_row = conn.execute("SELECT * FROM feedback_entries WHERE id = ?", (fb_id,)).fetchone()
+
+    broadcast_event(
+        "feedback_submitted",
+        {"project_slug": row["project_slug"], "review_id": review_id, "decision": fb_row["decision"], "advisory": is_advisory},
+    )
     return {"feedback": serialize_feedback(fb_row), "review_status": new_status}
 
 
-@app.post("/api/reviews/{review_id}/redlines")
-def create_redline(review_id: str, body: RedlineIn) -> dict[str, Any]:
+@app.post("/api/reviews/{review_id}/feedback/{feedback_id}/forward")
+def forward_feedback_to_agent(review_id: str, feedback_id: int, request: Request) -> dict[str, Any]:
+    """Owner approves forwarding a friend's advisory feedback into /api/inbox for AI agents."""
     with get_conn() as conn:
+        require_owner(resolve_actor(request, conn))
+        rev = conn.execute("SELECT project_slug FROM reviews WHERE id = ?", (review_id,)).fetchone()
+        fb = conn.execute(
+            "SELECT * FROM feedback_entries WHERE id = ? AND review_id = ?", (feedback_id, review_id)
+        ).fetchone()
+        if not rev or not fb:
+            raise HTTPException(404, "Feedback entry not found")
+        now = utc_now()
+        conn.execute(
+            "UPDATE feedback_entries SET forwarded_at = ?, collected_at = NULL, collected_by = '' WHERE id = ?",
+            (now, feedback_id),
+        )
+        updated = conn.execute("SELECT * FROM feedback_entries WHERE id = ?", (feedback_id,)).fetchone()
+    broadcast_event("feedback_submitted", {"project_slug": rev["project_slug"], "review_id": review_id, "decision": updated["decision"]})
+    return {"feedback": serialize_feedback(updated)}
+
+
+@app.post("/api/reviews/{review_id}/redlines")
+def create_redline(review_id: str, body: RedlineIn, request: Request) -> dict[str, Any]:
+    with get_conn() as conn:
+        actor = resolve_actor(request, conn)
+        require_authenticated(actor)
         row = conn.execute("SELECT * FROM reviews WHERE id = ?", (review_id,)).fetchone()
         if not row:
             raise HTTPException(404, "Review not found")
+        perm = permission_for_review(actor, row)
+        if perm not in ("owner", "commenter"):
+            raise HTTPException(403, "Commenter permission required to create redlines")
 
         media_row = None
         if body.media_id is not None:
@@ -1235,11 +1916,20 @@ def create_redline(review_id: str, body: RedlineIn) -> dict[str, Any]:
         media_filename = body.media_filename or (media_row["filename"] if media_row else "image")
         base_path = (DATA_DIR / media_row["rel_path"]) if media_row else None
 
+        is_advisory = not actor.is_privileged
+        author_name = (
+            (actor.display_name or "Owner")
+            if actor.is_privileged
+            else (actor.display_name if actor.kind == "friend" else (body.author_name.strip() or actor.share_label or "Guest"))
+        )
+        author_role = "owner" if actor.is_privileged else ("friend" if actor.kind == "friend" else "guest")
+
         now = utc_now()
         cur = conn.execute(
             """INSERT INTO redlines
-               (review_id, media_id, media_filename, kind, timestamp_sec, annotations_json, overall_comment, rendered_path, created_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, '', ?)""",
+               (review_id, media_id, media_filename, kind, timestamp_sec, annotations_json, overall_comment, rendered_path,
+                author_name, author_user_id, author_role, advisory, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?, ?)""",
             (
                 review_id,
                 media_row["id"] if media_row else None,
@@ -1248,6 +1938,10 @@ def create_redline(review_id: str, body: RedlineIn) -> dict[str, Any]:
                 body.timestamp_sec,
                 json.dumps(body.annotations),
                 body.overall_comment.strip(),
+                author_name,
+                actor.user_id,
+                author_role,
+                1 if is_advisory else 0,
                 now,
             ),
         )
@@ -1263,11 +1957,14 @@ def create_redline(review_id: str, body: RedlineIn) -> dict[str, Any]:
                 frame_path = out_dir / f"frame_{rl_id}_{stem}.png"
                 save_data_url_image(body.frame_data_url, frame_path)
                 base_frame_rel = str(frame_path.relative_to(DATA_DIR))
+            footer_comment = body.overall_comment.strip()
+            if is_advisory and author_name:
+                footer_comment = f"[{author_name}] {footer_comment}" if footer_comment else f"Redline by {author_name}"
             composite_redline(
                 base_image_path=base_path if body.kind == "image_redline" else None,
                 frame_data_url=body.frame_data_url,
                 annotations=body.annotations,
-                overall_comment=body.overall_comment,
+                overall_comment=footer_comment,
                 out_path=out_path,
                 timestamp_sec=body.timestamp_sec,
             )
@@ -1279,13 +1976,39 @@ def create_redline(review_id: str, body: RedlineIn) -> dict[str, Any]:
 
         rl_row = conn.execute("SELECT * FROM redlines WHERE id = ?", (rl_id,)).fetchone()
 
-    broadcast_event("redline_created", {"project_slug": row["project_slug"], "review_id": review_id, "redline_id": rl_id})
+    broadcast_event(
+        "redline_created",
+        {"project_slug": row["project_slug"], "review_id": review_id, "redline_id": rl_id, "advisory": is_advisory},
+    )
     return {"redline": serialize_redline(rl_row)}
 
 
-@app.put("/api/reviews/{review_id}/redlines/{redline_id}")
-def update_redline(review_id: str, redline_id: int, body: RedlineUpdateIn) -> dict[str, Any]:
+@app.post("/api/reviews/{review_id}/redlines/{redline_id}/forward")
+def forward_redline_to_agent(review_id: str, redline_id: int, request: Request) -> dict[str, Any]:
+    """Owner approves forwarding a friend's advisory redline into /api/inbox for AI agents."""
     with get_conn() as conn:
+        require_owner(resolve_actor(request, conn))
+        rev = conn.execute("SELECT project_slug FROM reviews WHERE id = ?", (review_id,)).fetchone()
+        rl = conn.execute(
+            "SELECT * FROM redlines WHERE id = ? AND review_id = ?", (redline_id, review_id)
+        ).fetchone()
+        if not rev or not rl:
+            raise HTTPException(404, "Redline not found")
+        now = utc_now()
+        conn.execute(
+            "UPDATE redlines SET forwarded_at = ?, collected_at = NULL, collected_by = '' WHERE id = ?",
+            (now, redline_id),
+        )
+        updated = conn.execute("SELECT * FROM redlines WHERE id = ?", (redline_id,)).fetchone()
+    broadcast_event("redline_updated", {"project_slug": rev["project_slug"], "review_id": review_id, "redline_id": redline_id})
+    return {"redline": serialize_redline(updated)}
+
+
+@app.put("/api/reviews/{review_id}/redlines/{redline_id}")
+def update_redline(review_id: str, redline_id: int, body: RedlineUpdateIn, request: Request) -> dict[str, Any]:
+    with get_conn() as conn:
+        actor = resolve_actor(request, conn)
+        require_authenticated(actor)
         rev = conn.execute("SELECT * FROM reviews WHERE id = ?", (review_id,)).fetchone()
         if not rev:
             raise HTTPException(404, "Review not found")
@@ -1294,6 +2017,10 @@ def update_redline(review_id: str, redline_id: int, body: RedlineUpdateIn) -> di
         ).fetchone()
         if not rl:
             raise HTTPException(404, "Redline not found")
+        d_rl = dict(rl)
+        if not actor.is_privileged:
+            if actor.kind != "friend" or d_rl.get("author_user_id") != actor.user_id or not d_rl.get("advisory"):
+                raise HTTPException(403, "You can only edit your own advisory redlines")
 
         media_row = None
         if rl["media_id"] is not None:
@@ -1312,7 +2039,6 @@ def update_redline(review_id: str, redline_id: int, body: RedlineUpdateIn) -> di
             out_dir = REDLINES_DIR / rev["project_slug"] / review_id
             stem = safe_filename(Path(rl["media_filename"] or "image").stem)
             out_path = DATA_DIR / rl["rendered_path"] if rl["rendered_path"] else (out_dir / f"redline_{redline_id}_{stem}.png")
-            d_rl = dict(rl)
             base_frame_path = (DATA_DIR / d_rl["base_frame_path"]) if d_rl.get("base_frame_path") else None
             base_media_path = (DATA_DIR / media_row["rel_path"]) if media_row else None
             chosen_base = base_media_path if rl["kind"] == "image_redline" else base_frame_path
@@ -1333,17 +2059,22 @@ def update_redline(review_id: str, redline_id: int, body: RedlineUpdateIn) -> di
 
 
 @app.delete("/api/reviews/{review_id}/redlines/{redline_id}")
-def delete_redline(review_id: str, redline_id: int) -> dict[str, Any]:
+def delete_redline(review_id: str, redline_id: int, request: Request) -> dict[str, Any]:
     with get_conn() as conn:
+        actor = resolve_actor(request, conn)
+        require_authenticated(actor)
         rev = conn.execute("SELECT project_slug FROM reviews WHERE id = ?", (review_id,)).fetchone()
         row = conn.execute(
             "SELECT * FROM redlines WHERE id = ? AND review_id = ?", (redline_id, review_id)
         ).fetchone()
         if not row:
             raise HTTPException(404, "Redline not found")
+        d_row = dict(row)
+        if not actor.is_privileged:
+            if actor.kind != "friend" or d_row.get("author_user_id") != actor.user_id or not d_row.get("advisory"):
+                raise HTTPException(403, "You can only delete your own advisory redlines")
         if row["rendered_path"]:
             (DATA_DIR / row["rendered_path"]).unlink(missing_ok=True)
-        d_row = dict(row)
         if d_row.get("base_frame_path"):
             (DATA_DIR / d_row["base_frame_path"]).unlink(missing_ok=True)
         conn.execute("DELETE FROM redlines WHERE id = ?", (redline_id,))
@@ -1352,12 +2083,23 @@ def delete_redline(review_id: str, redline_id: int) -> dict[str, Any]:
     return {"deleted": redline_id}
 
 
+def _check_review_access_for_id(conn: sqlite3.Connection, actor: Actor, review_id: str) -> None:
+    require_authenticated(actor)
+    if actor.is_privileged:
+        return
+    rev = conn.execute("SELECT * FROM reviews WHERE id = ?", (review_id,)).fetchone()
+    if not rev or permission_for_review(actor, rev) is None:
+        raise HTTPException(403, "Access denied")
+
+
 @app.get("/api/media/{media_id}/content")
-def serve_media(media_id: int) -> FileResponse:
+def serve_media(media_id: int, request: Request) -> FileResponse:
     with get_conn() as conn:
+        actor = resolve_actor(request, conn)
         row = conn.execute("SELECT * FROM media_items WHERE id = ?", (media_id,)).fetchone()
         if not row:
             raise HTTPException(404, "Media not found")
+        _check_review_access_for_id(conn, actor, row["review_id"])
         path = DATA_DIR / row["rel_path"]
         if not path.exists():
             raise HTTPException(404, "Media file missing on disk")
@@ -1366,11 +2108,13 @@ def serve_media(media_id: int) -> FileResponse:
 
 
 @app.get("/api/media/{media_id}/thumb")
-def serve_media_thumb(media_id: int) -> FileResponse:
+def serve_media_thumb(media_id: int, request: Request) -> FileResponse:
     with get_conn() as conn:
+        actor = resolve_actor(request, conn)
         row = conn.execute("SELECT * FROM media_items WHERE id = ?", (media_id,)).fetchone()
         if not row:
             raise HTTPException(404, "Media not found")
+        _check_review_access_for_id(conn, actor, row["review_id"])
         rel = row["thumb_path"] or row["rel_path"]
         path = DATA_DIR / rel
         if not path.exists():
@@ -1379,11 +2123,13 @@ def serve_media_thumb(media_id: int) -> FileResponse:
 
 
 @app.get("/api/media/{media_id}/text")
-def serve_media_text(media_id: int) -> dict[str, Any]:
+def serve_media_text(media_id: int, request: Request) -> dict[str, Any]:
     with get_conn() as conn:
+        actor = resolve_actor(request, conn)
         row = conn.execute("SELECT * FROM media_items WHERE id = ?", (media_id,)).fetchone()
         if not row:
             raise HTTPException(404, "Media not found")
+        _check_review_access_for_id(conn, actor, row["review_id"])
         path = DATA_DIR / row["rel_path"]
         if not path.exists():
             raise HTTPException(404, "File missing")
@@ -1394,11 +2140,13 @@ def serve_media_text(media_id: int) -> dict[str, Any]:
 
 
 @app.get("/api/redlines/{redline_id}/image")
-def serve_redline_image(redline_id: int) -> FileResponse:
+def serve_redline_image(redline_id: int, request: Request) -> FileResponse:
     with get_conn() as conn:
+        actor = resolve_actor(request, conn)
         row = conn.execute("SELECT * FROM redlines WHERE id = ?", (redline_id,)).fetchone()
         if not row or not row["rendered_path"]:
             raise HTTPException(404, "Redline image not found")
+        _check_review_access_for_id(conn, actor, row["review_id"])
         path = DATA_DIR / row["rendered_path"]
         if not path.exists():
             raise HTTPException(404, "Redline PNG missing")
@@ -1406,12 +2154,14 @@ def serve_redline_image(redline_id: int) -> FileResponse:
 
 
 @app.get("/api/redlines/{redline_id}/frame")
-def serve_redline_frame(redline_id: int) -> FileResponse:
+def serve_redline_frame(redline_id: int, request: Request) -> FileResponse:
     with get_conn() as conn:
+        actor = resolve_actor(request, conn)
         row = conn.execute("SELECT * FROM redlines WHERE id = ?", (redline_id,)).fetchone()
         d = dict(row) if row else {}
         if not row or not d.get("base_frame_path"):
             raise HTTPException(404, "Base frame not found")
+        _check_review_access_for_id(conn, actor, row["review_id"])
         path = DATA_DIR / d["base_frame_path"]
         if not path.exists():
             raise HTTPException(404, "Base frame PNG missing")
@@ -1419,8 +2169,9 @@ def serve_redline_frame(redline_id: int) -> FileResponse:
 
 
 @app.post("/api/decisions/{decision_id}/answer")
-def answer_decision(decision_id: int, body: DecisionAnswerIn) -> dict[str, Any]:
+def answer_decision(decision_id: int, body: DecisionAnswerIn, request: Request) -> dict[str, Any]:
     with get_conn() as conn:
+        require_privileged(resolve_actor(request, conn))
         row = conn.execute("SELECT * FROM decisions WHERE id = ?", (decision_id,)).fetchone()
         if not row:
             raise HTTPException(404, "Decision not found")
@@ -1446,8 +2197,9 @@ def answer_decision(decision_id: int, body: DecisionAnswerIn) -> dict[str, Any]:
 
 
 @app.get("/api/projects/{slug}/board")
-def get_board(slug: str) -> dict[str, Any]:
+def get_board(slug: str, request: Request) -> dict[str, Any]:
     with get_conn() as conn:
+        require_privileged(resolve_actor(request, conn))
         if slug == "all":
             p = conn.execute("SELECT * FROM projects ORDER BY created_at DESC LIMIT 1").fetchone()
             if not p:
@@ -1471,10 +2223,11 @@ def get_board(slug: str) -> dict[str, Any]:
 
 
 @app.post("/api/projects/{slug}/board")
-def publish_board(slug: str, body: BoardPublishIn) -> dict[str, Any]:
+def publish_board(slug: str, body: BoardPublishIn, request: Request) -> dict[str, Any]:
     slug = slugify(slug)
     now = utc_now()
     with get_conn() as conn:
+        require_privileged(resolve_actor(request, conn))
         ensure_project(conn, slug, body.name, body.departments)
         conn.execute(
             "UPDATE projects SET board_json = ?, roadmap_html = ?, board_updated_at = ? WHERE slug = ?",
@@ -1631,8 +2384,9 @@ def publish_board(slug: str, body: BoardPublishIn) -> dict[str, Any]:
 
 
 @app.get("/api/tickets")
-def list_tickets(project: str = Query("all"), status: str = Query("")) -> dict[str, Any]:
+def list_tickets(request: Request, project: str = Query("all"), status: str = Query("")) -> dict[str, Any]:
     with get_conn() as conn:
+        require_privileged(resolve_actor(request, conn))
         clauses, params = [], []
         if project and project != "all":
             clauses.append("project_slug = ?")
@@ -1646,12 +2400,13 @@ def list_tickets(project: str = Query("all"), status: str = Query("")) -> dict[s
 
 
 @app.post("/api/tickets")
-def create_ticket(body: TicketCreate) -> dict[str, Any]:
+def create_ticket(body: TicketCreate, request: Request) -> dict[str, Any]:
     slug = slugify(body.project_slug)
     now = utc_now()
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     tid = f"T-{stamp}"
     with get_conn() as conn:
+        require_privileged(resolve_actor(request, conn))
         ensure_project(conn, slug)
         k = 2
         while conn.execute("SELECT 1 FROM tickets WHERE id = ?", (tid,)).fetchone():
@@ -1687,8 +2442,9 @@ def create_ticket(body: TicketCreate) -> dict[str, Any]:
 
 
 @app.get("/api/tickets/{ticket_id}/attachment")
-def serve_ticket_attachment(ticket_id: str) -> FileResponse:
+def serve_ticket_attachment(ticket_id: str, request: Request) -> FileResponse:
     with get_conn() as conn:
+        require_privileged(resolve_actor(request, conn))
         row = conn.execute("SELECT * FROM tickets WHERE id = ?", (ticket_id,)).fetchone()
         d = dict(row) if row else {}
         if not row or not d.get("attachment_path"):
@@ -1700,8 +2456,9 @@ def serve_ticket_attachment(ticket_id: str) -> FileResponse:
 
 
 @app.patch("/api/tickets/{ticket_id}")
-def update_ticket(ticket_id: str, body: TicketUpdate) -> dict[str, Any]:
+def update_ticket(ticket_id: str, body: TicketUpdate, request: Request) -> dict[str, Any]:
     with get_conn() as conn:
+        require_privileged(resolve_actor(request, conn))
         row = conn.execute("SELECT * FROM tickets WHERE id = ?", (ticket_id,)).fetchone()
         if not row:
             raise HTTPException(404, "Ticket not found")
@@ -1716,8 +2473,9 @@ def update_ticket(ticket_id: str, body: TicketUpdate) -> dict[str, Any]:
 
 
 @app.delete("/api/tickets/{ticket_id}")
-def delete_ticket(ticket_id: str) -> dict[str, Any]:
+def delete_ticket(ticket_id: str, request: Request) -> dict[str, Any]:
     with get_conn() as conn:
+        require_privileged(resolve_actor(request, conn))
         row = conn.execute("SELECT * FROM tickets WHERE id = ?", (ticket_id,)).fetchone()
         if not row:
             raise HTTPException(404, "Ticket not found")
@@ -1731,17 +2489,21 @@ def delete_ticket(ticket_id: str) -> dict[str, Any]:
 
 @app.get("/api/inbox")
 def get_inbox(
+    request: Request,
     project: str = Query("all"),
     include_collected: bool = Query(False),
 ) -> dict[str, Any]:
-    """Structured inbox for agents/producers: all uncollected feedback, redlines, decisions, tickets."""
+    """Structured inbox for agents/producers: all uncollected official (or owner-forwarded) feedback, redlines, decisions, tickets."""
     with get_conn() as conn:
+        require_privileged(resolve_actor(request, conn))
         col_clause = "" if include_collected else "AND f.collected_at IS NULL"
         fb_rows = conn.execute(
             f"""SELECT f.*, r.project_slug, r.title AS review_title, r.dept, r.work_order
                 FROM feedback_entries f
                 JOIN reviews r ON r.id = f.review_id
-                WHERE (? = 'all' OR r.project_slug = ?) {col_clause}
+                WHERE (? = 'all' OR r.project_slug = ?)
+                  AND (COALESCE(f.advisory, 0) = 0 OR f.forwarded_at IS NOT NULL)
+                  {col_clause}
                 ORDER BY f.created_at ASC""",
             (project, project),
         ).fetchall()
@@ -1754,7 +2516,11 @@ def get_inbox(
             item["dept"] = f["dept"]
             item["work_order"] = f["work_order"]
             item["markdown"] = render_answers_markdown(rev, f)
-            item["suggested_filename"] = f"answers_{f['review_id']}.md"
+            item["suggested_filename"] = (
+                f"answers_{f['review_id']}_friend_{f['id']}.md"
+                if item["advisory"]
+                else f"answers_{f['review_id']}.md"
+            )
             feedback_items.append(item)
 
         rl_clause = "" if include_collected else "AND rl.collected_at IS NULL"
@@ -1762,7 +2528,9 @@ def get_inbox(
             f"""SELECT rl.*, r.project_slug, r.title AS review_title
                 FROM redlines rl
                 JOIN reviews r ON r.id = rl.review_id
-                WHERE (? = 'all' OR r.project_slug = ?) {rl_clause}
+                WHERE (? = 'all' OR r.project_slug = ?)
+                  AND (COALESCE(rl.advisory, 0) = 0 OR rl.forwarded_at IS NOT NULL)
+                  {rl_clause}
                 ORDER BY rl.created_at ASC""",
             (project, project),
         ).fetchall()
@@ -1823,9 +2591,10 @@ def get_inbox(
 
 
 @app.post("/api/inbox/ack")
-def ack_inbox(body: InboxAckIn) -> dict[str, Any]:
+def ack_inbox(body: InboxAckIn, request: Request) -> dict[str, Any]:
     now = utc_now()
     with get_conn() as conn:
+        require_privileged(resolve_actor(request, conn))
         for fid in body.feedback_ids:
             conn.execute(
                 "UPDATE feedback_entries SET collected_at = ?, collected_by = ? WHERE id = ?",

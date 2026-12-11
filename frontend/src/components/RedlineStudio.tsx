@@ -65,6 +65,8 @@ interface RedlineStudioProps {
   existingRedlines?: RedlineEntry[]
   editingRedline?: RedlineEntry | null
   initialCapturedFrame?: CapturedFrameInput | null
+  readOnly?: boolean
+  guestName?: string
   onClose: () => void
   onSaved: (message: string) => void
   onCreateTicket?: (mediaFilename: string, timestampSec?: number | null) => void
@@ -199,6 +201,8 @@ export function RedlineStudio({
   existingRedlines = [],
   editingRedline = null,
   initialCapturedFrame = null,
+  readOnly = false,
+  guestName = '',
   onClose,
   onSaved,
   onCreateTicket,
@@ -211,7 +215,7 @@ export function RedlineStudio({
   const [activeEditId, setActiveEditId] = useState<number | null>(editingRedline?.id ?? null)
 
   // Drawing state
-  const [tool, setTool] = useState<ToolId>('pen')
+  const [tool, setTool] = useState<ToolId>(readOnly ? 'inspect' : 'pen')
   const [color, setColor] = useState<string>('#e5534b')
   const [strokeSize, setStrokeSize] = useState<StrokeSize>('md')
   const [marks, setMarks] = useState<VectorMark[]>(() =>
@@ -333,7 +337,7 @@ export function RedlineStudio({
 
   const resetForItem = useCallback(() => {
     setActiveEditId(null)
-    setTool('pen')
+    setTool(readOnly ? 'inspect' : 'pen')
     setMarks([])
     setRedoStack([])
     setDrawing(false)
@@ -465,6 +469,7 @@ export function RedlineStudio({
               media_id: item?.id ?? null,
               media_filename: item?.filename || 'video',
               kind: 'video_comments',
+              author_name: guestName || undefined,
               ...payload,
             })
           }
@@ -499,6 +504,7 @@ export function RedlineStudio({
               annotations: marks as unknown as Array<Record<string, unknown>>,
               overall_comment: overallComment.trim(),
               frame_data_url: isDataUrl ? capturedFrame?.dataUrl : null,
+              author_name: guestName || undefined,
             })
           }
           setMarks([])
@@ -655,8 +661,8 @@ export function RedlineStudio({
   }
 
   const onPointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    // Middle-click or Spacebar+drag pans from ANY tool
-    if (e.button === 1 || spaceDown || tool === 'inspect') {
+    // Middle-click, Spacebar+drag, Inspect tool, or readOnly mode pans cleanly
+    if (readOnly || e.button === 1 || spaceDown || tool === 'inspect') {
       const pt = getNormPoint(e)
       if (tool === 'inspect' && !spaceDown && e.button === 0) {
         const hitPin = findPinAt(pt)
@@ -838,7 +844,7 @@ export function RedlineStudio({
             </>
           )}
           <div style={{ marginLeft: 'auto', display: 'flex', gap: 6, alignItems: 'center' }}>
-            {onCreateTicket && (
+            {!readOnly && onCreateTicket && (
               <button
                 className="btn sm"
                 onClick={() => onCreateTicket(item?.filename || capturedFrame?.mediaFilename || '', isVideo ? currentTime : capturedFrame?.time ?? null)}
@@ -891,7 +897,8 @@ export function RedlineStudio({
           </div>
         </div>
 
-        {/* Tools bar */}
+        {/* Tools bar (hidden in read-only image viewer mode; video playback bar still shown!) */}
+        {(!readOnly || !activeCanvasMode) && (
         <div className="studio-bar" style={{ background: '#191b1e' }}>
           {activeCanvasMode ? (
             <>
@@ -1052,33 +1059,38 @@ export function RedlineStudio({
                 </button>
               )}
 
-              <button className="btn sm amber" onClick={captureVideoFrame}>
-                <Camera size={13} /> Annotate Frame
-              </button>
+              {!readOnly && (
+                <button className="btn sm amber" onClick={captureVideoFrame}>
+                  <Camera size={13} /> Annotate Frame
+                </button>
+              )}
             </>
           )}
 
-          <div style={{ marginLeft: 'auto', display: 'flex', gap: 6 }}>
-            <button
-              className="btn sm success"
-              disabled={saving || (activeCanvasMode ? !isCanvasDirty : !isVideoDirty)}
-              onClick={() => handleSave({ closeAfter: false })}
-              title="Save and stay in studio (Ctrl+S)"
-            >
-              <Save size={13} /> {saving ? 'Saving…' : activeEditId ? 'Update' : isVideo && !capturedFrame ? 'Save Notes' : 'Save'}
-            </button>
-            {mediaList.length > 1 && !capturedFrame && (
+          {!readOnly && (
+            <div style={{ marginLeft: 'auto', display: 'flex', gap: 6 }}>
               <button
-                className="btn sm primary"
+                className="btn sm success"
                 disabled={saving || (activeCanvasMode ? !isCanvasDirty : !isVideoDirty)}
-                onClick={() => handleSave({ nextAfter: true })}
-                title="Save and advance to next media"
+                onClick={() => handleSave({ closeAfter: false })}
+                title="Save and stay in studio (Ctrl+S)"
               >
-                Save & Next →
+                <Save size={13} /> {saving ? 'Saving…' : activeEditId ? 'Update' : isVideo && !capturedFrame ? 'Save Notes' : 'Save'}
               </button>
-            )}
-          </div>
+              {mediaList.length > 1 && !capturedFrame && (
+                <button
+                  className="btn sm primary"
+                  disabled={saving || (activeCanvasMode ? !isCanvasDirty : !isVideoDirty)}
+                  onClick={() => handleSave({ nextAfter: true })}
+                  title="Save and advance to next media"
+                >
+                  Save & Next →
+                </button>
+              )}
+            </div>
+          )}
         </div>
+        )}
 
         {saveError && (
           <div style={{ background: '#4a2626', color: '#f6a09a', padding: '6px 12px', fontSize: 12 }}>
@@ -1236,7 +1248,8 @@ export function RedlineStudio({
             )}
           </div>
 
-          {/* Right comments & pins rail */}
+          {/* Right comments & pins rail (hidden for read-only viewers) */}
+          {!readOnly && (
           <div className="studio-side">
             {activeCanvasMode ? (
               <>
@@ -1374,6 +1387,7 @@ export function RedlineStudio({
               </>
             )}
           </div>
+          )}
         </div>
 
         {/* Bottom filmstrip for fast jumping across multi-image reviews */}

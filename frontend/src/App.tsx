@@ -19,18 +19,21 @@ import {
   Layers,
   LayoutDashboard,
   List,
+  LogOut,
   Menu,
   MessageCircle,
   Music,
   Plus,
   RefreshCw,
   Search,
+  Shield,
   Sparkles,
   Ticket,
   Trash2,
   X,
 } from 'lucide-react'
 import type {
+  AuthState,
   DecisionItem,
   ProjectOverviewPayload,
   ProjectSummary,
@@ -42,8 +45,10 @@ import { ReviewDetail } from './components/ReviewDetail'
 import { BoardView } from './components/BoardView'
 import { TicketModal } from './components/TicketModal'
 import { CommandPalette } from './components/CommandPalette'
+import { AuthScreen } from './components/AuthScreen'
+import { AdminView } from './components/AdminView'
 
-type ViewId = 'needs' | 'reviews' | 'board' | 'tickets'
+type ViewId = 'needs' | 'reviews' | 'board' | 'tickets' | 'admin'
 type SortId = 'newest' | 'attention' | 'updated' | 'work_order' | 'redlines'
 
 interface RouteState {
@@ -56,7 +61,8 @@ interface RouteState {
 function readRouteFromUrl(): RouteState {
   const qs = new URLSearchParams(window.location.search)
   const v = qs.get('view')
-  const view: ViewId = v === 'reviews' || v === 'board' || v === 'tickets' || v === 'needs' ? v : 'needs'
+  const view: ViewId =
+    v === 'reviews' || v === 'board' || v === 'tickets' || v === 'needs' || v === 'admin' ? v : 'needs'
   return {
     projectSlug: qs.get('project') || '',
     view,
@@ -233,6 +239,10 @@ function MediaPlaceholderIcon({ r }: { r: ReviewSummary }) {
 
 export default function App() {
   const initialRoute = useMemo(() => readRouteFromUrl(), [])
+  const [auth, setAuth] = useState<AuthState | null>(null)
+  const [authLoading, setAuthLoading] = useState(true)
+  const [shareError, setShareError] = useState('')
+
   const [projects, setProjects] = useState<ProjectSummary[]>([])
   const [projectSlug, setProjectSlug] = useState<string>(initialRoute.projectSlug)
   const [view, setView] = useState<ViewId>(initialRoute.view)
@@ -289,8 +299,59 @@ export default function App() {
     window.setTimeout(() => setNotice((cur) => (cur === obj ? null : cur)), actionLabel ? 6500 : 3200)
   }, [])
 
+  // Bootstrap auth (handles ?share=<token> redemption OR cookie session check)
+  useEffect(() => {
+    let active = true
+    const init = async () => {
+      setAuthLoading(true)
+      const qs = new URLSearchParams(window.location.search)
+      const shareToken = qs.get('share')
+      if (shareToken) {
+        try {
+          const res = await api.redeemShare(shareToken)
+          if (!active) return
+          setAuth(res.actor)
+          setShareError('')
+          if (res.target.project_slug) setProjectSlug(res.target.project_slug)
+          if (res.target.review_id) {
+            setSelectedReviewId(res.target.review_id)
+          } else {
+            setView('reviews')
+          }
+          setAuthLoading(false)
+          return
+        } catch (ex) {
+          if (!active) return
+          setShareError(String(ex).replace(/^Error:\s*\d+:\s*/, ''))
+        }
+      }
+      try {
+        const me = await api.getMe()
+        if (!active) return
+        setAuth(me)
+        if (me.authenticated && !me.is_privileged && initialRoute.view === 'needs' && !initialRoute.selectedReviewId) {
+          setView('reviews')
+        }
+      } catch (ex) {
+        if (!active) return
+        setConnectionErr(`Cannot reach Review Hub API: ${ex}`)
+      } finally {
+        if (active) setAuthLoading(false)
+      }
+    }
+    init()
+    return () => {
+      active = false
+    }
+  }, [initialRoute.view, initialRoute.selectedReviewId])
+
+  const isSignedIn = Boolean(auth && auth.authenticated && !auth.needs_setup)
+  const isOwner = Boolean(auth?.is_owner && isSignedIn)
+  const isPrivileged = Boolean(auth?.is_privileged && isSignedIn)
+
   // Real browser history (pushState + popstate so Back/Forward work naturally!)
   useEffect(() => {
+    if (!isSignedIn) return
     const nextUrl = buildUrlFromRoute({ projectSlug, view, selectedReviewId, deptFilter })
     const curUrl = window.location.pathname + window.location.search
     if (!hasMountedRef.current) {
@@ -305,7 +366,7 @@ export default function App() {
     if (nextUrl !== curUrl) {
       window.history.pushState(null, '', nextUrl)
     }
-  }, [projectSlug, selectedReviewId, view, deptFilter])
+  }, [isSignedIn, projectSlug, selectedReviewId, view, deptFilter])
 
   useEffect(() => {
     const onPop = () => {
@@ -322,6 +383,7 @@ export default function App() {
   }, [])
 
   const loadProjects = useCallback(async () => {
+    if (!isSignedIn) return
     try {
       const res = await api.getProjects()
       setProjects(res.projects)
@@ -330,35 +392,39 @@ export default function App() {
     } catch (ex) {
       setConnectionErr(`Cannot reach Review Hub API: ${ex}`)
     }
-  }, [])
+  }, [isSignedIn])
 
-  const loadWorkspace = useCallback(async (slug: string) => {
-    if (!slug) return
-    try {
-      const [ov, rv, tk] = await Promise.all([
-        api.getOverview(slug).catch(() => null),
-        api.getReviews({ project: slug }),
-        api.getTickets(slug),
-      ])
-      if (ov) setOverview(ov)
-      setReviews(rv.reviews)
-      setTickets(tk.tickets)
-      setConnectionErr('')
-    } catch (ex) {
-      setConnectionErr(`Workspace sync failed: ${ex}`)
-    }
-  }, [])
+  const loadWorkspace = useCallback(
+    async (slug: string) => {
+      if (!slug || !isSignedIn) return
+      try {
+        const [ov, rv, tk] = await Promise.all([
+          api.getOverview(slug).catch(() => null),
+          api.getReviews({ project: slug }),
+          isPrivileged ? api.getTickets(slug) : Promise.resolve({ tickets: [] as TicketItem[] }),
+        ])
+        if (ov) setOverview(ov)
+        setReviews(rv.reviews)
+        setTickets(tk.tickets)
+        setConnectionErr('')
+      } catch (ex) {
+        setConnectionErr(`Workspace sync failed: ${ex}`)
+      }
+    },
+    [isSignedIn, isPrivileged],
+  )
 
   useEffect(() => {
-    loadProjects()
-  }, [loadProjects])
+    if (isSignedIn) loadProjects()
+  }, [isSignedIn, loadProjects])
 
   useEffect(() => {
-    if (projectSlug) loadWorkspace(projectSlug)
-  }, [projectSlug, loadWorkspace])
+    if (isSignedIn && projectSlug) loadWorkspace(projectSlug)
+  }, [isSignedIn, projectSlug, loadWorkspace])
 
   // Single persistent SSE connection with real connection status & incoming review toast
   useEffect(() => {
+    if (!isSignedIn) return
     setSseStatus('connecting')
     const es = new EventSource('/api/events')
     es.onopen = () => setSseStatus('connected')
@@ -390,7 +456,7 @@ export default function App() {
       }
     }
     return () => es.close()
-  }, [loadProjects, loadWorkspace, flash])
+  }, [isSignedIn, loadProjects, loadWorkspace, flash])
 
   // Global Cmd+K / Ctrl+K command palette shortcut
   useEffect(() => {
@@ -597,6 +663,40 @@ export default function App() {
     setMobileMenuOpen(false)
   }
 
+  const handleLogout = async () => {
+    await api.logout().catch(() => {})
+    setProjects([])
+    setReviews([])
+    setTickets([])
+    setOverview(null)
+    setSelectedReviewId(null)
+    const me = await api.getMe().catch(() => null)
+    setAuth(me)
+  }
+
+  // Gate rendering AFTER all hooks!
+  if (authLoading) {
+    return (
+      <div className="auth-shell">
+        <p className="muted">Loading Review Hub…</p>
+      </div>
+    )
+  }
+
+  if (!auth || auth.needs_setup || !auth.authenticated) {
+    return (
+      <AuthScreen
+        needsSetup={Boolean(auth?.needs_setup)}
+        shareError={shareError}
+        onAuthenticated={(actor) => {
+          setAuth(actor)
+          setShareError('')
+          if (!actor.is_privileged) setView('reviews')
+        }}
+      />
+    )
+  }
+
   return (
     <div className="app">
       {/* Mobile drawer backdrop */}
@@ -636,25 +736,35 @@ export default function App() {
               {projects.map((p) => (
                 <option key={p.slug} value={p.slug}>
                   {p.name}
-                  {p.needs_you_count > 0 ? ` (${p.needs_you_count})` : ''}
+                  {isPrivileged && p.needs_you_count > 0 ? ` (${p.needs_you_count})` : ''}
                 </option>
               ))}
-              <option value="all">All Projects</option>
+              {isPrivileged && <option value="all">All Projects</option>}
             </select>
             <small>
-              {overview?.project.milestone ? `Milestone ${overview.project.milestone}` : 'Multi-agent hub'}
+              {isPrivileged
+                ? overview?.project.milestone
+                  ? `Milestone ${overview.project.milestone}`
+                  : 'Multi-agent hub'
+                : auth.kind === 'share'
+                  ? `Shared link (${auth.share?.permission || 'viewer'})`
+                  : 'Shared with you'}
             </small>
           </div>
         </div>
 
         <div className="sidebar-section">
           <div className="sidebar-label">Workspace</div>
-          {([
-            ['needs', 'Needs You', Inbox, needsCount],
-            ['reviews', 'All Reviews', Grid2X2, overview?.counts.total_reviews || reviews.length],
-            ['board', 'Roadmap & Board', LayoutDashboard, 0],
-            ['tickets', 'Tickets', Ticket, tickets.filter((t) => t.status === 'inbox').length],
-          ] as const).map(([id, label, Icon, badge]) => (
+          {(isPrivileged
+            ? ([
+                ['needs', 'Needs You', Inbox, needsCount],
+                ['reviews', 'All Reviews', Grid2X2, overview?.counts.total_reviews || reviews.length],
+                ['board', 'Roadmap & Board', LayoutDashboard, 0],
+                ['tickets', 'Tickets', Ticket, tickets.filter((t) => t.status === 'inbox').length],
+                ...(isOwner ? ([['admin', 'Access & Sharing', Shield, 0]] as const) : []),
+              ] as const)
+            : ([['reviews', 'Shared Reviews', Grid2X2, reviews.length]] as const)
+          ).map(([id, label, Icon, badge]) => (
             <button
               key={id}
               className={`nav-item ${view === id && !selectedReviewId ? 'active' : ''}`}
@@ -703,12 +813,21 @@ export default function App() {
             className={`live-dot ${sseStatus === 'error' ? 'offline' : sseStatus === 'connecting' ? 'connecting' : ''}`}
             title={`SSE stream: ${sseStatus}`}
           />
-          <div style={{ minWidth: 0 }}>
-            <div style={{ fontSize: 11.5, fontWeight: 600 }}>Guenhyvar Hub</div>
+          <div style={{ minWidth: 0, flex: 1 }}>
+            <div style={{ fontSize: 11.5, fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+              {auth.user?.display_name || (auth.kind === 'share' ? 'Guest Link' : 'Review Hub')}
+            </div>
             <span className="muted" style={{ fontSize: 10.5 }}>
-              {sseStatus === 'connected' ? 'Live SSE connected' : sseStatus === 'error' ? 'Reconnecting…' : 'Connecting…'}
+              {auth.kind === 'owner'
+                ? 'Owner'
+                : auth.kind === 'friend'
+                  ? `@${auth.user?.username} · Friend`
+                  : `Guest · ${auth.share?.permission || 'viewer'}`}
             </span>
           </div>
+          <button className="btn ghost sm" onClick={handleLogout} title="Sign out">
+            <LogOut size={13} />
+          </button>
         </div>
       </aside>
 
@@ -733,31 +852,39 @@ export default function App() {
                   : view === 'reviews'
                     ? deptFilter
                       ? `Reviews: ${deptName(deptFilter)}`
-                      : 'All Reviews'
+                      : isPrivileged
+                        ? 'All Reviews'
+                        : 'Shared Reviews'
                     : view === 'board'
                       ? 'Roadmap & Board'
-                      : 'Tickets'}
+                      : view === 'admin'
+                        ? 'Access & Sharing'
+                        : 'Tickets'}
             </strong>
           </div>
 
           <div className="top-actions">
-            <button
-              className="search-trigger"
-              onClick={() => setPaletteOpen(true)}
-              title="Open Command Palette (⌘K)"
-            >
-              <Search size={13} />
-              <span>Jump or search…</span>
-              <kbd>⌘K</kbd>
-            </button>
-            {waitingReviews.length > 0 && (
+            {isPrivileged && (
+              <button
+                className="search-trigger"
+                onClick={() => setPaletteOpen(true)}
+                title="Open Command Palette (⌘K)"
+              >
+                <Search size={13} />
+                <span>Jump or search…</span>
+                <kbd>⌘K</kbd>
+              </button>
+            )}
+            {isPrivileged && waitingReviews.length > 0 && (
               <button className="btn" onClick={() => openReview(waitingReviews[0].id, true)}>
                 <Sparkles size={13} color="var(--orange)" /> Start Triage <span className="mono">{waitingReviews.length}</span>
               </button>
             )}
-            <button className="btn primary" onClick={() => setTicketModalCtx({ open: true })}>
-              <Plus size={14} /> Ticket
-            </button>
+            {isPrivileged && (
+              <button className="btn primary" onClick={() => setTicketModalCtx({ open: true })}>
+                <Plus size={14} /> Ticket
+              </button>
+            )}
           </div>
         </header>
 
@@ -776,6 +903,7 @@ export default function App() {
             reviewId={selectedReviewId}
             projectName={projectName}
             deptName={deptName}
+            auth={auth}
             refreshKey={detailRefreshKey}
             triage={triage}
             triageRemaining={waitingReviews.length}
@@ -1069,8 +1197,20 @@ export default function App() {
                             <div style={{ minWidth: 0, flex: 1 }}>
                               <div className="row-title">{s.title}</div>
                               <div className="row-meta">
-                                <span className={`pill ${s.collected_at ? 'green' : 'blue'}`}>
-                                  {s.collected_at ? `Picked up by ${s.collected_by || 'agent'}` : 'Waiting for agent'}
+                                <span
+                                  className={`pill ${
+                                    s.collected_at
+                                      ? 'green'
+                                      : s.advisory && !s.forwarded_at
+                                        ? 'amber'
+                                        : 'blue'
+                                  }`}
+                                >
+                                  {s.collected_at
+                                    ? `Picked up by ${s.collected_by || 'agent'}`
+                                    : s.advisory && !s.forwarded_at
+                                      ? `Friend feedback (${s.author_name || 'Guest'})`
+                                      : 'Waiting for agent'}
                                 </span>
                                 <span>{formatStatusLabel(s.decision)}</span>
                                 <span>· {formatRelativeTime(s.created_at)}</span>
@@ -1479,44 +1619,52 @@ export default function App() {
                 </div>
               </>
             )}
+            {/* VIEW 5: OWNER ACCESS & SHARING ADMIN */}
+            {view === 'admin' && isOwner && (
+              <AdminView projects={projects} reviews={reviews} onFlash={(msg) => flash(msg)} />
+            )}
           </div>
         )}
       </main>
 
-      <CommandPalette
-        open={paletteOpen}
-        onClose={() => setPaletteOpen(false)}
-        reviews={reviews}
-        departments={departments}
-        tickets={tickets}
-        waitingCount={waitingReviews.length}
-        onOpenReview={(id) => openReview(id, false)}
-        onOpenDept={(depId) => {
-          setDeptFilter(depId)
-          setStatusFilter('all')
-          setSelectedReviewId(null)
-          setView('reviews')
-        }}
-        onNavigate={navigateView}
-        onStartTriage={() => waitingReviews[0] && openReview(waitingReviews[0].id, true)}
-        onNewTicket={() => setTicketModalCtx({ open: true })}
-      />
+      {isPrivileged && (
+        <CommandPalette
+          open={paletteOpen}
+          onClose={() => setPaletteOpen(false)}
+          reviews={reviews}
+          departments={departments}
+          tickets={tickets}
+          waitingCount={waitingReviews.length}
+          onOpenReview={(id) => openReview(id, false)}
+          onOpenDept={(depId) => {
+            setDeptFilter(depId)
+            setStatusFilter('all')
+            setSelectedReviewId(null)
+            setView('reviews')
+          }}
+          onNavigate={navigateView}
+          onStartTriage={() => waitingReviews[0] && openReview(waitingReviews[0].id, true)}
+          onNewTicket={() => setTicketModalCtx({ open: true })}
+        />
+      )}
 
-      <TicketModal
-        open={ticketModalCtx.open}
-        projectSlug={projectSlug}
-        projectName={projectName}
-        projects={projects}
-        departments={deptDefs}
-        milestones={projectMilestones}
-        defaultArea={selectedSummary?.dept || deptFilter || 'unsure'}
-        linkedReviewId={selectedReviewId || ''}
-        linkedReviewTitle={selectedSummary?.title || ''}
-        linkedMediaFilename={ticketModalCtx.mediaFilename}
-        initialDetailsPrefix={ticketModalCtx.detailsPrefix}
-        onClose={() => setTicketModalCtx({ open: false })}
-        onCreated={() => refreshAll('Ticket added to inbox')}
-      />
+      {isPrivileged && (
+        <TicketModal
+          open={ticketModalCtx.open}
+          projectSlug={projectSlug}
+          projectName={projectName}
+          projects={projects}
+          departments={deptDefs}
+          milestones={projectMilestones}
+          defaultArea={selectedSummary?.dept || deptFilter || 'unsure'}
+          linkedReviewId={selectedReviewId || ''}
+          linkedReviewTitle={selectedSummary?.title || ''}
+          linkedMediaFilename={ticketModalCtx.mediaFilename}
+          initialDetailsPrefix={ticketModalCtx.detailsPrefix}
+          onClose={() => setTicketModalCtx({ open: false })}
+          onCreated={() => refreshAll('Ticket added to inbox')}
+        />
+      )}
 
       {previewTicketShot && (
         <div className="modal-backdrop" onClick={() => setPreviewTicketShot(null)}>

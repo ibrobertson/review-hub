@@ -145,6 +145,63 @@ CREATE TABLE IF NOT EXISTS tickets (
     created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_tickets_project ON tickets(project_slug, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS users (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    username TEXT NOT NULL UNIQUE,
+    display_name TEXT NOT NULL,
+    password_hash TEXT NOT NULL,
+    role TEXT NOT NULL DEFAULT 'friend',
+    active INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS sessions (
+    token_hash TEXT PRIMARY KEY,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    expires_at TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);
+
+CREATE TABLE IF NOT EXISTS api_keys (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    key_prefix TEXT NOT NULL,
+    key_hash TEXT NOT NULL UNIQUE,
+    created_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+    last_used_at TEXT NOT NULL DEFAULT '',
+    revoked INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS user_grants (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    scope_type TEXT NOT NULL,
+    project_slug TEXT NOT NULL DEFAULT '',
+    scope_value TEXT NOT NULL,
+    permission TEXT NOT NULL DEFAULT 'commenter',
+    created_at TEXT NOT NULL,
+    UNIQUE(user_id, scope_type, project_slug, scope_value)
+);
+CREATE INDEX IF NOT EXISTS idx_grants_user ON user_grants(user_id);
+
+CREATE TABLE IF NOT EXISTS share_links (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    token TEXT NOT NULL UNIQUE,
+    label TEXT NOT NULL DEFAULT '',
+    scope_type TEXT NOT NULL,
+    project_slug TEXT NOT NULL DEFAULT '',
+    scope_value TEXT NOT NULL,
+    permission TEXT NOT NULL DEFAULT 'commenter',
+    expires_at TEXT NOT NULL DEFAULT '',
+    revoked INTEGER NOT NULL DEFAULT 0,
+    use_count INTEGER NOT NULL DEFAULT 0,
+    created_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_shares_scope ON share_links(scope_type, scope_value);
 """
 
 
@@ -167,6 +224,13 @@ def init_db() -> None:
         conn.executescript(SCHEMA)
         _ensure_column(conn, "redlines", "base_frame_path", "TEXT NOT NULL DEFAULT ''")
         _ensure_column(conn, "tickets", "attachment_path", "TEXT NOT NULL DEFAULT ''")
+        # Auth / author / advisory columns on feedback_entries and redlines
+        for tbl in ("feedback_entries", "redlines"):
+            _ensure_column(conn, tbl, "author_name", "TEXT NOT NULL DEFAULT ''")
+            _ensure_column(conn, tbl, "author_user_id", "INTEGER")
+            _ensure_column(conn, tbl, "author_role", "TEXT NOT NULL DEFAULT 'owner'")
+            _ensure_column(conn, tbl, "advisory", "INTEGER NOT NULL DEFAULT 0")
+            _ensure_column(conn, tbl, "forwarded_at", "TEXT")
 
 
 @contextmanager
