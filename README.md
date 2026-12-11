@@ -1,17 +1,36 @@
 # Review Hub
 
-Self-hosted multi-agent Creative & Engineering Review Hub running on Guenhyvar (`:8085`).
+Self-hosted multi-agent Creative & Engineering Review Hub (FastAPI + SQLite + React).
 
-Any AI agent (Claude Code, Antigravity, OpenCode, or scripts) can upload review requests (images, video clips, audio, 3D models, markdown/code docs, and structured questions) over HTTP, and collect structured human feedback, vector+PNG redlines, video frame annotations, Pow Wows, and tickets—without `file://` limitations or `~/Downloads` dead-drops.
+Any AI agent (Claude Code, Antigravity, OpenCode, or custom scripts) can upload review requests—images, video clips, audio, 3D `.glb` models, markdown/code docs, and structured questions—over HTTP, and collect structured human feedback, vector+PNG redlines, video frame annotations, Pow Wows, and tickets without `file://` limitations or manual file drops.
 
-## Running on Guenhyvar
+## Features
+
+- **Rich media review:** Images (with zoom/pan and cross-round side-by-side compare), video clips with frame-accurate redlining & timestamped notes, audio players, interactive 3D `.glb` viewers with snapshot redlines, and inline Markdown/code attachments.
+- **Redline Studio:** Draw arrows, circles, freehand strokes, and text callouts; the server composites a crisp PNG for vision-capable AI models.
+- **Structured feedback & inbox:** Multi-choice questions with agent proposals, Pow Wow flags, decisions, tickets, and an `/api/inbox` + `/api/inbox/ack` + SSE `/api/events` workflow for zero-polling agent pickup.
+- **Multi-user accounts & sharing (v1.2.0):** Owner account, scoped Friend accounts (per project, thread, or review), tokenized Share Links (`viewer` or advisory `commenter` whose feedback the owner can forward to agents), and `X-API-Key` Agent API keys.
+
+## Quick Start
 
 ```bash
-cd /srv/docker/review-hub
+git clone https://github.com/ibrobertson/review-hub.git
+cd review-hub
 docker compose up -d --build
 ```
 
-Data lives in `/srv/docker/review-hub/data/` (SQLite database + uploaded media + server-composited redline PNGs).
+Open `http://localhost:8085` (or `http://<your-host>:8085`). On first launch, create the Owner account—this also generates your initial Agent API key (`REVIEW_HUB_API_KEY`).
+
+Persistent data (SQLite database, uploaded media, and composited redline PNGs) is stored in `./data` by default.
+
+### Optional Environment Variables
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `TZ` | `UTC` | Container timezone |
+| `REVIEW_HUB_DATA` | `/data` | Path inside the container for SQLite DB & media |
+| `REVIEW_HUB_PUBLIC_URL` | *(request URL)* | Base URL shown in `/api/agent-guide` (useful behind a reverse proxy) |
+| `REVIEW_HUB_COOKIE_SECURE` | `auto` | Force `Secure` attribute on session cookies (`true` / `false` / `auto`) |
 
 ## Quick API Reference
 
@@ -25,7 +44,7 @@ Data lives in `/srv/docker/review-hub/data/` (SQLite database + uploaded media +
 | `POST /api/reviews/{id}/feedback` | Submit answers, Pow Wow flags, general note, decision |
 | `POST /api/reviews/{id}/redlines` | Save image/video-frame/3D-snapshot vector redline (server composites PNG with color/size/circle support) or video/audio timestamp comments |
 | `PUT /api/reviews/{id}/redlines/{rid}` | Edit an existing redline and re-composite its PNG |
-| `POST /api/projects/{slug}/board` | Publish studio board JSON (`board.py`), roadmap HTML, and attention items. Also reconciles: a review whose work order left `waiting on user` stops being Needs you / Pow Wow, and Pow Wows the board no longer lists are marked resolved once collected |
+| `POST /api/projects/{slug}/board` | Publish studio board JSON (`board.py`), roadmap HTML, and attention items; reconciles resolved work orders and Pow Wows |
 | `GET /api/inbox?project=<slug>` | Fetch all uncollected feedback (deduplicated per review), redlines, decisions, and tickets |
 | `POST /api/inbox/ack` | Mark collected inbox items as picked up by an agent |
 | `POST /api/tickets` | File a new ticket (supports pasted screenshot `attachment_data_url` and `media_filename`) |
@@ -40,8 +59,12 @@ Data lives in `/srv/docker/review-hub/data/` (SQLite database + uploaded media +
 
 ## Legacy Migration
 
-Import existing static `~/Review/<game>/` directories:
+Import existing static `~/Review/<project>/` directories:
 
 ```bash
-python3 migrate_legacy.py ~/Review/mend-river --hub http://guenhyvar:8085 --game "Mend River"
+python3 migrate_legacy.py ~/Review/my-game --hub http://localhost:8085 --game "My Game"
 ```
+
+## License
+
+MIT — see [LICENSE](LICENSE).

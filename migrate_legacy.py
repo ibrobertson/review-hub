@@ -2,7 +2,7 @@
 """Import legacy static ~/Review/<game>/ galleries into a running Review Hub server.
 
 Usage:
-    python3 migrate_legacy.py ~/Review/mend-river --hub http://guenhyvar:8085 --game "Mend River"
+    python3 migrate_legacy.py ~/Review/my-game --hub http://localhost:8085 --game "My Game"
 
 Stdlib only. Idempotent: skips reviews whose ID already exists on the hub.
 """
@@ -66,8 +66,8 @@ def parse_captions_from_html(index_html: Path) -> dict[str, str]:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("source", help="Path to legacy game folder (e.g., ~/Review/mend-river)")
-    ap.add_argument("--hub", default="http://guenhyvar:8085", help="Review Hub base URL")
+    ap.add_argument("source", help="Path to legacy game folder (e.g., ~/Review/my-game)")
+    ap.add_argument("--hub", default="http://localhost:8085", help="Review Hub base URL")
     ap.add_argument("--game", default="", help="Display name (default: title-cased folder name)")
     a = ap.parse_args()
 

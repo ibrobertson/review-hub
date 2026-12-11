@@ -436,7 +436,7 @@ export function AdminView({ projects, reviews, onFlash }: AdminViewProps) {
             <div className="eyebrow" style={{ marginBottom: 10 }}>Generate Agent API Key</div>
             <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
               <input
-                placeholder="Key name (e.g. Narsil Claude Code)"
+                placeholder="Key name (e.g. Workstation Claude Code)"
                 value={newKeyName}
                 onChange={(e) => setNewKeyName(e.target.value)}
                 style={{ padding: '7px 9px', minWidth: 240 }}

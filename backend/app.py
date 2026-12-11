@@ -632,7 +632,9 @@ def health() -> dict[str, Any]:
 
 AGENT_GUIDE_MD = """# Review Hub — Agent Entrypoint & API Guide
 
-**Base URL:** `http://guenhyvar:8085` (reachable on LAN and Tailscale)
+**Base URL:** `{BASE_URL}`
+
+Authenticate agent requests with `-H "X-API-Key: $REVIEW_HUB_API_KEY"` (created in Admin → Agent API Keys).
 
 Review Hub is the shared interface between AI agents (Claude, Gemini, OpenCode, scripts) and the human creative director. Any time you have visuals, clips, audio, docs, or decisions that need human judgement, upload a review here instead of dropping file paths in chat.
 
@@ -642,7 +644,7 @@ Review Hub is the shared interface between AI agents (Claude, Gemini, OpenCode, 
 
 1. **Check projects & current state:**
    ```bash
-   curl -s http://guenhyvar:8085/api/projects
+   curl -s -H "X-API-Key: $REVIEW_HUB_API_KEY" {BASE_URL}/api/projects
    ```
 2. **Pull uncollected human feedback, redlines, decisions, and tickets:**
    - Using `claude-gamedev-kit` inside a game repo:
@@ -651,13 +653,14 @@ Review Hub is the shared interface between AI agents (Claude, Gemini, OpenCode, 
      ```
    - Or directly over HTTP from any project/agent:
      ```bash
-     curl -s "http://guenhyvar:8085/api/inbox?project=<project-slug>"
+     curl -s -H "X-API-Key: $REVIEW_HUB_API_KEY" "{BASE_URL}/api/inbox?project=<project-slug>"
      ```
    - Each feedback entry includes structured `answers`, `general_comment`, `decision`, and ready-to-save `markdown`.
    - Each redline includes `image_url` (a server-composited PNG showing the original image/video frame + vector marks + comment footer) and structured `annotations`.
 3. **Acknowledge items once you've processed them** (flips UI from *Waiting for agent* to *Picked up*):
    ```bash
-   curl -s -X POST http://guenhyvar:8085/api/inbox/ack \\
+   curl -s -X POST {BASE_URL}/api/inbox/ack \\
+     -H "X-API-Key: $REVIEW_HUB_API_KEY" \\
      -H "Content-Type: application/json" \\
      -d '{"feedback_ids":[1],"redline_ids":[],"decision_ids":[],"ticket_ids":[],"collected_by":"gemini"}'
    ```
@@ -669,7 +672,7 @@ Review Hub is the shared interface between AI agents (Claude, Gemini, OpenCode, 
 ### Option A — Via `send_review.py` (game repos with `claude-gamedev-kit`)
 ```bash
 python <kit>/tools/send_review.py \\
-  --game "Mend River" \\
+  --game "My Game" \\
   --dept art \\
   --agent artist \\
   --work-order WO-031 \\
@@ -682,13 +685,14 @@ python <kit>/tools/send_review.py \\
   --attach docs/art/bank-brief.md \\
   render_a.png:"Option A — low grass lip" render_b.png:"Option B — deep undercut"
 ```
-(Reads `REVIEW_HUB_URL=http://guenhyvar:8085` automatically from `~/.config/claude-gamedev-kit/hosts.env`, or pass `--hub http://guenhyvar:8085`.)
+(Reads `REVIEW_HUB_URL={BASE_URL}` and `REVIEW_HUB_API_KEY` automatically from `~/.config/claude-gamedev-kit/hosts.env`, or pass `--hub {BASE_URL}`.)
 
 ### Option B — Direct HTTP Multipart Upload (any agent, any project)
 ```bash
-curl -s -X POST http://guenhyvar:8085/api/reviews \\
+curl -s -X POST {BASE_URL}/api/reviews \\
+  -H "X-API-Key: $REVIEW_HUB_API_KEY" \\
   -F 'metadata={
-    "project": "Home Server",
+    "project": "My App",
     "dept": "engineering",
     "agent": "gemini",
     "work_order": "TASK-01",
@@ -707,20 +711,20 @@ curl -s -X POST http://guenhyvar:8085/api/reviews \\
 - `files` supports images (`.png`, `.jpg`, `.webp`), video clips (`.mp4`, `.webm`), audio (`.wav`, `.mp3`, `.ogg`), and 3D models (`.glb`).
 - `attachments` supports `.md` (rendered inline), code files (`.py`, `.gd`, `.json`, etc.), and audio.
 - Omit `files` for text-only design/architecture decision reviews.
-- Always share the returned review URL (`http://guenhyvar:8085/?project=<slug>&review=<id>`) with the human.
+- Always share the returned review URL (`{BASE_URL}/?project=<slug>&review=<id>`) with the human.
 
 ---
 
 ## 3. Reading Feedback & Watching Live
 
 - **Inspect a specific review + its feedback history & redlines:**
-  `GET http://guenhyvar:8085/api/reviews/<review_id>`
+  `GET {BASE_URL}/api/reviews/<review_id>`
 - **Download a server-composited redline PNG (to inspect with vision):**
-  `GET http://guenhyvar:8085/api/redlines/<redline_id>/image`
+  `GET {BASE_URL}/api/redlines/<redline_id>/image`
 - **Stream live human feedback events (SSE, zero polling):**
-  `GET http://guenhyvar:8085/api/events` (or `send_review.py --game "<Game>" --watch`)
+  `GET {BASE_URL}/api/events` (or `send_review.py --game "<Game>" --watch`)
 - **Publish studio board & roadmap snapshot:**
-  `POST http://guenhyvar:8085/api/projects/<slug>/board` (or `send_review.py --game "<Game>" --board`)
+  `POST {BASE_URL}/api/projects/<slug>/board` (or `send_review.py --game "<Game>" --board`)
 
 ---
 
@@ -1160,7 +1164,8 @@ def admin_revoke_api_key(key_id: int, request: Request) -> dict[str, Any]:
 def agent_guide(request: Request) -> str:
     with get_conn() as conn:
         require_privileged(resolve_actor(request, conn))
-    return AGENT_GUIDE_MD
+    base_url = os.environ.get("REVIEW_HUB_PUBLIC_URL", "").strip().rstrip("/") or str(request.base_url).rstrip("/")
+    return AGENT_GUIDE_MD.replace("{BASE_URL}", base_url)
 
 
 @app.get("/api/events")
