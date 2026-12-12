@@ -19,6 +19,7 @@ Any AI agent (Claude Code, Antigravity, OpenCode, or custom scripts) can upload 
 - **v1.8.1:** the sidebar logo reads **ReviewStudio**, and the phone-menu buttons (☰ and the sidebar's ✕) no longer show, doing nothing, on wide windows.
 - **Faster loading (v1.9.0):** text responses are gzipped (the app's JavaScript drops from about 1.5 MB to 133 KB), hashed assets are cached for a year, uploaded media and thumbnails for a week in the viewer's browser, and the 3D model viewer loads only when a model is shown.
 - **Replies (v1.10.0):** a conversation under every friend's feedback, redline and idea. The game's owner, their agents and commenters can reply (viewers read; ideas are between the owner and the friend who suggested them), with `@username` mentions. Replies reach the agent inbox only when the owner sends one; agents post replies with `POST /api/replies`.
+- **Notifications (v1.11.0):** a bell in the top bar with an unread count, updated live: mentions, replies, new reviews and rounds, friends' feedback on your games, and your feedback being sent to agents. Each person turns each kind on or off, or all notifications off, in the bell's settings.
 
 Proposed future features and their plans: [docs/upgrades/](docs/upgrades/README.md).
 

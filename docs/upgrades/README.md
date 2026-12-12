@@ -12,7 +12,7 @@ Ground rules every item keeps to: self-hosted, no subscriptions, no outside serv
 | Done (v1.5.0) | [2. Login security, phase 1](#2-login-security) | Security | S |
 | Done (v1.8.0) | [3. Signed-in devices and key hygiene](#3-signed-in-devices-and-key-hygiene) | Security | S |
 | Done (v1.10.0) | [4. Conversation on feedback](#4-conversation-on-feedback) | Friends | M |
-| Now | [5. In-app notifications](#5-in-app-notifications) | Friends | M |
+| Done (v1.11.0) | [5. In-app notifications](#5-in-app-notifications) | Friends | M |
 | Next | [2. Login security, phase 2: passkeys and invite links](#2-login-security) | Security | L |
 | Done (v1.6.0) | Community Hub: shared feed of screens, videos, links and playable web demos, with comments | Friends | M |
 | Next | [6. Playable web builds](#6-playable-web-builds) in reviews (demos already play in the Community Hub) | Reviewing | S |
@@ -59,7 +59,7 @@ Ground rules every item keeps to: self-hosted, no subscriptions, no outside serv
 **Done in v1.10.0** (no @name autocomplete yet; mentions are stored for item 5). **Now · M.** Friends' feedback, redlines and ideas are one-way today: the owner can forward them but can't answer. Add replies under any feedback entry, redline or idea (owner and the author, plus anyone with commenter access), with `@name` mentions. Agents can post replies through the API too ("fixed in round 4"). Replies never go to the agent inbox unless the owner forwards them. **Why:** friends see their input was heard, and "what did you mean by this?" doesn't need a separate chat.
 
 ### 5. In-app notifications
-**Now · M.** A bell with unread counts, fed by the existing SSE events: new reviews on games shared with you, replies and mentions, your idea was sent to the agent, a review you commented on got a new round. Per-user settings for what to show. **Why:** friends currently have to check each game to see what's new.
+**Done in v1.11.0**, with per-person on/off settings for each kind. **Now · M.** A bell with unread counts, fed by the existing SSE events: new reviews on games shared with you, replies and mentions, your idea was sent to the agent, a review you commented on got a new round. Per-user settings for what to show. **Why:** friends currently have to check each game to see what's new.
 
 ### 12. Friend voting and reactions
 **Later · M.** Thumbs-up or emoji reactions on reviews, feedback and ideas; ideas sorted by votes in the triage queue, with the vote count passed to the agent when forwarded. **Why:** a cheap way for several friends to agree without each writing the same comment.
