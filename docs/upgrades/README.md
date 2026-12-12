@@ -21,6 +21,7 @@ Ground rules every item keeps to: self-hosted, no subscriptions, no outside serv
 | Next | [9. Asset history timeline](#9-asset-history-timeline) | Reviewing | M |
 | Next | [10. Tests in CI and published images](#10-tests-in-ci-and-published-images) | Operations | S |
 | Next | [11. Activity log](#11-activity-log) | Security | S |
+| Next | [21. Faster loading for friends abroad](#21-faster-loading-for-friends-abroad) | Operations | S |
 | Later | [12. Friend voting and reactions](#12-friend-voting-and-reactions) | Friends | M |
 | Later | [13. Blind A/B comparisons](#13-blind-ab-comparisons) | Reviewing | M |
 | Later | [14. Review checklists from the art bible](#14-review-checklists-from-the-art-bible) | Reviewing | M |
@@ -107,3 +108,6 @@ Ground rules every item keeps to: self-hosted, no subscriptions, no outside serv
 
 ### 15. Storage housekeeping
 **Later · M.** Archive old rounds of approved assets (keep thumbnails and the final round, move full media to a cold folder or delete after N months, per game), transcode large uploaded videos to a review-size copy, and run SQLite `VACUUM` with the nightly backup. Show what would be freed before doing it. **Why:** media is most of the 400 MB today and grows with every round.
+
+### 21. Faster loading for friends abroad
+**Next · S.** Added 2026-12-12: friends in the UK and Sweden find the site slow over Funnel. Waits until the release in progress is out. Three changes: compress responses with gzip (the 1.5 MB JavaScript bundle drops to about 420 KB); send `Cache-Control: public, max-age=31536000, immutable` on `/assets` (file names are content-hashed) and sensible caching on media and thumbnails, which are `no-cache` or uncached today; and load `@google/model-viewer` only when a 3D model is shown instead of in the main bundle. Measure page load from outside the tailnet before and after. A CDN or a server in Europe is out of scope here and would need its own decision. **Why:** every page load crosses the Atlantic, so cutting the bytes and repeat downloads is the cheapest fix.
