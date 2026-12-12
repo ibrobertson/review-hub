@@ -16,7 +16,7 @@ Ground rules every item keeps to: self-hosted, no subscriptions, no outside serv
 | Next | [2. Login security, phase 2: passkeys and invite links](#2-login-security) | Security | L |
 | Done (v1.6.0) | Community Hub: shared feed of screens, videos, links and playable web demos, with comments | Friends | M |
 | Next | [6. Playable web builds](#6-playable-web-builds) in reviews (demos already play in the Community Hub) | Reviewing | S |
-| Next | [7. Phone-friendly app (PWA)](#7-phone-friendly-app-pwa) | Reviewing | M |
+| Next | [7. Good mobile website](#7-good-mobile-website) | Reviewing | M |
 | Next | [8. Review Hub MCP server for agents](#8-review-hub-mcp-server-for-agents) | Agents | M |
 | Next | [9. Asset history timeline](#9-asset-history-timeline) | Reviewing | M |
 | Next | [10. Tests in CI and published images](#10-tests-in-ci-and-published-images) | Operations | S |
@@ -65,7 +65,7 @@ Ground rules every item keeps to: self-hosted, no subscriptions, no outside serv
 **Later · M.** Thumbs-up or emoji reactions on reviews, feedback and ideas; ideas sorted by votes in the triage queue, with the vote count passed to the agent when forwarded. **Why:** a cheap way for several friends to agree without each writing the same comment.
 
 ### 16. Push notifications off-site
-**Later · M.** Browser push (with the PWA from item 7) so a phone buzzes for a mention or a new review. **Note:** Web Push goes through the browser maker's push service (Google's for Chrome, Apple's for Safari), so it is an outside service even though it's free and needs no account. Keep it opt-in per user; item 5 covers everything in-app without it.
+**Later · M.** Browser push so a phone buzzes for a mention or a new review. **Note:** Web Push goes through the browser maker's push service (Google's for Chrome, Apple's for Safari), so it is an outside service even though it's free and needs no account. Keep it opt-in per user; item 5 covers everything in-app without it. iPhones only allow web push for a site added to the home screen as an app, which item 7 no longer includes, so on iPhones this would need that part back.
 
 ## Reviewing
 
@@ -73,8 +73,8 @@ Ground rules every item keeps to: self-hosted, no subscriptions, no outside serv
 **Update v1.6.0:** the Community Hub already unpacks and plays HTML5/Godot web demos in a sandbox (`backend/community.py`). What's left is accepting the same zip as a review item, with timestamped notes. Sandboxed demos can't use IndexedDB, so Godot save data doesn't persist between visits.
 **Next · M.** Let an agent upload a Godot web export (a zip with `index.html`, `.wasm`, `.pck`) as a review item; the hub unpacks it and runs it in a sandboxed frame with the headers Godot's threaded export needs (`Cross-Origin-Opener-Policy` and `Cross-Origin-Embedder-Policy`, on that path only). Friends play the build and leave timestamped notes and screenshots as redlines. **Why:** for a game, feel is the thing screenshots and clips can't show, and friends shouldn't need to install anything. Quota rules already cover the size.
 
-### 7. Phone-friendly app (PWA)
-**Next · M.** A web app manifest and service worker so the site installs to a phone's home screen, a review layout that works one-handed (swipe between media, big answer buttons, redlines by finger), and offline viewing of the last reviews opened. **Why:** a lot of reviewing happens away from the desk; Terminus and friends' phones get a real app without app stores.
+### 7. Good mobile website
+**Next · M.** Changed 2026-12-12: no installable app (no manifest, service worker or offline copies), just the website working well on a phone. Every page usable at phone width: sidebar, top bar, review page, Needs You, Ideas, Community Hub and admin pages with no sideways scrolling or cut-off buttons; touch-sized buttons and answer choices; swipe between media in a review; redlines drawn with a finger; tables (Ideas, keys, users) shown as cards on narrow screens. Check each page at 375 px and 414 px wide. **Why:** a lot of reviewing happens away from the desk, on Terminus and friends' phones.
 
 ### 9. Asset history timeline
 **Next · M.** One page per asset or thread showing every round in order (thumbnails, decision, key feedback) with a scrubber to compare any two rounds; the side-by-side compare already exists for neighbours. **Why:** "how did the trout get here, and why?" in one view, useful for the user and for agents picking up old work.
