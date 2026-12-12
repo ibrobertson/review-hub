@@ -16,6 +16,7 @@ import {
   Pen,
   Play,
   Plus,
+  Users,
   Redo2,
   Repeat,
   RotateCcw,
@@ -70,6 +71,8 @@ interface RedlineStudioProps {
   onClose: () => void
   onSaved: (message: string) => void
   onCreateTicket?: (mediaFilename: string, timestampSec?: number | null) => void
+  /** Share an item to the Community Hub; key is media:<id> or redline:<id>. */
+  onShare?: (key: string, caption: string) => void
 }
 
 function fmtTime(sec: number): string {
@@ -206,6 +209,7 @@ export function RedlineStudio({
   onClose,
   onSaved,
   onCreateTicket,
+  onShare,
 }: RedlineStudioProps) {
   const [index, setIndex] = useState(initialIndex)
   const item = mediaList[index]
@@ -561,6 +565,8 @@ export function RedlineStudio({
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       const t = e.target as HTMLElement
+      // The Community Hub composer is open on top of the viewer: its keys are not ours
+      if (document.querySelector('.above-studio')) return
       const isInput = ['INPUT', 'TEXTAREA', 'SELECT'].includes(t.tagName)
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {
         e.preventDefault()
@@ -844,6 +850,15 @@ export function RedlineStudio({
             </>
           )}
           <div style={{ marginLeft: 'auto', display: 'flex', gap: 6, alignItems: 'center' }}>
+            {onShare && item && (
+              <button
+                className="btn sm share-btn"
+                onClick={() => onShare(`media:${item.id}`, item.caption || '')}
+                title="Post this image or clip to the Community Hub"
+              >
+                <Users size={12} /> Share
+              </button>
+            )}
             {!readOnly && onCreateTicket && (
               <button
                 className="btn sm"
@@ -1315,6 +1330,15 @@ export function RedlineStudio({
                         <div className="pin-item" key={rl.id} style={{ fontSize: 11.5 }}>
                           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
                             <span className="mono muted">#{rl.id} · {rl.annotations.length} marks</span>
+                            {onShare && rl.image_url && (
+                              <button
+                                className="btn ghost sm"
+                                onClick={() => onShare(`redline:${rl.id}`, rl.overall_comment || '')}
+                                title="Post this redline to the Community Hub"
+                              >
+                                <Users size={11} /> Share
+                              </button>
+                            )}
                             {!rl.collected_at && (
                               <button className="btn ghost sm" onClick={() => loadRedlineForEdit(rl)}>
                                 Edit

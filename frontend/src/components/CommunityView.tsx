@@ -607,7 +607,7 @@ export function CommunityComposer({
 
   const busy = progress !== null
   return (
-    <div className="modal-backdrop" onClick={busy ? undefined : onClose} role="dialog" aria-modal="true" aria-label="Share to Community Hub">
+    <div className="modal-backdrop above-studio" onClick={busy ? undefined : onClose} role="dialog" aria-modal="true" aria-label="Share to Community Hub">
       <form className="modal" style={{ width: 'min(600px, 100%)' }} onClick={(e) => e.stopPropagation()} onSubmit={submit}>
         <div className="modal-head">
           <span style={{ display: 'flex', alignItems: 'center', gap: 8 }}>

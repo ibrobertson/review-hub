@@ -46,6 +46,7 @@ import type {
 } from './types'
 import { api, formatBytes, formatRelativeTime, formatStatusLabel, statusPillClass } from './api'
 import { ReviewDetail } from './components/ReviewDetail'
+import { communitySeedFor, shareablesFor } from './communityShare'
 import { CommunityComposer, CommunityView } from './components/CommunityView'
 import { BoardView } from './components/BoardView'
 import { TicketModal } from './components/TicketModal'
@@ -551,6 +552,20 @@ export default function App() {
 
   const projectName =
     projectSlug === 'all' ? 'My Games' : activeProject?.name || overview?.project.name || projectSlug || 'Review Hub'
+  // Needs You: share a waiting review's pictures and clips to the Community Hub without opening it
+  const shareReviewToCommunity = async (rid: string) => {
+    try {
+      const data = await api.getReview(rid)
+      const visual = data.media.filter((m) => m.kind === 'image' || m.kind === 'video')
+      const selected = visual.length
+        ? visual.map((m) => `media:${m.id}`)
+        : shareablesFor(data).slice(0, 1).map((x) => `${x.source}:${x.id}`)
+      const game = projects.find((p) => p.slug === data.review.project_slug)?.name || projectName
+      setComposer({ open: true, seed: communitySeedFor(data, game, selected) })
+    } catch (err) {
+      flash(err instanceof Error ? err.message : 'Could not load that review')
+    }
+  }
   const activeStorageUsed = activeProject?.storage_used_bytes ?? overview?.project.storage_used_bytes ?? 0
   const activeStorageQuotaMb = activeProject?.storage_quota_mb ?? overview?.project.storage_quota_mb ?? 0
   const storagePct =
@@ -1281,6 +1296,15 @@ export default function App() {
                             </div>
                           </div>
                           <div className="row-actions" onClick={(e) => e.stopPropagation()}>
+                            {r.media_count > 0 && (
+                              <button
+                                className="btn sm share-btn"
+                                onClick={() => shareReviewToCommunity(r.id)}
+                                title="Post this review's pictures and clips to the Community Hub"
+                              >
+                                <Users size={12} /> Share
+                              </button>
+                            )}
                             <button className="btn sm" onClick={() => openReview(r.id)}>
                               Open Review <ArrowRight size={12} />
                             </button>
@@ -1912,9 +1936,11 @@ export default function App() {
         onPosted={(post) => {
           setComposer({ open: false })
           setCommunityRefreshKey((n) => n + 1)
-          setSelectedReviewId(null)
-          setView('community')
-          flash(`Shared “${post.title}” to the Community Hub`)
+          // Stay where you were (mid-review or in the viewer); the notice links to the hub
+          flash(`Shared “${post.title}” to the Community Hub`, 'View →', () => {
+            setSelectedReviewId(null)
+            setView('community')
+          })
         }}
       />
 

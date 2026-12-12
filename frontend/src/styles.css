@@ -1468,8 +1468,13 @@ h1 { font-size: 24px; font-weight: 650; letter-spacing: -.035em; margin: 4px 0 6
 .community-audio audio { margin-left: auto; height: 34px; }
 .share-chip {
   display: inline-flex; align-items: center; gap: 4px; padding: 1px 7px; border-radius: 999px; font-size: 10.5px; font-weight: 600;
-  background: #2a2d31; color: #c4c8cd; border: 1px solid #3a3e43; cursor: pointer; flex: none;
+  background: rgba(240, 90, 40, .14); color: #ffb08f; border: 1px solid rgba(240, 90, 40, .55); cursor: pointer; flex: none;
 }
 .share-chip:hover, .share-chip:focus-visible { background: var(--orange); color: #fff; border-color: var(--orange); }
 .share-float { position: relative; }
 .share-float > .share-chip { position: absolute; top: 8px; right: 8px; z-index: 2; }
+
+/* Share button in the full-screen viewer, and the composer above the viewer */
+.btn.share-btn { background: rgba(240, 90, 40, .14); color: #ffb08f; border-color: rgba(240, 90, 40, .55); }
+.btn.share-btn:hover { background: var(--orange); color: #fff; border-color: var(--orange); }
+.modal-backdrop.above-studio { z-index: 45; }

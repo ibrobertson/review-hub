@@ -39,6 +39,7 @@ import { RedlineStudio, type CapturedFrameInput } from './RedlineStudio'
 import { ModelViewerCard } from './ModelViewerCard'
 import { AudioPlayerCard } from './AudioPlayerCard'
 import { ShareModal } from './ShareModal'
+import { communitySeedFor, shareablesFor } from '../communityShare'
 
 interface ReviewDetailProps {
   reviewId: string
@@ -608,34 +609,14 @@ export function ReviewDetail({
   const otherMedia = media.filter((m) => !['image', 'video', 'audio', 'model3d'].includes(m.kind))
 
   // ---- Community Hub sharing (game owners): every item gets a Share button ----
-  const isShareableKind = (m: { kind: string; filename: string }) =>
-    ['image', 'video', 'audio', 'markdown', 'code'].includes(m.kind) ||
-    (m.kind === 'model3d' && m.filename.toLowerCase().endsWith('.glb'))
   const canShare = isOwner && Boolean(onShareToCommunity)
-  const shareables: ShareableMedia[] = [
-    ...[...media, ...attachments].filter(isShareableKind).map((m) => ({
-      id: m.id,
-      source: 'media' as const,
-      filename: m.filename,
-      kind: m.kind,
-      thumb_url: m.kind === 'image' || m.kind === 'video' ? m.thumb_url : '',
-    })),
-    ...redlines
-      .filter((rl) => rl.image_url)
-      .map((rl) => ({
-        id: rl.id,
-        source: 'redline' as const,
-        filename: `Redline · ${rl.media_filename}`,
-        kind: 'image',
-        thumb_url: rl.image_url,
-      })),
-  ]
+  const shareables: ShareableMedia[] = shareablesFor(data)
   const shareKeys = new Set(shareables.map((x) => `${x.source}:${x.id}`))
   const shareToCommunity = (selected: string[], caption = '') => {
     if (!onShareToCommunity) return
-    const usefulCaption = caption && !/^attached file$/i.test(caption.trim()) ? caption.trim() : ''
-    onShareToCommunity({ title: review.title, game: projectName, body: usefulCaption, reviewMedia: shareables, selected })
+    onShareToCommunity(communitySeedFor(data, projectName, selected, caption))
   }
+
   const ShareChip = ({ k, caption = '' }: { k: string; caption?: string }) =>
     canShare && shareKeys.has(k) ? (
       <span
@@ -1835,6 +1816,13 @@ export function ReviewDetail({
           readOnly={!canComment}
           guestName={auth?.kind === 'share' ? guestName.trim() : ''}
           onClose={() => setStudioState(null)}
+          onShare={
+            canShare
+              ? (key, caption) => {
+                  if (shareKeys.has(key)) shareToCommunity([key], caption)
+                }
+              : undefined
+          }
           onSaved={(msg) => {
             onMutated(msg)
             load(true)
