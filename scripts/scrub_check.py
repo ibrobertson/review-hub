@@ -43,7 +43,7 @@ GENERIC = [
 ALLOW = {"rhk_secret_test_key"}
 # Lines allowed OUTSIDE kit/ only: this repo's own public clone URL, and
 # Tailscale named as one of several generic reverse proxies.
-ALLOW_LINES_OUTSIDE_KIT = [re.compile(r"github\.com/[A-Za-z0-9-]+/review-hub\b"), re.compile(r"Tailscale Funnel")]
+ALLOW_LINES_OUTSIDE_KIT = [re.compile(r"github\.com/[A-Za-z0-9-]+/review-hub\b"), re.compile(r"Tailscale Funnel"), re.compile(r"REVIEW_HUB_TRUSTED_NETWORKS")]
 
 TEXT_EXT = {".md", ".py", ".sh", ".ps1", ".js", ".css", ".json", ".gd", ".cfg", ".txt", ".html", ".toml", ".yaml", ".yml", ""}
 

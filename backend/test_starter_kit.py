@@ -21,7 +21,7 @@ def run_all_tests() -> None:
         client = make_client(tmp)
 
         # Owner exists (so the hub is not in open setup mode).
-        r = client.post("/api/auth/setup", json={"username": "alice", "password": "password123"})
+        r = client.post("/api/auth/setup", json={"username": "alice", "password": "correct horse battery staple"})
         assert r.status_code == 200, r.text
         client.cookies.clear()
 
