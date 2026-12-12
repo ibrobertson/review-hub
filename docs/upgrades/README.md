@@ -10,7 +10,7 @@ Ground rules every item keeps to: self-hosted, no subscriptions, no outside serv
 |---|---|---|---|
 | Done (v1.5.0) | [1. Automatic backups with retention](#1-automatic-backups-with-retention) | Operations | S |
 | Done (v1.5.0) | [2. Login security, phase 1](#2-login-security) | Security | S |
-| Now | [3. Signed-in devices and key hygiene](#3-signed-in-devices-and-key-hygiene) | Security | S |
+| Done (v1.8.0) | [3. Signed-in devices and key hygiene](#3-signed-in-devices-and-key-hygiene) | Security | S |
 | Now | [4. Conversation on feedback](#4-conversation-on-feedback) | Friends | M |
 | Now | [5. In-app notifications](#5-in-app-notifications) | Friends | M |
 | Next | [2. Login security, phase 2: passkeys and invite links](#2-login-security) | Security | L |
@@ -45,7 +45,7 @@ Ground rules every item keeps to: self-hosted, no subscriptions, no outside serv
 **Now (phase 1, S) · Next (phase 2, L).** Full plan: [login-security.md](login-security.md). Phase 1: Argon2id, 15-character minimum, breached-password list, per-account lockout, no passwords over plain HTTP. Phase 2: passkeys, passkey-only accounts with recovery codes, invite and reset links instead of admin-typed passwords.
 
 ### 3. Signed-in devices and key hygiene
-**Now · S.** A "Signed-in devices" list in the account menu (browser, rough location from IP, last active) with **Sign out** per device and **Sign out everywhere**; the `sessions` table already has what's needed. For agent API keys: show last used (already stored), add optional expiry, and warn about keys unused for 60 days. **Why:** with the site on the internet, a lost laptop or leaked key should be one click to cut off.
+**Done in v1.8.0**, without the rough location: the address is stored but not shown, since a raw IP means little and a location lookup would need a downloaded database. **Now · S.** A "Signed-in devices" list in the account menu (browser, rough location from IP, last active) with **Sign out** per device and **Sign out everywhere**; the `sessions` table already has what's needed. For agent API keys: show last used (already stored), add optional expiry, and warn about keys unused for 60 days. **Why:** with the site on the internet, a lost laptop or leaked key should be one click to cut off.
 
 ### 11. Activity log
 **Next · S.** An append-only log of security-relevant events: logins and failures, password changes, grants and share links created or removed, forwards to agents, API keys created or deleted, project deletions. Visible to the site admin, and to game owners for their own games. **Why:** answers "who gave Carol access?" and "when did this get sent to the agent?" without guessing.

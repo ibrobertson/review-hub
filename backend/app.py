@@ -73,7 +73,7 @@ from backup import backup_dir, backup_overview, nightly_loop, run_backup
 from security import password_needs_rehash, password_problem, require_good_password, require_protected_channel
 from media_utils import classify_kind, composite_redline, inspect_media, save_data_url_image
 
-VERSION = os.environ.get("REVIEW_HUB_VERSION", "1.7.1")
+VERSION = os.environ.get("REVIEW_HUB_VERSION", "1.8.0")
 STATIC_DIR = Path(os.environ.get("REVIEW_HUB_STATIC", Path(__file__).resolve().parent.parent / "frontend" / "dist"))
 # The public starter kit (kit/ in the repo), served as /kit.tar.gz.
 KIT_DIR = Path(os.environ.get("REVIEW_HUB_KIT", Path(__file__).resolve().parent.parent / "kit"))
