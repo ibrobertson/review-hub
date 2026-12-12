@@ -814,8 +814,7 @@ export default function App() {
       <aside className={`sidebar ${mobileMenuOpen ? 'open' : ''}`}>
         <div className="brand">
           <span className="brand-mark">R</span>
-          <span>review hub</span>
-          <small>STUDIO</small>
+          <span>ReviewStudio</span>
           <button
             className="btn ghost sm mobile-only"
             style={{ marginLeft: 'auto' }}

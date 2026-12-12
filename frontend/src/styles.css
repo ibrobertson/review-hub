@@ -199,7 +199,8 @@ h1, h2, h3, p { margin: 0; }
   box-shadow: 0 0 6px rgba(229, 83, 75, .5);
 }
 
-.mobile-only { display: none; }
+/* .btn.mobile-only so the rule outranks .btn's display, which comes later in this file */
+.mobile-only, .btn.mobile-only { display: none; }
 .mobile-drawer-backdrop {
   position: fixed;
   inset: 0;
@@ -1370,7 +1371,7 @@ h1 { font-size: 24px; font-weight: 650; letter-spacing: -.035em; margin: 4px 0 6
   .studio-side { width: 240px; }
 }
 @media (max-width: 760px) {
-  .mobile-only { display: inline-flex; }
+  .mobile-only, .btn.mobile-only { display: inline-flex; }
   .sidebar {
     width: 264px;
     transform: translateX(-100%);
