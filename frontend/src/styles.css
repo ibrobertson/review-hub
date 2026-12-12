@@ -1455,4 +1455,21 @@ h1 { font-size: 24px; font-weight: 650; letter-spacing: -.035em; margin: 4px 0 6
 .community-pick-item img { width: 100%; height: 100%; object-fit: cover; opacity: .5; }
 .community-pick-item.on { border-color: var(--orange); }
 .community-pick-item.on img { opacity: 1; }
-.community-pick-item span { position: absolute; top: 2px; right: 5px; color: var(--orange); font-weight: 700; }
+.community-pick-check { position: absolute; top: 2px; right: 5px; color: var(--orange); font-weight: 700; }
+.community-pick-file { display: flex; flex-direction: column; align-items: center; gap: 3px; padding: 0 4px; opacity: .55; max-width: 100%; }
+.community-pick-item.on .community-pick-file { opacity: 1; color: var(--text); }
+.community-pick-file small { font-size: 9.5px; max-width: 88px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.community-cover-file { display: flex; flex-direction: column; align-items: center; gap: 8px; padding: 0 14px; max-width: 100%; }
+.community-cover-file span { font-size: 11px; font-family: var(--font-mono); max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.community-textfile { border: 1px solid var(--line); border-radius: 6px; overflow: hidden; background: #16181b; }
+.community-textfile-head { display: flex; align-items: center; gap: 7px; padding: 6px 10px; border-bottom: 1px solid var(--line); font-size: 12px; font-family: var(--font-mono); }
+.community-textfile pre { max-height: 60vh; overflow: auto; }
+.community-audio { display: flex; align-items: center; gap: 8px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 6px; background: #16181b; font-size: 12px; }
+.community-audio audio { margin-left: auto; height: 34px; }
+.share-chip {
+  display: inline-flex; align-items: center; gap: 4px; padding: 1px 7px; border-radius: 999px; font-size: 10.5px; font-weight: 600;
+  background: #2a2d31; color: #c4c8cd; border: 1px solid #3a3e43; cursor: pointer; flex: none;
+}
+.share-chip:hover, .share-chip:focus-visible { background: var(--orange); color: #fff; border-color: var(--orange); }
+.share-float { position: relative; }
+.share-float > .share-chip { position: absolute; top: 8px; right: 8px; z-index: 2; }

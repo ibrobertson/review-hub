@@ -139,6 +139,52 @@ def run_all_tests() -> None:
         assert r.json()["post"]["files"][0]["filename"] == "trout.png"
         assert post(bob, {"title": "Steal", "review_media_ids": [media_id]}).status_code == 403
 
+        # Every kind of review item can be shared: attachments (code, markdown), audio, .glb, redlines
+        r = alice.post(
+            "/api/reviews",
+            headers={"X-API-Key": alice_key},
+            data={"metadata": json.dumps({"project": "Mend River", "project_slug": "mend-river", "title": "Kitchen sink"})},
+            files=[
+                ("files", ("shot.png", png_bytes((80, 45)), "image/png")),
+                ("files", ("reel.ogg", b"OggS" + b"\0" * 200, "audio/ogg")),
+                ("files", ("trout.glb", b"glTF" + b"\0" * 200, "model/gltf-binary")),
+                ("attachments", ("cast.gd", b"extends Node\nfunc _ready():\n    pass\n", "text/plain")),
+                ("attachments", ("notes.md", b"# Notes\n\nLooks good", "text/markdown")),
+                ("attachments", ("evil.html", b"<script>alert(document.cookie)</script>", "text/html")),
+            ],
+        )
+        assert r.status_code == 200, r.text
+        sink_id = r.json()["review"]["id"]
+        detail = alice.get(f"/api/reviews/{sink_id}").json()
+        items = {m["filename"]: m for m in detail["media"] + detail["attachments"]}
+        shot_m = items["shot.png"]
+        r = alice.post(
+            f"/api/reviews/{sink_id}/redlines",
+            json={"media_id": shot_m["id"], "kind": "image_redline", "overall_comment": "Bigger splash",
+                  "annotations": [{"type": "circle", "x": 0.5, "y": 0.5, "r": 0.1, "color": "#ff0000"}]},
+        )
+        assert r.status_code == 200, r.text
+        rl_id = r.json()["redline"]["id"]
+        ids = [items[n]["id"] for n in ("reel.ogg", "trout.glb", "cast.gd", "notes.md", "evil.html")]
+        r = post(alice, {"title": "Everything", "review_media_ids": ids, "review_redline_ids": [rl_id]})
+        assert r.status_code == 200, r.text
+        kinds = {f["filename"]: f["kind"] for f in r.json()["post"]["files"]}
+        assert kinds == {"reel.ogg": "audio", "trout.glb": "model", "cast.gd": "code", "notes.md": "doc",
+                         "evil.html": "code", f"redline-{rl_id}-shot.png": "image"}, kinds
+        files = {f["filename"]: f for f in r.json()["post"]["files"]}
+        html = carol.get(files["evil.html"]["url"])
+        assert html.status_code == 200 and html.headers["content-type"].startswith("text/plain"), html.headers
+        assert html.headers["x-content-type-options"] == "nosniff"
+        assert carol.get(files["cast.gd"]["url"]).text.startswith("extends Node")
+        assert carol.get(files["trout.glb"]["url"]).headers["content-type"] == "model/gltf-binary"
+        assert carol.get(files[f"redline-{rl_id}-shot.png"]["url"]).content[:4] == b"\x89PNG"
+        assert [p["title"] for p in carol.get("/api/community/posts?kind=code").json()["posts"]] == ["Everything"]
+        assert post(bob, {"title": "Steal redline", "review_redline_ids": [rl_id]}).status_code == 403
+        # Direct uploads of the new kinds work too; unknown types are still refused
+        r = post(bob, {"title": "Snippet"}, [("fish.py", b"print('trout')", "text/x-python"), ("hit.wav", b"RIFF" + b"\0" * 64, "audio/wav")])
+        assert r.status_code == 200 and {f["kind"] for f in r.json()["post"]["files"]} == {"code", "audio"}, r.text
+        assert post(bob, {"title": "Exe"}, [("tool.exe", b"MZ", "application/octet-stream")]).status_code == 400
+
         # Agents post on behalf of their owner
         r = post(alice, {"title": "Nightly build"}, [("n.png", png_bytes(), "image/png")], headers={"X-API-Key": alice_key})
         assert r.status_code == 200 and r.json()["post"]["via_agent"] and r.json()["post"]["author_name"] == "alice"

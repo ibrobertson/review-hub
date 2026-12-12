@@ -84,7 +84,14 @@ export const api = {
   },
   getCommunityPost: (id: string) => req<{ post: CommunityPost }>(`/api/community/posts/${encodeURIComponent(id)}`),
   createCommunityPost: (
-    meta: { title: string; body: string; game: string; link_url: string; review_media_ids?: number[] },
+    meta: {
+      title: string
+      body: string
+      game: string
+      link_url: string
+      review_media_ids?: number[]
+      review_redline_ids?: number[]
+    },
     files: File[],
     onProgress?: (pct: number) => void,
   ) => {

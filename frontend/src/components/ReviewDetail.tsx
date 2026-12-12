@@ -32,7 +32,7 @@ import {
   Users,
   X,
 } from 'lucide-react'
-import type { AnswerItem, AuthState, MediaItem, RedlineEntry, ReviewDetailPayload, ShareableMedia } from '../types'
+import type { AnswerItem, AuthState, MediaItem, RedlineEntry, ReviewDetailPayload, ShareableMedia, CommunitySeed } from '../types'
 import { api, formatRelativeTime, formatStatusLabel, statusPillClass } from '../api'
 import { extractMarkdownHeadings, MarkdownView } from './MarkdownView'
 import { RedlineStudio, type CapturedFrameInput } from './RedlineStudio'
@@ -54,8 +54,8 @@ interface ReviewDetailProps {
   onTriageSkip?: () => void
   onMutated: (toast: string) => void
   onCreateTicket?: (opts?: { mediaFilename?: string; detailsPrefix?: string }) => void
-  /** Game owner posts this review's screens/videos to the Community Hub. */
-  onShareToCommunity?: (seed: { title: string; game: string; reviewMedia: ShareableMedia[] }) => void
+  /** Game owner posts items of this review (media, attachments, redlines) to the Community Hub. */
+  onShareToCommunity?: (seed: CommunitySeed) => void
 }
 
 interface QuestionDraft {
@@ -606,6 +606,58 @@ export function ReviewDetail({
   const audioMedia = media.filter((m) => m.kind === 'audio')
   const model3dMedia = media.filter((m) => m.kind === 'model3d')
   const otherMedia = media.filter((m) => !['image', 'video', 'audio', 'model3d'].includes(m.kind))
+
+  // ---- Community Hub sharing (game owners): every item gets a Share button ----
+  const isShareableKind = (m: { kind: string; filename: string }) =>
+    ['image', 'video', 'audio', 'markdown', 'code'].includes(m.kind) ||
+    (m.kind === 'model3d' && m.filename.toLowerCase().endsWith('.glb'))
+  const canShare = isOwner && Boolean(onShareToCommunity)
+  const shareables: ShareableMedia[] = [
+    ...[...media, ...attachments].filter(isShareableKind).map((m) => ({
+      id: m.id,
+      source: 'media' as const,
+      filename: m.filename,
+      kind: m.kind,
+      thumb_url: m.kind === 'image' || m.kind === 'video' ? m.thumb_url : '',
+    })),
+    ...redlines
+      .filter((rl) => rl.image_url)
+      .map((rl) => ({
+        id: rl.id,
+        source: 'redline' as const,
+        filename: `Redline · ${rl.media_filename}`,
+        kind: 'image',
+        thumb_url: rl.image_url,
+      })),
+  ]
+  const shareKeys = new Set(shareables.map((x) => `${x.source}:${x.id}`))
+  const shareToCommunity = (selected: string[], caption = '') => {
+    if (!onShareToCommunity) return
+    const usefulCaption = caption && !/^attached file$/i.test(caption.trim()) ? caption.trim() : ''
+    onShareToCommunity({ title: review.title, game: projectName, body: usefulCaption, reviewMedia: shareables, selected })
+  }
+  const ShareChip = ({ k, caption = '' }: { k: string; caption?: string }) =>
+    canShare && shareKeys.has(k) ? (
+      <span
+        role="button"
+        tabIndex={0}
+        className="share-chip"
+        title="Share to the Community Hub"
+        onClick={(e) => {
+          e.stopPropagation()
+          shareToCommunity([k], caption)
+        }}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault()
+            e.stopPropagation()
+            shareToCommunity([k], caption)
+          }
+        }}
+      >
+        <Users size={10} /> Share
+      </span>
+    ) : null
   const isDocReviewMode = media.length === 0 && docAttachments.length > 0
   const latestFb = officialFeedback[0]
 
@@ -678,22 +730,15 @@ export function ReviewDetail({
                 <Share2 size={12} /> Share
               </button>
             )}
-            {isOwner && onShareToCommunity && visualMedia.length > 0 && (
+            {canShare && shareables.length > 0 && (
               <button
                 className="btn sm"
                 onClick={() =>
-                  onShareToCommunity({
-                    title: review.title,
-                    game: projectName,
-                    reviewMedia: visualMedia.map((m) => ({
-                      id: m.id,
-                      filename: m.filename,
-                      kind: m.kind,
-                      thumb_url: m.thumb_url,
-                    })),
-                  })
+                  shareToCommunity(
+                    visualMedia.length > 0 ? visualMedia.map((m) => `media:${m.id}`) : [...shareKeys].slice(0, 1),
+                  )
                 }
-                title="Post this review's screens and videos to the Community Hub for everyone"
+                title="Post items from this review to the Community Hub for everyone"
               >
                 <Users size={12} /> Community
               </button>
@@ -862,6 +907,7 @@ export function ReviewDetail({
               <div className="panel-heading">
                 <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                   <FileText size={15} color="var(--blue)" />
+                  <ShareChip k={`media:${activeDocAtt.id}`} caption={activeDocAtt.caption} />
                   {docAttachments.length === 1 ? (
                     <span>{activeDocAtt.filename}</span>
                   ) : (
@@ -1132,6 +1178,7 @@ export function ReviewDetail({
                             <div className="media-caption">
                               <span>{m.caption || m.filename}</span>
                               <span style={{ display: 'flex', gap: 5, flex: 'none' }}>
+                                <ShareChip k={`media:${m.id}`} caption={m.caption} />
                                 {m.kind === 'video' && (
                                   <span className="pill blue"><Film size={10} /> Clip</span>
                                 )}
@@ -1150,8 +1197,9 @@ export function ReviewDetail({
                   {model3dMedia.length > 0 && (
                     <div style={{ padding: 13, display: 'flex', flexDirection: 'column', gap: 12 }}>
                       {model3dMedia.map((m) => (
+                        <div className="share-float" key={m.id}>
+                        <ShareChip k={`media:${m.id}`} caption={m.caption} />
                         <ModelViewerCard
-                          key={m.id}
                           media={m}
                           onCaptureRedline={(dataUrl, med) =>
                             setStudioState({
@@ -1168,6 +1216,7 @@ export function ReviewDetail({
                             })
                           }
                         />
+                        </div>
                       ))}
                     </div>
                   )}
@@ -1176,15 +1225,17 @@ export function ReviewDetail({
                   {audioMedia.length > 0 && (
                     <div style={{ padding: 13, display: 'flex', flexDirection: 'column', gap: 10 }}>
                       {audioMedia.map((a) => (
-                        <AudioPlayerCard
-                          key={a.id}
-                          reviewId={review.id}
-                          media={a}
-                          onSaved={(msg) => {
-                            onMutated(msg)
-                            load(true)
-                          }}
-                        />
+                        <div className="share-float" key={a.id}>
+                          <ShareChip k={`media:${a.id}`} caption={a.caption} />
+                          <AudioPlayerCard
+                            reviewId={review.id}
+                            media={a}
+                            onSaved={(msg) => {
+                              onMutated(msg)
+                              load(true)
+                            }}
+                          />
+                        </div>
                       ))}
                     </div>
                   )}
@@ -1198,7 +1249,10 @@ export function ReviewDetail({
                             <strong>{m.caption || m.filename}</strong>
                             <div className="muted mono" style={{ fontSize: 11 }}>{m.filename} · {m.kind}</div>
                           </div>
-                          <a className="btn sm" style={{ marginLeft: 'auto', textDecoration: 'none' }} href={m.url} download={m.filename}>
+                          <span style={{ marginLeft: 'auto' }}>
+                            <ShareChip k={`media:${m.id}`} caption={m.caption} />
+                          </span>
+                          <a className="btn sm" style={{ textDecoration: 'none' }} href={m.url} download={m.filename}>
                             <Download size={12} /> Download
                           </a>
                         </div>
@@ -1249,6 +1303,7 @@ export function ReviewDetail({
                           {canPreview && (
                             <span className="muted" style={{ fontSize: 11 }}>{isOpen ? 'Hide' : 'Preview'}</span>
                           )}
+                          <ShareChip k={`media:${att.id}`} caption={att.caption} />
                           <a
                             className="btn ghost sm"
                             href={att.url}
@@ -1333,7 +1388,8 @@ export function ReviewDetail({
                               ? 'Advisory'
                               : 'Waiting for agent'}
                         </span>
-                        <div style={{ display: 'flex', gap: 3 }}>
+                        <div style={{ display: 'flex', gap: 3, alignItems: 'center' }}>
+                          <ShareChip k={`redline:${rl.id}`} caption={rl.overall_comment} />
                           {isOwner && rl.advisory && !rl.forwarded_at && (
                             <button
                               className="btn primary sm"

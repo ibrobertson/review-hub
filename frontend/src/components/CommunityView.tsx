@@ -1,6 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import {
+  Box,
+  Code2,
   ExternalLink,
+  FileText,
+  Music,
   Film,
   Gamepad2,
   Image as ImageIcon,
@@ -17,13 +21,17 @@ import {
   X,
 } from 'lucide-react'
 import { api, formatBytes, formatRelativeTime } from '../api'
-import type { AuthState, CommunityFeed, CommunityPost, ShareableMedia } from '../types'
+import type { AuthState, CommunityFeed, CommunityPost, CommunitySeed, ShareableMedia } from '../types'
+import { MarkdownView } from './MarkdownView'
 
 const KIND_FILTERS: [string, string][] = [
   ['', 'Everything'],
   ['image', 'Screens'],
   ['video', 'Videos'],
   ['demo', 'Playable demos'],
+  ['audio', 'Audio'],
+  ['model', '3D'],
+  ['code', 'Code & docs'],
   ['link', 'Links'],
 ]
 
@@ -32,6 +40,48 @@ const errText = (ex: unknown, fallback: string) =>
 
 function coverOf(post: CommunityPost) {
   return post.files.find((f) => f.thumb_url) || null
+}
+
+function KindIcon({ kind, size = 30 }: { kind: string; size?: number }) {
+  if (kind === 'demo') return <Gamepad2 size={size} />
+  if (kind === 'audio') return <Music size={size} />
+  if (kind === 'model' || kind === 'model3d') return <Box size={size} />
+  if (kind === 'doc' || kind === 'markdown') return <FileText size={size} />
+  if (kind === 'code') return <Code2 size={size} />
+  if (kind === 'video') return <Film size={size} />
+  if (kind === 'link') return <Link2 size={size} />
+  return <ImageIcon size={size} />
+}
+
+/** Shows a shared markdown or code file (served as plain text). */
+function TextFile({ url, filename, markdown }: { url: string; filename: string; markdown: boolean }) {
+  const [text, setText] = useState<string | null>(null)
+  useEffect(() => {
+    fetch(url, { credentials: 'same-origin' })
+      .then((r) => (r.ok ? r.text() : Promise.reject(new Error(String(r.status)))))
+      .then((t) => setText(t.length > 200_000 ? `${t.slice(0, 200_000)}\n…(truncated, open the file for the rest)` : t))
+      .catch(() => setText('Could not load the file.'))
+  }, [url])
+  return (
+    <div className="community-textfile">
+      <div className="community-textfile-head">
+        {markdown ? <FileText size={13} /> : <Code2 size={13} />}
+        <span>{filename}</span>
+        <a className="btn ghost sm" href={url} target="_blank" rel="noopener noreferrer" style={{ marginLeft: 'auto' }}>
+          <ExternalLink size={12} /> Raw
+        </a>
+      </div>
+      {text === null ? (
+        <p className="muted" style={{ padding: 12, margin: 0 }}>Loading…</p>
+      ) : markdown ? (
+        <div style={{ padding: '4px 14px' }}>
+          <MarkdownView text={text} />
+        </div>
+      ) : (
+        <pre className="code-block" style={{ margin: 0, borderRadius: 0 }}>{text}</pre>
+      )}
+    </div>
+  )
 }
 
 export function CommunityView({
@@ -83,8 +133,8 @@ export function CommunityView({
           <div className="eyebrow">EVERYONE / COMMUNITY</div>
           <h1>Community Hub</h1>
           <p className="subtitle">
-            The latest screens, videos and playable demos from everyone on the hub, in one place. Share yours so
-            nobody has to go looking.
+            The latest screens, clips, audio, 3D models, code and playable demos from everyone on the hub, in one
+            place. Every item in your reviews has a Share button that posts it here.
           </p>
         </div>
         <button className="btn primary" onClick={onCompose}>
@@ -139,10 +189,13 @@ export function CommunityView({
                     <img src={cover.thumb_url} alt="" loading="lazy" />
                   ) : hasDemo ? (
                     <Gamepad2 size={34} />
-                  ) : p.link_url ? (
-                    <Link2 size={30} />
+                  ) : p.files[0] ? (
+                    <div className="community-cover-file">
+                      <KindIcon kind={p.files[0].kind} />
+                      <span>{p.files[0].filename}</span>
+                    </div>
                   ) : (
-                    <ImageIcon size={30} />
+                    <KindIcon kind="link" />
                   )}
                   <div className="community-badges">
                     {p.kinds.includes('demo') && (
@@ -155,6 +208,9 @@ export function CommunityView({
                         <Film size={10} /> Video
                       </span>
                     )}
+                    {p.kinds.includes('audio') && <span className="pill">Audio</span>}
+                    {p.kinds.includes('model') && <span className="pill">3D</span>}
+                    {(p.kinds.includes('code') || p.kinds.includes('doc')) && <span className="pill">Code / doc</span>}
                     {p.files.length > 1 && <span className="pill">{p.files.length} files</span>}
                   </div>
                 </div>
@@ -403,6 +459,23 @@ function PostViewer({
                     <DemoPlayer key={f.id} url={f.demo_url} filename={f.filename} />
                   ) : f.kind === 'video' ? (
                     <video key={f.id} src={f.url} controls preload="metadata" poster={f.thumb_url || undefined} />
+                  ) : f.kind === 'audio' ? (
+                    <div key={f.id} className="community-audio">
+                      <Music size={14} /> <span>{f.filename}</span>
+                      <audio src={f.url} controls preload="metadata" />
+                    </div>
+                  ) : f.kind === 'model' ? (
+                    <model-viewer
+                      key={f.id}
+                      src={f.url}
+                      alt={f.filename}
+                      camera-controls
+                      auto-rotate
+                      shadow-intensity="0.8"
+                      style={{ width: '100%', height: '420px', background: '#16181b', borderRadius: '6px' }}
+                    />
+                  ) : f.kind === 'doc' || f.kind === 'code' ? (
+                    <TextFile key={f.id} url={f.url} filename={f.filename} markdown={f.kind === 'doc'} />
                   ) : (
                     <a key={f.id} href={f.url} target="_blank" rel="noopener noreferrer" title="Open full size">
                       <img src={f.url} alt={f.filename} loading="lazy" />
@@ -464,6 +537,8 @@ function PostViewer({
   )
 }
 
+const keyOf = (m: ShareableMedia) => `${m.source}:${m.id}`
+
 export function CommunityComposer({
   open,
   myGames,
@@ -473,7 +548,7 @@ export function CommunityComposer({
 }: {
   open: boolean
   myGames: string[]
-  seed?: { title?: string; game?: string; reviewMedia?: ShareableMedia[] }
+  seed?: CommunitySeed
   onClose: () => void
   onPosted: (post: CommunityPost) => void
 }) {
@@ -482,7 +557,7 @@ export function CommunityComposer({
   const [body, setBody] = useState('')
   const [link, setLink] = useState('')
   const [files, setFiles] = useState<File[]>([])
-  const [picked, setPicked] = useState<number[]>([])
+  const [picked, setPicked] = useState<string[]>([])
   const [progress, setProgress] = useState<number | null>(null)
   const [err, setErr] = useState('')
 
@@ -490,10 +565,10 @@ export function CommunityComposer({
     if (!open) return
     setTitle(seed?.title || '')
     setGame(seed?.game || '')
-    setBody('')
+    setBody(seed?.body || '')
     setLink('')
     setFiles([])
-    setPicked((seed?.reviewMedia || []).map((m) => m.id))
+    setPicked(seed?.selected || (seed?.reviewMedia || []).map((m) => keyOf(m)))
     setProgress(null)
     setErr('')
   }, [open, seed])
@@ -505,12 +580,21 @@ export function CommunityComposer({
     setErr('')
     if (!title.trim()) return setErr('Give it a title.')
     if (files.length === 0 && picked.length === 0 && !link.trim()) {
-      return setErr('Add a screenshot, video, demo zip or link.')
+      return setErr('Add a file, a demo zip or a link, or pick something from the review.')
     }
     setProgress(0)
     try {
+      const idsOf = (source: string) =>
+        picked.filter((k) => k.startsWith(`${source}:`)).map((k) => Number(k.split(':')[1]))
       const r = await api.createCommunityPost(
-        { title, body, game, link_url: link, review_media_ids: picked },
+        {
+          title,
+          body,
+          game,
+          link_url: link,
+          review_media_ids: idsOf('media'),
+          review_redline_ids: idsOf('redline'),
+        },
         files,
         setProgress,
       )
@@ -560,20 +644,30 @@ export function CommunityComposer({
 
           {seed?.reviewMedia && seed.reviewMedia.length > 0 && (
             <div>
-              <div className="eyebrow" style={{ marginBottom: 6 }}>From this review</div>
+              <div className="eyebrow" style={{ marginBottom: 6 }}>
+                From this review ({picked.length} selected, click to add or remove)
+              </div>
               <div className="community-pick">
                 {seed.reviewMedia.map((m) => {
-                  const on = picked.includes(m.id)
+                  const k = keyOf(m)
+                  const on = picked.includes(k)
                   return (
                     <button
                       type="button"
-                      key={m.id}
+                      key={k}
                       className={`community-pick-item ${on ? 'on' : ''}`}
-                      onClick={() => setPicked((p) => (on ? p.filter((x) => x !== m.id) : [...p, m.id]))}
+                      onClick={() => setPicked((p) => (on ? p.filter((x) => x !== k) : [...p, k]))}
                       title={m.filename}
                     >
-                      {m.thumb_url ? <img src={m.thumb_url} alt="" /> : <Film size={18} />}
-                      <span>{on ? '✓' : ''}</span>
+                      {m.thumb_url ? (
+                        <img src={m.thumb_url} alt="" />
+                      ) : (
+                        <span className="community-pick-file">
+                          <KindIcon kind={m.kind} size={16} />
+                          <small>{m.filename}</small>
+                        </span>
+                      )}
+                      <span className="community-pick-check">{on ? '✓' : ''}</span>
                     </button>
                   )
                 })}
@@ -586,12 +680,12 @@ export function CommunityComposer({
             <span>
               {files.length
                 ? files.map((f) => `${f.name} (${formatBytes(f.size)})`).join(', ')
-                : 'Add screenshots (png, jpg, gif, webp), videos (mp4, webm, mov) or a playable web demo (.zip)'}
+                : 'Add images, videos, audio, .glb models, markdown or code files, or a playable web demo (.zip)'}
             </span>
             <input
               type="file"
               multiple
-              accept="image/png,image/jpeg,image/gif,image/webp,video/mp4,video/webm,video/quicktime,.m4v,.zip,application/zip"
+              accept="image/png,image/jpeg,image/gif,image/webp,video/mp4,video/webm,video/quicktime,.m4v,.zip,application/zip,.wav,.mp3,.ogg,.flac,.m4a,.glb,.md,.markdown,.py,.gd,.gdshader,.json,.yaml,.yml,.toml,.ts,.tsx,.js,.jsx,.css,.html,.sh,.ps1,.txt,.cfg,.ini,.tres,.tscn"
               onChange={(e) => setFiles(Array.from(e.target.files || []))}
               style={{ display: 'none' }}
             />

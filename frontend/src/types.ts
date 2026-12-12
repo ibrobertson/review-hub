@@ -428,7 +428,7 @@ export interface BackupOverview {
 
 export interface CommunityFile {
   id: number
-  kind: 'image' | 'video' | 'demo'
+  kind: 'image' | 'video' | 'demo' | 'audio' | 'model' | 'doc' | 'code'
   filename: string
   width: number
   height: number
@@ -474,10 +474,20 @@ export interface CommunityFeed {
   max_file_mb: number
 }
 
-/** Review media a game owner can post to the Community Hub. */
+/** A review item (media, attachment or drawn redline) a game owner can post to the Community Hub. */
 export interface ShareableMedia {
   id: number
+  source: 'media' | 'redline'
   filename: string
   kind: string
   thumb_url: string
+}
+
+export interface CommunitySeed {
+  title?: string
+  game?: string
+  body?: string
+  reviewMedia?: ShareableMedia[]
+  /** Keys (`media:<id>` / `redline:<id>`) ticked when the composer opens; default all. */
+  selected?: string[]
 }

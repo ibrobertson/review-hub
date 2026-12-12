@@ -1,5 +1,6 @@
-"""Community Hub (v1.6.0): a shared feed where every signed-in member posts their latest
-screenshots, videos and playable web demos, so nobody has to go looking for them.
+"""Community Hub (v1.6.0, widened in v1.7.0): a shared feed where every signed-in member posts their
+latest screenshots, videos, audio, 3D models, docs, code and playable web demos, so nobody has to go
+looking for them. Game owners share any item of their reviews (media, attachments, redlines) in one click.
 
 - Visible to every signed-in account (site admin and friends). Not to share-link guests.
 - Anyone signed in can post; agent API keys post on behalf of the account that owns the key.
@@ -32,7 +33,7 @@ from pydantic import BaseModel
 
 from auth import Actor, owns_project, require_authenticated, resolve_actor
 from db import DATA_DIR, DEFAULT_QUOTA_MB, MAX_FILE_BYTES, MAX_FILE_MB, get_conn, utc_now
-from media_utils import inspect_media
+from media_utils import AUDIO_EXTS, CODE_EXTS, MARKDOWN_EXTS, inspect_media
 
 router = APIRouter()
 
@@ -40,6 +41,29 @@ COMMUNITY_DIR = DATA_DIR / "community"
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".webp"}
 VIDEO_EXTS = {".mp4", ".webm", ".mov", ".m4v"}
 DEMO_EXTS = {".zip"}
+MODEL_EXTS = {".glb"}
+DOC_EXTS = set(MARKDOWN_EXTS)
+TEXT_KINDS = ("doc", "code")
+# Review media kind -> community kind
+REVIEW_KIND_MAP = {"image": "image", "video": "video", "audio": "audio", "model3d": "model", "markdown": "doc", "code": "code"}
+
+
+def kind_for_ext(ext: str) -> str | None:
+    if ext in IMAGE_EXTS:
+        return "image"
+    if ext in VIDEO_EXTS:
+        return "video"
+    if ext in AUDIO_EXTS:
+        return "audio"
+    if ext in MODEL_EXTS:
+        return "model"
+    if ext in DOC_EXTS:
+        return "doc"
+    if ext in CODE_EXTS:
+        return "code"
+    if ext in DEMO_EXTS:
+        return "demo"
+    return None
 DEMO_MAX_FILES = 5000
 DEMO_MAX_UNPACKED = int(os.environ.get("REVIEW_HUB_DEMO_MAX_MB", "1024")) * 1024 * 1024
 MAX_FILES_PER_POST = 12
@@ -298,9 +322,11 @@ def list_posts(request: Request, kind: str = "", author: str = "", before: str =
         if author:
             where.append("u.username = ?")
             params.append(author.strip().lower())
-        if kind in ("image", "video", "demo"):
+        if kind in ("image", "video", "demo", "audio", "model"):
             where.append("EXISTS (SELECT 1 FROM community_files f WHERE f.post_id = p.id AND f.kind = ?)")
             params.append(kind)
+        elif kind == "code":
+            where.append("EXISTS (SELECT 1 FROM community_files f WHERE f.post_id = p.id AND f.kind IN ('doc', 'code'))")
         elif kind == "link":
             where.append("p.link_url != ''")
         sql = POST_SELECT + (" WHERE " + " AND ".join(where) if where else "") + " ORDER BY p.created_at DESC, p.id DESC LIMIT ?"
@@ -340,18 +366,21 @@ async def create_post(
     body = str(meta.get("body") or "").strip()[:5000]
     game = str(meta.get("game") or "").strip()[:120]
     link_url = _clean_link(str(meta.get("link_url") or ""))
-    review_media_ids = [int(x) for x in (meta.get("review_media_ids") or [])]
+    try:
+        review_media_ids = [int(x) for x in (meta.get("review_media_ids") or [])]
+        review_redline_ids = [int(x) for x in (meta.get("review_redline_ids") or [])]
+    except (TypeError, ValueError) as exc:
+        raise HTTPException(400, "review_media_ids and review_redline_ids must be lists of ids") from exc
     uploads = [f for f in files if f.filename]
-    if not uploads and not review_media_ids and not link_url:
-        raise HTTPException(400, "Add at least one screenshot, video, demo or link.")
-    if len(uploads) + len(review_media_ids) > MAX_FILES_PER_POST:
+    if not uploads and not review_media_ids and not review_redline_ids and not link_url:
+        raise HTTPException(400, "Add at least one file, demo or link.")
+    if len(uploads) + len(review_media_ids) + len(review_redline_ids) > MAX_FILES_PER_POST:
         raise HTTPException(400, f"At most {MAX_FILES_PER_POST} files per post.")
     for up in uploads:
-        ext = Path(up.filename or "").suffix.lower()
-        if ext not in IMAGE_EXTS | VIDEO_EXTS | DEMO_EXTS:
+        if kind_for_ext(Path(up.filename or "").suffix.lower()) is None:
             raise HTTPException(
                 400,
-                f"'{up.filename}' isn't supported. Post screenshots (png, jpg, gif, webp), videos (mp4, webm, mov) "
+                f"'{up.filename}' isn't supported. Post images, videos, audio, .glb models, markdown or code files, "
                 "or a playable web demo (.zip).",
             )
 
@@ -371,9 +400,24 @@ async def create_post(
                 raise HTTPException(404, f"Review media {mid} not found")
             if not owns_project(actor, m["project_slug"]):
                 raise HTTPException(403, "You can only post media from reviews of your own games.")
-            if m["kind"] not in ("image", "video"):
-                raise HTTPException(400, f"'{m['filename']}' isn't a screenshot or video.")
-            review_media.append(m)
+            ckind = REVIEW_KIND_MAP.get(m["kind"])
+            if m["kind"] == "model3d" and Path(m["filename"]).suffix.lower() not in MODEL_EXTS:
+                ckind = None  # .gltf needs its side files; only self-contained .glb is shared
+            if ckind is None:
+                raise HTTPException(400, f"'{m['filename']}' can't be shared to the Community Hub.")
+            review_media.append({"kind": ckind, "filename": m["filename"], "rel_path": m["rel_path"]})
+        for rid in review_redline_ids:
+            rl = conn.execute(
+                "SELECT rl.*, r.project_slug FROM redlines rl JOIN reviews r ON r.id = rl.review_id WHERE rl.id = ?", (rid,)
+            ).fetchone()
+            if not rl:
+                raise HTTPException(404, f"Redline {rid} not found")
+            if not owns_project(actor, rl["project_slug"]):
+                raise HTTPException(403, "You can only post media from reviews of your own games.")
+            if not rl["rendered_path"]:
+                raise HTTPException(400, "Only drawn redlines (images) can be shared.")
+            stem = Path(rl["media_filename"] or "image").stem
+            review_media.append({"kind": "image", "filename": f"redline-{rid}-{stem}.png", "rel_path": rl["rendered_path"]})
         via_agent = actor.api_key_name if actor.kind == "agent" else ""
 
     post_id = f"cp-{utc_now()[:10].replace('-', '')}-{secrets.token_hex(4)}"
@@ -413,7 +457,7 @@ async def create_post(
                             413, f"This would go over your Community Hub space ({quota // (1024 * 1024)} MB). Delete older posts first."
                         )
                     fh.write(chunk)
-            kind = "image" if ext in IMAGE_EXTS else "video" if ext in VIDEO_EXTS else "demo"
+            kind = kind_for_ext(ext) or "file"
             rec: dict[str, Any] = {"kind": kind, "filename": up.filename, "path": dest, "sort": sort}
             if kind == "demo":
                 demo_dir = post_dir / f"demo-{sort:02d}"
@@ -554,7 +598,13 @@ def file_content(file_id: int, request: Request) -> FileResponse:
     path = DATA_DIR / f["rel_path"]
     if not path.is_file():
         raise HTTPException(404, "File missing on disk")
-    mime, _ = mimetypes.guess_type(str(path))
+    if f["kind"] in TEXT_KINDS:
+        # Never serve uploaded HTML/JS/SVG as active content on the hub's origin.
+        mime = "text/plain; charset=utf-8"
+    elif f["kind"] == "model":
+        mime = "model/gltf-binary"
+    else:
+        mime, _ = mimetypes.guess_type(str(path))
     return FileResponse(path, media_type=mime or "application/octet-stream", filename=f["filename"],
                         content_disposition_type="inline")
 
