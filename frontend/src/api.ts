@@ -1,4 +1,6 @@
 import type {
+  NotificationItem,
+  NotificationPrefs,
   ReplyItem,
   ReplyTargetType,
   AdminProjectRecord,
@@ -267,6 +269,13 @@ export const api = {
       `/api/reviews/${encodeURIComponent(reviewId)}/feedback`,
       { method: 'POST', body: JSON.stringify(payload) },
     ),
+  listNotifications: () =>
+    req<{ notifications: NotificationItem[]; unread: number; enabled: boolean }>('/api/notifications'),
+  markNotificationsRead: (payload: { ids?: number[]; all?: boolean }) =>
+    req<{ ok: boolean; unread: number }>('/api/notifications/read', { method: 'POST', body: JSON.stringify(payload) }),
+  getNotificationPrefs: () => req<NotificationPrefs>('/api/notifications/prefs'),
+  saveNotificationPrefs: (change: { enabled?: boolean; kinds?: Record<string, boolean> }) =>
+    req<NotificationPrefs>('/api/notifications/prefs', { method: 'PUT', body: JSON.stringify(change) }),
   createReply: (payload: { target_type: ReplyTargetType; target_id: string; body: string; author_name?: string }) =>
     req<{ reply: ReplyItem }>('/api/replies', { method: 'POST', body: JSON.stringify(payload) }),
   deleteReply: (replyId: number) => req<{ deleted: number }>(`/api/replies/${replyId}`, { method: 'DELETE' }),

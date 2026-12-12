@@ -57,6 +57,7 @@ import { AdminView } from './components/AdminView'
 import { PasswordModal } from './components/PasswordModal'
 import { DevicesModal } from './components/DevicesModal'
 import { ReplyThread } from './components/ReplyThread'
+import { NotificationBell } from './components/NotificationBell'
 
 type ViewId = 'needs' | 'reviews' | 'board' | 'tickets' | 'admin' | 'community'
 type SortId = 'newest' | 'attention' | 'updated' | 'work_order' | 'redlines'
@@ -321,6 +322,7 @@ export default function App() {
   const [passwordOpen, setPasswordOpen] = useState(false)
   const [passwordLater, setPasswordLater] = useState(false)
   const [devicesOpen, setDevicesOpen] = useState(false)
+  const [notifRefreshKey, setNotifRefreshKey] = useState(0)
   const [communityRefreshKey, setCommunityRefreshKey] = useState(0)
   const [composer, setComposer] = useState<{
     open: boolean
@@ -518,6 +520,10 @@ export default function App() {
         }
         if (msg.type === 'community_updated') {
           setCommunityRefreshKey((n) => n + 1)
+          return
+        }
+        if (msg.type === 'notification') {
+          setNotifRefreshKey((n) => n + 1)
           return
         }
         if (msg.type) {
@@ -1052,6 +1058,20 @@ export default function App() {
           </div>
 
           <div className="top-actions">
+            {auth.user && (auth.kind === 'owner' || auth.kind === 'friend') && (
+              <NotificationBell
+                refreshKey={notifRefreshKey}
+                onOpen={(n) => {
+                  if (n.project_slug && projectSlug !== 'all' && projectSlug !== n.project_slug) setProjectSlug(n.project_slug)
+                  if (n.review_id) {
+                    openReview(n.review_id)
+                  } else {
+                    setSelectedReviewId(null)
+                    setView('tickets')
+                  }
+                }}
+              />
+            )}
             {isActiveProjectOwner && (
               <button
                 className="search-trigger"

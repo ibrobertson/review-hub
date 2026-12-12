@@ -27,6 +27,7 @@ from auth import (
     resolve_actor,
 )
 from db import get_conn, utc_now
+import notifications
 
 router = APIRouter()
 
@@ -253,6 +254,7 @@ def create_reply(body: ReplyIn, request: Request) -> dict[str, Any]:
         )
         row = conn.execute("SELECT * FROM replies WHERE id = ?", (cur.lastrowid,)).fetchone()
         owner_uid = _owner_id(conn, target["project_slug"])
+        notified = _notify_reply(conn, actor, target, row, mentions, owner_uid)
     reply = serialize_reply(row)
     _broadcast(
         "reply_added",
@@ -267,7 +269,55 @@ def create_reply(body: ReplyIn, request: Request) -> dict[str, Any]:
         },
         owner_uid,
     )
+    notifications.push(notified)
     return {"reply": reply}
+
+
+def _notify_reply(
+    conn: sqlite3.Connection,
+    actor: Actor,
+    target: dict[str, Any],
+    row: sqlite3.Row,
+    mentions: list[str],
+    owner_uid: int | None,
+) -> set[int]:
+    """Mentioned people get a mention; the item's author, earlier repliers and the owner get a reply."""
+    people = mentionable_users(conn, target)
+    mentioned = {people[m]["id"] for m in mentions if m in people}
+    earlier = {
+        r["author_user_id"]
+        for r in conn.execute(
+            "SELECT DISTINCT author_user_id FROM replies WHERE target_type = ? AND target_id = ? AND id != ?",
+            (target["type"], target["id"], row["id"]),
+        )
+        if r["author_user_id"]
+    }
+    # Only people who can still see the item hear about it (grants can be removed).
+    visible = {u["id"] for u in people.values()}
+    participants = ({target["author_user_id"], owner_uid} | earlier) & visible
+    # An agent's reply is written with its owner's account: the owner still wants to hear about it.
+    actor_uid = None if actor.kind == "agent" else actor.user_id
+    what = {"feedback": "feedback", "redline": "redline", "ticket": "idea"}[target["type"]]
+    common: dict[str, Any] = dict(
+        body=notifications.preview(row["body"]),
+        actor_user_id=actor_uid,
+        actor_name=row["author_name"],
+        project_slug=target["project_slug"],
+        review_id=target["review_id"],
+        target_type=target["type"],
+        target_id=target["id"],
+    )
+    sent = notifications.notify(
+        conn, mentioned, "mention", title=f"{row['author_name']} mentioned you on “{target['title']}”", **common
+    )
+    sent |= notifications.notify(
+        conn,
+        participants - mentioned,
+        "reply",
+        title=f"{row['author_name']} replied on the {what} on “{target['title']}”",
+        **common,
+    )
+    return sent
 
 
 @router.delete("/api/replies/{reply_id}")
@@ -314,6 +364,20 @@ def forward_reply(reply_id: int, request: Request) -> dict[str, Any]:
         )
         row = conn.execute("SELECT * FROM replies WHERE id = ?", (reply_id,)).fetchone()
         owner_uid = _owner_id(conn, row["project_slug"])
+        notified = notifications.notify(
+            conn,
+            [row["author_user_id"]],
+            "sent_to_agent",
+            title="Your reply was sent to the creator's agents",
+            body=notifications.preview(row["body"]),
+            actor_user_id=actor.user_id,
+            actor_name=actor.display_name or "",
+            project_slug=row["project_slug"],
+            review_id=row["review_id"],
+            target_type=row["target_type"],
+            target_id=row["target_id"],
+        )
+    notifications.push(notified)
     _broadcast(
         "reply_forwarded",
         {"project_slug": row["project_slug"], "review_id": row["review_id"], "reply_id": reply_id},

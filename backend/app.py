@@ -72,6 +72,7 @@ from db import (
 )
 import community
 import replies
+import notifications
 from backup import backup_dir, backup_overview, nightly_loop, run_backup
 from security import password_needs_rehash, password_problem, require_good_password, require_protected_channel
 from media_utils import classify_kind, composite_redline, inspect_media, save_data_url_image
@@ -198,6 +199,20 @@ def broadcast_to_members(msg: dict[str, Any]) -> None:
 
 
 community.set_broadcaster(broadcast_to_members)
+
+
+def push_notification_ping(uids: set[int]) -> None:
+    """Tell these users' open browsers to refresh their notification bell."""
+    msg = {"type": "notification", "at": utc_now()}
+    for kind, uid, _scoped, _acc, q in list(_event_queues):
+        if kind in ("owner", "friend") and uid in uids:
+            try:
+                q.put_nowait(msg)
+            except asyncio.QueueFull:
+                pass
+
+
+notifications.set_pusher(push_notification_ping)
 replies.set_broadcaster(lambda event_type, payload, owner_uid: broadcast_event(event_type, payload, owner_user_id=owner_uid))
 
 
@@ -2427,6 +2442,42 @@ def list_reviews(
         return {"reviews": items, "total": len(items)}
 
 
+def _notify_new_review(conn: sqlite3.Connection, actor: Actor, review: sqlite3.Row, proj_name: str) -> set[int]:
+    """New round for people who gave feedback on an earlier round of the thread; new review for the rest.
+
+    The game's owner hears about reviews their agents post, not ones they post themselves.
+    """
+    audience = notifications.review_audience(conn, review)
+    owner_uid = _project_owner_id(conn, review["project_slug"])
+    by_agent = actor.kind == "agent"
+    if not by_agent and owner_uid:
+        audience.discard(owner_uid)
+    earlier: set[int] = set()
+    if review["thread_key"]:
+        rows = conn.execute(
+            """SELECT author_user_id AS uid FROM feedback_entries WHERE review_id IN
+                   (SELECT id FROM reviews WHERE project_slug = ? AND thread_key = ? AND id != ?)
+               UNION SELECT author_user_id FROM redlines WHERE review_id IN
+                   (SELECT id FROM reviews WHERE project_slug = ? AND thread_key = ? AND id != ?)
+               UNION SELECT author_user_id FROM replies WHERE review_id IN
+                   (SELECT id FROM reviews WHERE project_slug = ? AND thread_key = ? AND id != ?)""",
+            (review["project_slug"], review["thread_key"], review["id"]) * 3,
+        ).fetchall()
+        earlier = {r["uid"] for r in rows if r["uid"]} & audience
+    label = f"{review['title']}" + (f" ({review['round_label']})" if review["round_label"] else "")
+    common = dict(
+        actor_user_id=None if by_agent else actor.user_id,
+        actor_name=review["agent"] or (actor.display_name or ""),
+        project_slug=review["project_slug"],
+        review_id=review["id"],
+    )
+    sent = notifications.notify(conn, earlier, "new_round", title=f"New round: {label}", body=proj_name, **common)
+    sent |= notifications.notify(
+        conn, audience - earlier, "new_review", title=f"New review: {label}", body=proj_name, **common
+    )
+    return sent
+
+
 @app.post("/api/reviews")
 async def create_review(
     request: Request,
@@ -2577,6 +2628,7 @@ async def create_review(
 
             row = conn.execute("SELECT * FROM reviews WHERE id = ?", (review_id,)).fetchone()
             summary = serialize_review_summary(conn, row)
+            notified = _notify_new_review(conn, actor, row, proj_name)
     except Exception:
         if review_dir and review_dir.exists():
             shutil.rmtree(review_dir, ignore_errors=True)
@@ -2587,6 +2639,7 @@ async def create_review(
         {"project_slug": proj_slug, "review_id": review_id, "title": title},
         owner_user_id=proj_owner_uid,
     )
+    notifications.push(notified)
     return {"review": summary, "url": f"/?project={proj_slug}&review={review_id}"}
 
 
@@ -2778,7 +2831,21 @@ def submit_feedback(review_id: str, body: FeedbackIn, request: Request) -> dict[
                 conn.execute("UPDATE feedback_entries SET forwarded_at = ? WHERE id = ?", (now, fb_id))
             fb_row = conn.execute("SELECT * FROM feedback_entries WHERE id = ?", (fb_id,)).fetchone()
             new_status = row["status"]
+            notified = notifications.notify(
+                conn,
+                [owner_uid],
+                "friend_activity",
+                title=f"{author_name} left feedback on “{row['title']}”",
+                body=notifications.preview(body.general_comment or "; ".join(a.get("comment") or a.get("answer") or "" for a in answers_dicts)),
+                actor_user_id=actor.user_id,
+                actor_name=author_name,
+                project_slug=row["project_slug"],
+                review_id=review_id,
+                target_type="feedback",
+                target_id=str(fb_id),
+            )
         else:
+            notified = set()
             has_pow_wow = any(a.get("pow_wow") for a in answers_dicts)
             decision = body.decision
             if has_pow_wow and decision == "answered":
@@ -2823,6 +2890,7 @@ def submit_feedback(review_id: str, body: FeedbackIn, request: Request) -> dict[
         {"project_slug": row["project_slug"], "review_id": review_id, "decision": fb_row["decision"], "advisory": is_advisory},
         owner_user_id=owner_uid,
     )
+    notifications.push(notified)
     return {"feedback": serialize_feedback(fb_row), "review_status": new_status}
 
 
@@ -2846,11 +2914,25 @@ def forward_feedback_to_agent(review_id: str, feedback_id: int, request: Request
         )
         updated = conn.execute("SELECT * FROM feedback_entries WHERE id = ?", (feedback_id,)).fetchone()
         owner_uid = _project_owner_id(conn, rev["project_slug"])
+        notified = notifications.notify(
+            conn,
+            [fb["author_user_id"]],
+            "sent_to_agent",
+            title="Your feedback was sent to the creator's agents",
+            body=notifications.preview(fb["general_comment"]),
+            actor_user_id=actor.user_id,
+            actor_name=actor.display_name or "",
+            project_slug=rev["project_slug"],
+            review_id=review_id,
+            target_type="feedback",
+            target_id=str(feedback_id),
+        )
     broadcast_event(
         "feedback_submitted",
         {"project_slug": rev["project_slug"], "review_id": review_id, "decision": updated["decision"]},
         owner_user_id=owner_uid,
     )
+    notifications.push(notified)
     return {"feedback": serialize_feedback(updated)}
 
 
@@ -2945,12 +3027,30 @@ def create_redline(review_id: str, body: RedlineIn, request: Request) -> dict[st
 
         rl_row = conn.execute("SELECT * FROM redlines WHERE id = ?", (rl_id,)).fetchone()
         owner_uid = _project_owner_id(conn, row["project_slug"])
+        notified = (
+            notifications.notify(
+                conn,
+                [owner_uid],
+                "friend_activity",
+                title=f"{author_name} drew a redline on “{row['title']}”",
+                body=notifications.preview(body.overall_comment or media_filename),
+                actor_user_id=actor.user_id,
+                actor_name=author_name,
+                project_slug=row["project_slug"],
+                review_id=review_id,
+                target_type="redline",
+                target_id=str(rl_id),
+            )
+            if is_advisory
+            else set()
+        )
 
     broadcast_event(
         "redline_created",
         {"project_slug": row["project_slug"], "review_id": review_id, "redline_id": rl_id, "advisory": is_advisory},
         owner_user_id=owner_uid,
     )
+    notifications.push(notified)
     return {"redline": serialize_redline(rl_row)}
 
 
@@ -2974,11 +3074,25 @@ def forward_redline_to_agent(review_id: str, redline_id: int, request: Request) 
         )
         updated = conn.execute("SELECT * FROM redlines WHERE id = ?", (redline_id,)).fetchone()
         owner_uid = _project_owner_id(conn, rev["project_slug"])
+        notified = notifications.notify(
+            conn,
+            [rl["author_user_id"]],
+            "sent_to_agent",
+            title="Your redline was sent to the creator's agents",
+            body=notifications.preview(rl["overall_comment"] or rl["media_filename"]),
+            actor_user_id=actor.user_id,
+            actor_name=actor.display_name or "",
+            project_slug=rev["project_slug"],
+            review_id=review_id,
+            target_type="redline",
+            target_id=str(redline_id),
+        )
     broadcast_event(
         "redline_updated",
         {"project_slug": rev["project_slug"], "review_id": review_id, "redline_id": redline_id},
         owner_user_id=owner_uid,
     )
+    notifications.push(notified)
     return {"redline": serialize_redline(updated)}
 
 
@@ -3543,11 +3657,29 @@ def create_ticket(body: TicketCreate, request: Request) -> dict[str, Any]:
             conn.execute("UPDATE tickets SET forwarded_at = ? WHERE id = ?", (now, tid))
         row = conn.execute("SELECT * FROM tickets WHERE id = ?", (tid,)).fetchone()
         owner_uid = existing_proj["owner_user_id"]
+        notified = (
+            notifications.notify(
+                conn,
+                [owner_uid],
+                "friend_activity",
+                title=f"{author_name} suggested an idea: “{body.title.strip()}”",
+                body=notifications.preview(body.details),
+                actor_user_id=actor.user_id,
+                actor_name=author_name,
+                project_slug=slug,
+                review_id=body.review_id,
+                target_type="ticket",
+                target_id=tid,
+            )
+            if is_advisory
+            else set()
+        )
     broadcast_event(
         "ticket_created",
         {"project_slug": slug, "ticket_id": tid, "advisory": is_advisory},
         owner_user_id=owner_uid,
     )
+    notifications.push(notified)
     return {"ticket": serialize_ticket(row)}
 
 
@@ -3568,11 +3700,25 @@ def forward_ticket_to_agent(ticket_id: str, request: Request) -> dict[str, Any]:
         )
         updated = conn.execute("SELECT * FROM tickets WHERE id = ?", (ticket_id,)).fetchone()
         owner_uid = _project_owner_id(conn, row["project_slug"])
+        notified = notifications.notify(
+            conn,
+            [row["author_user_id"]],
+            "sent_to_agent",
+            title=f"Your idea “{row['title']}” was sent to the creator's agents",
+            body=notifications.preview(row["details"]),
+            actor_user_id=actor.user_id,
+            actor_name=actor.display_name or "",
+            project_slug=row["project_slug"],
+            review_id=row["review_id"] or "",
+            target_type="ticket",
+            target_id=ticket_id,
+        )
     broadcast_event(
         "ticket_updated",
         {"project_slug": row["project_slug"], "ticket_id": ticket_id},
         owner_user_id=owner_uid,
     )
+    notifications.push(notified)
     return {"ticket": serialize_ticket(updated)}
 
 
@@ -3844,6 +3990,7 @@ def ack_inbox(body: InboxAckIn, request: Request) -> dict[str, Any]:
 
 app.include_router(community.router)
 app.include_router(replies.router)
+app.include_router(notifications.router)
 
 
 # ---- Serve built React SPA ----

@@ -521,3 +521,22 @@ export interface CommunitySeed {
   /** Keys (`media:<id>` / `redline:<id>`) ticked when the composer opens; default all. */
   selected?: string[]
 }
+
+export interface NotificationItem {
+  id: number
+  kind: 'mention' | 'reply' | 'new_review' | 'new_round' | 'friend_activity' | 'sent_to_agent'
+  title: string
+  body: string
+  actor_name: string
+  project_slug: string
+  review_id: string
+  target_type: string
+  target_id: string
+  created_at: string
+  read: boolean
+}
+
+export interface NotificationPrefs {
+  enabled: boolean
+  kinds: { key: string; label: string; description: string; on: boolean }[]
+}
