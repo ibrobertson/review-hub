@@ -64,11 +64,12 @@ from db import (
     project_storage_bytes,
     utc_now,
 )
+import community
 from backup import backup_dir, backup_overview, nightly_loop, run_backup
 from security import password_needs_rehash, password_problem, require_good_password, require_protected_channel
 from media_utils import classify_kind, composite_redline, inspect_media, save_data_url_image
 
-VERSION = os.environ.get("REVIEW_HUB_VERSION", "1.5.0")
+VERSION = os.environ.get("REVIEW_HUB_VERSION", "1.6.0")
 STATIC_DIR = Path(os.environ.get("REVIEW_HUB_STATIC", Path(__file__).resolve().parent.parent / "frontend" / "dist"))
 
 app = FastAPI(title="Review Hub", version=VERSION)
@@ -117,6 +118,20 @@ def broadcast_event(
                 q.put_nowait(blind)
         except asyncio.QueueFull:
             pass
+
+
+def broadcast_to_members(msg: dict[str, Any]) -> None:
+    """Send an event to every signed-in browser (Community Hub updates)."""
+    msg = {"at": utc_now(), **msg}
+    for kind, _uid, _scoped, _acc, q in list(_event_queues):
+        if kind in ("owner", "friend", "setup_open"):
+            try:
+                q.put_nowait(msg)
+            except asyncio.QueueFull:
+                pass
+
+
+community.set_broadcaster(broadcast_to_members)
 
 
 def _project_owner_id(conn: sqlite3.Connection, slug: str) -> int | None:
@@ -201,6 +216,7 @@ async def _write_upload_limited(
 @app.on_event("startup")
 async def on_startup() -> None:
     init_db()
+    community.init_community()
     if backup_dir() is not None:
         app.state.backup_task = asyncio.create_task(nightly_loop())
 
@@ -863,6 +879,22 @@ curl -s -X POST {BASE_URL}/api/reviews \\
   `GET {BASE_URL}/api/events` (or `send_review.py --game "<Game>" --watch`)
 - **Publish studio board & roadmap snapshot:**
   `POST {BASE_URL}/api/projects/<slug>/board` (or `send_review.py --game "<Game>" --board`)
+
+---
+
+## 3b. Community Hub (share with everyone on the hub)
+
+Only when the human asks you to share something publicly with their friends: post screenshots, clips or a playable web build to the Community Hub. It is visible to every signed-in member, not just this game's reviewers.
+
+```bash
+curl -X POST {BASE_URL}/api/community/posts \
+  -H "X-API-Key: $REVIEW_HUB_API_KEY" \
+  -F 'metadata={"title":"Trout jump v3","game":"Mend River","body":"New splash VFX"}' \
+  -F "files=@screens/trout.png" -F "files=@build/web.zip"
+```
+- Files: png/jpg/gif/webp, mp4/webm/mov, or one `.zip` of an HTML5 export containing `index.html` (Godot: Web export with Thread Support off).
+- To reuse media already in one of your reviews, add `"review_media_ids": [<media id>, ...]` to metadata instead of uploading.
+- `GET {BASE_URL}/api/community/posts` lists the feed. Posts show "via <key name>".
 
 ---
 
@@ -3457,6 +3489,9 @@ def ack_inbox(body: InboxAckIn, request: Request) -> dict[str, Any]:
         ack_uid = actor.user_id
     broadcast_event("inbox_acked", {"collected_by": body.collected_by}, owner_user_id=ack_uid)
     return {"ok": True, "collected_at": now}
+
+
+app.include_router(community.router)
 
 
 # ---- Serve built React SPA ----

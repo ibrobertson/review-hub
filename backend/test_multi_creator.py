@@ -21,13 +21,16 @@ def make_client(tmp_dir: Path, quota_mb: int = 1, max_file_mb: int = 1):
     if backend_dir not in sys.path:
         sys.path.insert(0, backend_dir)
 
-    for mod_name in ("db", "security", "backup", "auth", "app"):
+    for mod_name in ("db", "security", "backup", "auth", "community", "app"):
         if mod_name in sys.modules:
             importlib.reload(sys.modules[mod_name])
     import db
     import app as app_mod
 
+    import community
+
     db.init_db()
+    community.init_community()
     return TestClient(app_mod.app)
 
 

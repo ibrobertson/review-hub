@@ -425,3 +425,59 @@ export interface BackupOverview {
   backups: { name: string }[]
   total_bytes?: number
 }
+
+export interface CommunityFile {
+  id: number
+  kind: 'image' | 'video' | 'demo'
+  filename: string
+  width: number
+  height: number
+  size_bytes: number
+  url: string
+  thumb_url: string
+  demo_url?: string
+}
+
+export interface CommunityComment {
+  id: number
+  body: string
+  author_name: string
+  author_username: string
+  created_at: string
+  can_delete: boolean
+}
+
+export interface CommunityPost {
+  id: string
+  title: string
+  body: string
+  game: string
+  link_url: string
+  author_user_id: number | null
+  author_name: string
+  author_username: string
+  via_agent: string
+  created_at: string
+  updated_at: string
+  files: CommunityFile[]
+  kinds: string[]
+  comment_count: number
+  can_edit: boolean
+  comments?: CommunityComment[]
+}
+
+export interface CommunityFeed {
+  posts: CommunityPost[]
+  has_more: boolean
+  my_used_bytes: number
+  my_quota_bytes: number | null
+  max_file_mb: number
+}
+
+/** Review media a game owner can post to the Community Hub. */
+export interface ShareableMedia {
+  id: number
+  filename: string
+  kind: string
+  thumb_url: string
+}

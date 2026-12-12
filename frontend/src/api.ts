@@ -4,6 +4,8 @@ import type {
   ApiKeyRecord,
   AuthState,
   BackupOverview,
+  CommunityFeed,
+  CommunityPost,
   BoardPayload,
   DecisionItem,
   DirectoryUser,
@@ -39,7 +41,73 @@ async function req<T>(url: string, init?: RequestInit): Promise<T> {
   return res.json() as Promise<T>
 }
 
+/** Multipart upload with progress (fetch can't report upload progress). */
+function uploadWithProgress<T>(url: string, form: FormData, onProgress?: (pct: number) => void): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest()
+    xhr.open('POST', url)
+    xhr.withCredentials = true
+    xhr.upload.onprogress = (e) => {
+      if (e.lengthComputable && onProgress) onProgress(Math.round((e.loaded / e.total) * 100))
+    }
+    xhr.onload = () => {
+      if (xhr.status >= 200 && xhr.status < 300) {
+        try {
+          resolve(JSON.parse(xhr.responseText) as T)
+        } catch {
+          reject(new Error('Bad response from server'))
+        }
+        return
+      }
+      let msg = xhr.responseText || xhr.statusText
+      try {
+        const parsed = JSON.parse(xhr.responseText)
+        if (parsed?.detail) msg = String(parsed.detail)
+      } catch {
+        // keep raw text
+      }
+      reject(new Error(`${xhr.status}: ${msg}`))
+    }
+    xhr.onerror = () => reject(new Error('Upload failed: network error'))
+    xhr.send(form)
+  })
+}
+
 export const api = {
+  // Community Hub
+  listCommunity: (params: { kind?: string; author?: string; before?: string } = {}) => {
+    const qs = new URLSearchParams()
+    if (params.kind) qs.set('kind', params.kind)
+    if (params.author) qs.set('author', params.author)
+    if (params.before) qs.set('before', params.before)
+    return req<CommunityFeed>(`/api/community/posts${qs.toString() ? `?${qs}` : ''}`)
+  },
+  getCommunityPost: (id: string) => req<{ post: CommunityPost }>(`/api/community/posts/${encodeURIComponent(id)}`),
+  createCommunityPost: (
+    meta: { title: string; body: string; game: string; link_url: string; review_media_ids?: number[] },
+    files: File[],
+    onProgress?: (pct: number) => void,
+  ) => {
+    const form = new FormData()
+    form.append('metadata', JSON.stringify(meta))
+    files.forEach((f) => form.append('files', f, f.name))
+    return uploadWithProgress<{ post: CommunityPost }>('/api/community/posts', form, onProgress)
+  },
+  updateCommunityPost: (id: string, patch: { title?: string; body?: string; game?: string; link_url?: string }) =>
+    req<{ post: CommunityPost }>(`/api/community/posts/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    }),
+  deleteCommunityPost: (id: string) =>
+    req<{ deleted: string }>(`/api/community/posts/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  addCommunityComment: (id: string, body: string) =>
+    req<{ post: CommunityPost }>(`/api/community/posts/${encodeURIComponent(id)}/comments`, {
+      method: 'POST',
+      body: JSON.stringify({ body }),
+    }),
+  deleteCommunityComment: (commentId: number) =>
+    req<{ post: CommunityPost }>(`/api/community/comments/${commentId}`, { method: 'DELETE' }),
+
   // Auth & sessions
   getMe: () => req<AuthState>('/api/auth/me'),
   setupOwner: (payload: { username: string; display_name: string; password: string }) =>

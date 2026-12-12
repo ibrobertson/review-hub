@@ -32,7 +32,7 @@ import {
   Users,
   X,
 } from 'lucide-react'
-import type { AnswerItem, AuthState, MediaItem, RedlineEntry, ReviewDetailPayload } from '../types'
+import type { AnswerItem, AuthState, MediaItem, RedlineEntry, ReviewDetailPayload, ShareableMedia } from '../types'
 import { api, formatRelativeTime, formatStatusLabel, statusPillClass } from '../api'
 import { extractMarkdownHeadings, MarkdownView } from './MarkdownView'
 import { RedlineStudio, type CapturedFrameInput } from './RedlineStudio'
@@ -54,6 +54,8 @@ interface ReviewDetailProps {
   onTriageSkip?: () => void
   onMutated: (toast: string) => void
   onCreateTicket?: (opts?: { mediaFilename?: string; detailsPrefix?: string }) => void
+  /** Game owner posts this review's screens/videos to the Community Hub. */
+  onShareToCommunity?: (seed: { title: string; game: string; reviewMedia: ShareableMedia[] }) => void
 }
 
 interface QuestionDraft {
@@ -111,6 +113,7 @@ export function ReviewDetail({
   onTriageSkip,
   onMutated,
   onCreateTicket,
+  onShareToCommunity,
 }: ReviewDetailProps) {
   const [data, setData] = useState<ReviewDetailPayload | null>(null)
   const [loading, setLoading] = useState(true)
@@ -673,6 +676,26 @@ export function ReviewDetail({
             {isOwner && (
               <button className="btn sm" onClick={() => setShareOpen(true)} title="Share this review or thread with friends">
                 <Share2 size={12} /> Share
+              </button>
+            )}
+            {isOwner && onShareToCommunity && visualMedia.length > 0 && (
+              <button
+                className="btn sm"
+                onClick={() =>
+                  onShareToCommunity({
+                    title: review.title,
+                    game: projectName,
+                    reviewMedia: visualMedia.map((m) => ({
+                      id: m.id,
+                      filename: m.filename,
+                      kind: m.kind,
+                      thumb_url: m.thumb_url,
+                    })),
+                  })
+                }
+                title="Post this review's screens and videos to the Community Hub for everyone"
+              >
+                <Users size={12} /> Community
               </button>
             )}
             <button className="btn ghost sm" onClick={copyReviewLink} title="Copy direct link to this review">

@@ -29,6 +29,7 @@ import {
   Search,
   Send,
   Shield,
+  Users,
   Sparkles,
   Ticket,
   Trash2,
@@ -36,6 +37,7 @@ import {
 } from 'lucide-react'
 import type {
   AuthState,
+  ShareableMedia,
   DecisionItem,
   ProjectOverviewPayload,
   ProjectSummary,
@@ -44,6 +46,7 @@ import type {
 } from './types'
 import { api, formatBytes, formatRelativeTime, formatStatusLabel, statusPillClass } from './api'
 import { ReviewDetail } from './components/ReviewDetail'
+import { CommunityComposer, CommunityView } from './components/CommunityView'
 import { BoardView } from './components/BoardView'
 import { TicketModal } from './components/TicketModal'
 import { CommandPalette } from './components/CommandPalette'
@@ -51,7 +54,7 @@ import { AuthScreen } from './components/AuthScreen'
 import { AdminView } from './components/AdminView'
 import { PasswordModal } from './components/PasswordModal'
 
-type ViewId = 'needs' | 'reviews' | 'board' | 'tickets' | 'admin'
+type ViewId = 'needs' | 'reviews' | 'board' | 'tickets' | 'admin' | 'community'
 type SortId = 'newest' | 'attention' | 'updated' | 'work_order' | 'redlines'
 
 interface RouteState {
@@ -65,7 +68,7 @@ function readRouteFromUrl(): RouteState {
   const qs = new URLSearchParams(window.location.search)
   const v = qs.get('view')
   const view: ViewId =
-    v === 'reviews' || v === 'board' || v === 'tickets' || v === 'needs' || v === 'admin' ? v : 'needs'
+    v === 'reviews' || v === 'board' || v === 'tickets' || v === 'needs' || v === 'admin' || v === 'community' ? v : 'needs'
   return {
     projectSlug: qs.get('project') || '',
     view,
@@ -284,6 +287,11 @@ export default function App() {
   // Modals & drawers
   const [passwordOpen, setPasswordOpen] = useState(false)
   const [passwordLater, setPasswordLater] = useState(false)
+  const [communityRefreshKey, setCommunityRefreshKey] = useState(0)
+  const [composer, setComposer] = useState<{
+    open: boolean
+    seed?: { title?: string; game?: string; reviewMedia?: ShareableMedia[] }
+  }>({ open: false })
   const [ticketModalCtx, setTicketModalCtx] = useState<{
     open: boolean
     mediaFilename?: string
@@ -472,6 +480,10 @@ export default function App() {
         const msg = JSON.parse(ev.data)
         if (msg.type === 'connected') {
           setSseStatus('connected')
+          return
+        }
+        if (msg.type === 'community_updated') {
+          setCommunityRefreshKey((n) => n + 1)
           return
         }
         if (msg.type) {
@@ -863,6 +875,19 @@ export default function App() {
           )}
         </div>
 
+        {(auth.kind === 'owner' || auth.kind === 'friend') && (
+          <div className="sidebar-section">
+            <div className="sidebar-label">Everyone</div>
+            <button
+              className={`nav-item ${view === 'community' && !selectedReviewId ? 'active' : ''}`}
+              onClick={() => navigateView('community')}
+            >
+              <Users />
+              <span>Community Hub</span>
+            </button>
+          </div>
+        )}
+
         <div className="sidebar-section departments">
           <div className="sidebar-label">Departments</div>
           {departments.map((d) => (
@@ -949,7 +974,9 @@ export default function App() {
                       : isActiveProjectOwner
                         ? 'All Reviews'
                         : 'Shared Reviews'
-                    : view === 'board'
+                    : view === 'community'
+                      ? 'Community Hub'
+                      : view === 'board'
                       ? 'Roadmap & Board'
                       : view === 'admin'
                         ? isSiteAdmin
@@ -1013,6 +1040,7 @@ export default function App() {
             onTriageNext={handleTriageNext}
             onTriageSkip={handleTriageSkip}
             onMutated={(msg) => refreshAll(msg)}
+            onShareToCommunity={(seed) => setComposer({ open: true, seed })}
             onCreateTicket={(opts) =>
               setTicketModalCtx({
                 open: true,
@@ -1023,6 +1051,15 @@ export default function App() {
           />
         ) : (
           <div className="content">
+            {view === 'community' && (
+              <CommunityView
+                auth={auth}
+                refreshKey={communityRefreshKey}
+                onCompose={() => setComposer({ open: true })}
+                onFlash={(m) => flash(m)}
+              />
+            )}
+
             {/* VIEW 1: NEEDS YOU */}
             {view === 'needs' && (
               <>
@@ -1814,6 +1851,20 @@ export default function App() {
           onNewTicket={() => setTicketModalCtx({ open: true })}
         />
       )}
+
+      <CommunityComposer
+        open={composer.open}
+        seed={composer.seed}
+        myGames={ownedProjects.map((p) => p.name)}
+        onClose={() => setComposer({ open: false })}
+        onPosted={(post) => {
+          setComposer({ open: false })
+          setCommunityRefreshKey((n) => n + 1)
+          setSelectedReviewId(null)
+          setView('community')
+          flash(`Shared “${post.title}” to the Community Hub`)
+        }}
+      />
 
       <PasswordModal
         open={passwordOpen || (Boolean(auth.user?.must_change_password) && !passwordLater)}

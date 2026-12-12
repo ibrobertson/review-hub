@@ -12,6 +12,7 @@ Any AI agent (Claude Code, Antigravity, OpenCode, or custom scripts) can upload 
 - **Multi-creator community hub & sharing (v1.3.0):** Site Admin + per-user Creator toggle (`can_create_projects`), per-game ownership (private until shared), user-scoped or game-locked `X-API-Key` Agent API keys so friends' AI agents can only access their own games, per-game storage quotas (`500 MB` default, `100 MB` max file), scoped Share Links (`viewer` / `commenter`), and attributed friend ideas in the triage queue with 1-click **Send to Agent**.
 - **Trusted commenters (v1.4.0):** a game owner can give a named user `trusted` access instead of `commenter`. Their feedback, redlines and ideas are still marked as friend input and don't change a review's status, but they go straight into the owner's `/api/inbox` without the **Send to Agent** step. Share links can't be trusted.
 - **Login security & backups (v1.5.0):** passwords follow NIST SP 800-63B-4 (15+ characters, no composition rules, checked against a list of common and leaked passwords), stored with Argon2id (older hashes upgrade at next sign-in), failed sign-ins limited per IP and per account and kept across restarts, optional refusal of passwords over plain HTTP, accounts asked to choose a new password when theirs is weak or was set by the admin. Nightly backups with daily/weekly retention, unchanged media hard-linked between backups, and **Back up now** on the admin Server Storage tab.
+- **Community Hub (v1.6.0):** a feed in the sidebar where every signed-in member shares their latest screenshots, videos, links and **playable web demos** (a zipped HTML5/Godot web export, played in the page), with comments. Game owners can post a review's media in one click; agents can post via the API. Demos run in an opaque-origin sandbox (`Content-Security-Policy: sandbox`) on a capability URL, so they can't read the hub's cookies or call its API as the viewer. Per-person space limit `REVIEW_HUB_COMMUNITY_QUOTA_MB`.
 
 Proposed future features and their plans: [docs/upgrades/](docs/upgrades/README.md).
 
@@ -43,6 +44,8 @@ Persistent data (SQLite database, uploaded media, and composited redline PNGs) i
 | `REVIEW_HUB_BACKUP_DIR` | *(off)* | Folder for automatic backups (mount it outside the data folder) |
 | `REVIEW_HUB_BACKUP_HOUR` | `3` | Local hour for the nightly backup |
 | `REVIEW_HUB_BACKUP_KEEP_DAILY` / `_WEEKLY` | `7` / `4` | How many daily and weekly backups to keep |
+| `REVIEW_HUB_COMMUNITY_QUOTA_MB` | *(per-game quota)* | Community Hub space per person (`0` = unlimited; the site admin is always unlimited) |
+| `REVIEW_HUB_DEMO_MAX_MB` | `1024` | Largest unpacked size of a playable demo |
 | `REVIEW_HUB_CORS_ORIGINS` | *(same-origin)* | Optional comma-separated CORS origins (leave unset for same-origin only) |
 
 ## Quick API Reference
@@ -50,6 +53,9 @@ Persistent data (SQLite database, uploaded media, and composited redline PNGs) i
 | Method & Path | Purpose |
 |---|---|
 | `GET/POST /api/admin/backups` | Site Admin: backup status, or run a backup now |
+| `GET/POST /api/community/posts`, `GET/PATCH/DELETE /api/community/posts/{id}` | Community Hub feed and posts (multipart `metadata` + `files`, or `review_media_ids`) |
+| `POST /api/community/posts/{id}/comments`, `DELETE /api/community/comments/{cid}` | Community Hub comments |
+| `GET /community-demo/{token}/{path}` | Sandboxed playable demo files |
 | `GET /api/health` | Health check & version |
 | `GET /api/agent-guide` | Plain-Markdown entrypoint & API cheat sheet for any AI agent (also `/agent-guide.md`) |
 | `GET /api/projects` | List projects and Needs-You counts |

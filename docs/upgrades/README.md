@@ -14,7 +14,8 @@ Ground rules every item keeps to: self-hosted, no subscriptions, no outside serv
 | Now | [4. Conversation on feedback](#4-conversation-on-feedback) | Friends | M |
 | Now | [5. In-app notifications](#5-in-app-notifications) | Friends | M |
 | Next | [2. Login security, phase 2: passkeys and invite links](#2-login-security) | Security | L |
-| Next | [6. Playable web builds](#6-playable-web-builds) | Reviewing | M |
+| Done (v1.6.0) | Community Hub: shared feed of screens, videos, links and playable web demos, with comments | Friends | M |
+| Next | [6. Playable web builds](#6-playable-web-builds) in reviews (demos already play in the Community Hub) | Reviewing | S |
 | Next | [7. Phone-friendly app (PWA)](#7-phone-friendly-app-pwa) | Reviewing | M |
 | Next | [8. Review Hub MCP server for agents](#8-review-hub-mcp-server-for-agents) | Agents | M |
 | Next | [9. Asset history timeline](#9-asset-history-timeline) | Reviewing | M |
@@ -68,6 +69,7 @@ Ground rules every item keeps to: self-hosted, no subscriptions, no outside serv
 ## Reviewing
 
 ### 6. Playable web builds
+**Update v1.6.0:** the Community Hub already unpacks and plays HTML5/Godot web demos in a sandbox (`backend/community.py`). What's left is accepting the same zip as a review item, with timestamped notes. Sandboxed demos can't use IndexedDB, so Godot save data doesn't persist between visits.
 **Next · M.** Let an agent upload a Godot web export (a zip with `index.html`, `.wasm`, `.pck`) as a review item; the hub unpacks it and runs it in a sandboxed frame with the headers Godot's threaded export needs (`Cross-Origin-Opener-Policy` and `Cross-Origin-Embedder-Policy`, on that path only). Friends play the build and leave timestamped notes and screenshots as redlines. **Why:** for a game, feel is the thing screenshots and clips can't show, and friends shouldn't need to install anything. Quota rules already cover the size.
 
 ### 7. Phone-friendly app (PWA)
