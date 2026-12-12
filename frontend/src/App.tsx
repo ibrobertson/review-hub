@@ -89,6 +89,35 @@ function buildUrlFromRoute(r: RouteState): string {
   return qs.toString() ? `/?${qs.toString()}` : '/'
 }
 
+// Everything the human answers is a review. The board's "review" and "stuck" items are
+// plain rows (no answer box): a review row opens the review, a stuck row is a warning.
+// Older "decision"/"proposal" items already stored still render as QuickDecisionCard.
+const ROW_KINDS: DecisionItem['kind'][] = ['review', 'stuck']
+
+function NeedsYouRow({ item, onOpenReview }: { item: DecisionItem; onOpenReview: (reviewId: string) => void }) {
+  const stuck = item.kind === 'stuck'
+  return (
+    <div className="queue-row">
+      <div className={`queue-icon${stuck ? ' stuck' : ''}`}>{stuck ? <CircleHelp size={15} /> : <Inbox size={15} />}</div>
+      <div style={{ minWidth: 0, flex: 1 }}>
+        <div className="row-title">{item.title}</div>
+        <div className="row-meta">
+          <span className={`pill ${stuck ? 'red' : 'amber'}`}>{stuck ? 'Stuck' : 'Review'}</span>
+          {item.ref_id && <span className="mono">{item.ref_id}</span>}
+          {item.why && <span>{item.why}</span>}
+        </div>
+      </div>
+      {item.review_id && (
+        <div className="row-actions">
+          <button className="btn sm" onClick={() => onOpenReview(item.review_id)}>
+            Open review <ArrowRight size={12} />
+          </button>
+        </div>
+      )}
+    </div>
+  )
+}
+
 function QuickDecisionCard({
   item,
   onAnswered,
@@ -538,6 +567,12 @@ export default function App() {
 
   const waitingReviews = overview?.reviews_waiting || []
   const needsCount = overview?.counts.needs_you || 0
+  const waitingIds = new Set(waitingReviews.map((r) => r.id))
+  const boardItems = overview?.quick_decisions || []
+  const otherRows = boardItems.filter(
+    (d) => ROW_KINDS.includes(d.kind) && !(d.kind === 'review' && d.review_id && waitingIds.has(d.review_id)),
+  )
+  const legacyDecisions = boardItems.filter((d) => !ROW_KINDS.includes(d.kind))
 
   // Dynamic browser tab title with live Needs-You count
   useEffect(() => {
@@ -1068,7 +1103,7 @@ export default function App() {
                     <div className="eyebrow">{projectName} / INBOX</div>
                     <h1>Needs You</h1>
                     <p className="subtitle">
-                      Everything waiting on your direction across all agents—reviews, quick decisions, and Pow Wows.
+                      Everything waiting on your direction across all agents—reviews, Pow Wows, and stuck work.
                     </p>
                   </div>
                   {overview?.project.milestone && (
@@ -1094,7 +1129,7 @@ export default function App() {
                       <h2>All reviews caught up</h2>
                       <p>
                         {needsCount > 0
-                          ? `You still have ${needsCount} decision or Pow Wow item${needsCount === 1 ? '' : 's'} below.`
+                          ? `You still have ${needsCount} item${needsCount === 1 ? '' : 's'} below.`
                           : 'Nothing needs your attention right now.'}
                       </p>
                     </div>
@@ -1120,7 +1155,7 @@ export default function App() {
                             <div className="row-meta">
                               <span className="pill amber">Pow Wow</span>
                               {d.ref_id && <span className="mono">{d.ref_id}</span>}
-                              <span>{d.why}</span>
+                              <span>Talk it through with the producer</span>
                             </div>
                           </div>
                           <div className="row-actions">
@@ -1161,6 +1196,7 @@ export default function App() {
                               <span>{deptName(r.dept)}</span>
                               {r.agent && <span>· {r.agent}</span>}
                               <span>· {formatRelativeTime(r.updated_at)}</span>
+                              <span>· Talk it through with the producer</span>
                             </div>
                           </div>
                           <div className="row-actions">
@@ -1255,16 +1291,32 @@ export default function App() {
                   </>
                 )}
 
-                {/* Quick Decisions / Proposals / Stuck */}
-                {(overview?.quick_decisions.length || 0) > 0 && (
+                {/* Review / stuck rows from the board (no answer box; reviews already listed above are skipped) */}
+                {otherRows.length > 0 && (
                   <>
                     <div className="section-head">
                       <CircleHelp size={15} color="var(--amber)" />
-                      <h2>Decisions & Proposals</h2>
-                      <span className="subcount mono">{overview?.quick_decisions.length}</span>
+                      <h2>Also Waiting</h2>
+                      <span className="subcount mono">{otherRows.length}</span>
                     </div>
                     <div className="queue">
-                      {overview?.quick_decisions.map((d) => (
+                      {otherRows.map((d) => (
+                        <NeedsYouRow key={d.id} item={d} onOpenReview={(rid) => openReview(rid)} />
+                      ))}
+                    </div>
+                  </>
+                )}
+
+                {/* Older decision / proposal items stored before everything became a review */}
+                {legacyDecisions.length > 0 && (
+                  <>
+                    <div className="section-head">
+                      <CircleHelp size={15} color="var(--amber)" />
+                      <h2>Older Questions</h2>
+                      <span className="subcount mono">{legacyDecisions.length}</span>
+                    </div>
+                    <div className="queue">
+                      {legacyDecisions.map((d) => (
                         <QuickDecisionCard
                           key={d.id}
                           item={d}

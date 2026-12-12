@@ -940,13 +940,12 @@ curl -s -X POST {BASE_URL}/api/projects/mend-river/board \\
     },
     "resolved_reviews": ["2026-12-08-rocks"], // reviews whose work order is no longer waiting on the human
     "attention": [                            // the "Needs you" list
-      {"kind": "decision",                    // "pow wow" | "review" | "decision" | "stuck" | "proposal"
+      {"kind": "review",                      // "review" | "pow wow" | "stuck" ("decision" | "proposal": older kits only)
        "id": "WO-016",                        // work order (or review) it belongs to
-       "title": "Which grass height?",        // the question
-       "why": "Grass blockout",               // one line of context
-       "review": "2026-12-09-grass",          // linked review id, or ""
-       "options": ["Ankle high", "Knee high"],// decisions only; optional
-       "proposal": 1}                         // index of the agent's proposed option; -1 or omitted = none
+       "title": "Grass blockout",             // what it is
+       "why": "open the review 2026-12-09-grass", // one line of context
+       "review": "2026-12-09-grass"}          // linked review id, or ""
+                                              // older kits also sent "options" and "proposal" on decisions
     ]
   },
   "roadmap_html": "<h3>M1 ...</h3>...",       // the roadmap's "The plan" section as HTML; optional
@@ -960,7 +959,7 @@ curl -s -X POST {BASE_URL}/api/projects/mend-river/board \\
 
 What the hub does with it:
 - Stores `board` and `roadmap_html` as the game's current snapshot (the department pages and the roadmap read it). A game that doesn't exist yet is created if your key may create games; otherwise you must own it.
-- Each `attention` item becomes a decision on the Reviews home, keyed by kind + id + title (spaces in `kind` become `_`, so `"pow wow"` → `pow_wow`). Republishing updates `why`, `review`, `options` and `proposal`, but never overwrites an answer the human gave that hasn't been collected yet. A `review` item whose hub review already has questions is skipped (the review carries them).
+- Each `attention` item becomes a decision on the Reviews home, keyed by kind + id + title (spaces in `kind` become `_`, so `"pow wow"` → `pow_wow`). Republishing updates `why`, `review`, `options` and `proposal`, but never overwrites an answer the human gave that hasn't been collected yet. A `review` item whose hub review already has questions is skipped (the review carries them). Everything the human answers is a review: `review` and `stuck` items show as plain rows (a review already in *Reviews waiting* is not shown or counted twice); `decision`/`proposal` items stored by older kits keep their answer box. A `send` item (the producer's own to-do) is ignored.
 - Open decisions and board-made Pow Wows that are no longer in `attention` are marked resolved (a Pow Wow the human ticked stays until it has been collected).
 - Reviews listed in `resolved_reviews` and not in `attention` move from *needs review* / *Pow Wow* / *changes requested* to *approved*, unless they have uncollected feedback.
 - `filed_tickets` are matched by `ticket` id and marked filed (`filed_as`); unknown ids are created as filed tickets.
@@ -2061,9 +2060,14 @@ def project_overview(slug: str, request: Request) -> dict[str, Any]:
         reviews_waiting = [r for r in summaries if r["status"] == "needs_review"]
         pow_wow_reviews = [r for r in summaries if r["status"] == "pow_wow"]
         pow_wow_decisions = [d for d in decisions if d["status"] == "pow_wow" or (d["kind"] == "pow_wow" and d["status"] == "pending")]
+        # A board "review" item for a review already listed (waiting or Pow Wow) is the same
+        # thing twice: drop it so each review shows and counts once. "send" items are the
+        # producer's to-do (send this as a review), never the human's.
+        listed_review_ids = {r["id"] for r in reviews_waiting} | {r["id"] for r in pow_wow_reviews}
         quick_decisions = [
             d for d in decisions
-            if d["status"] == "pending" and d["kind"] != "pow_wow"
+            if d["status"] == "pending" and d["kind"] not in ("pow_wow", "send")
+            and not (d["kind"] == "review" and d["review_id"] and d["review_id"] in listed_review_ids)
         ]
 
         # Scope recent submissions strictly to the project or the actor's owned projects
@@ -3113,6 +3117,8 @@ def publish_board(slug: str, body: BoardPublishIn, request: Request) -> dict[str
         incoming_keys: set[str] = set()
         for item in body.board.get("attention", []):
             kind = str(item.get("kind") or "decision").replace(" ", "_")
+            if kind == "send":   # the producer's to-do (send as a review), not the human's
+                continue
             ref_id = str(item.get("id") or "")
             title = str(item.get("title") or "")
             review_id = norm_review_id(item.get("review"))
