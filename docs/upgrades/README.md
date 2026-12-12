@@ -11,7 +11,7 @@ Ground rules every item keeps to: self-hosted, no subscriptions, no outside serv
 | Done (v1.5.0) | [1. Automatic backups with retention](#1-automatic-backups-with-retention) | Operations | S |
 | Done (v1.5.0) | [2. Login security, phase 1](#2-login-security) | Security | S |
 | Done (v1.8.0) | [3. Signed-in devices and key hygiene](#3-signed-in-devices-and-key-hygiene) | Security | S |
-| Now | [4. Conversation on feedback](#4-conversation-on-feedback) | Friends | M |
+| Done (v1.10.0) | [4. Conversation on feedback](#4-conversation-on-feedback) | Friends | M |
 | Now | [5. In-app notifications](#5-in-app-notifications) | Friends | M |
 | Next | [2. Login security, phase 2: passkeys and invite links](#2-login-security) | Security | L |
 | Done (v1.6.0) | Community Hub: shared feed of screens, videos, links and playable web demos, with comments | Friends | M |
@@ -56,7 +56,7 @@ Ground rules every item keeps to: self-hosted, no subscriptions, no outside serv
 ## Friends and collaboration
 
 ### 4. Conversation on feedback
-**Now · M.** Friends' feedback, redlines and ideas are one-way today: the owner can forward them but can't answer. Add replies under any feedback entry, redline or idea (owner and the author, plus anyone with commenter access), with `@name` mentions. Agents can post replies through the API too ("fixed in round 4"). Replies never go to the agent inbox unless the owner forwards them. **Why:** friends see their input was heard, and "what did you mean by this?" doesn't need a separate chat.
+**Done in v1.10.0** (no @name autocomplete yet; mentions are stored for item 5). **Now · M.** Friends' feedback, redlines and ideas are one-way today: the owner can forward them but can't answer. Add replies under any feedback entry, redline or idea (owner and the author, plus anyone with commenter access), with `@name` mentions. Agents can post replies through the API too ("fixed in round 4"). Replies never go to the agent inbox unless the owner forwards them. **Why:** friends see their input was heard, and "what did you mean by this?" doesn't need a separate chat.
 
 ### 5. In-app notifications
 **Now · M.** A bell with unread counts, fed by the existing SSE events: new reviews on games shared with you, replies and mentions, your idea was sent to the agent, a review you commented on got a new round. Per-user settings for what to show. **Why:** friends currently have to check each game to see what's new.
