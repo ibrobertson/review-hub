@@ -606,7 +606,7 @@ def file_content(file_id: int, request: Request) -> FileResponse:
     else:
         mime, _ = mimetypes.guess_type(str(path))
     return FileResponse(path, media_type=mime or "application/octet-stream", filename=f["filename"],
-                        content_disposition_type="inline")
+                        content_disposition_type="inline", headers={"Cache-Control": MEDIA_CACHE_CONTROL})
 
 
 @router.get("/api/community/files/{file_id}/thumb")
@@ -616,7 +616,11 @@ def file_thumb(file_id: int, request: Request) -> FileResponse:
     path = DATA_DIR / (f["thumb_path"] or f["rel_path"])
     if not path.is_file():
         raise HTTPException(404, "Thumbnail missing")
-    return FileResponse(path)
+    return FileResponse(path, headers={"Cache-Control": MEDIA_CACHE_CONTROL})
+
+
+# Community files never change under their id (AUTOINCREMENT); see app.MEDIA_CACHE_CONTROL.
+MEDIA_CACHE_CONTROL = "private, max-age=604800"
 
 
 DEMO_HEADERS = {

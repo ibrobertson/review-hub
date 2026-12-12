@@ -23,6 +23,7 @@ import {
 import { api, formatBytes, formatRelativeTime } from '../api'
 import type { AuthState, CommunityFeed, CommunityPost, CommunitySeed, ShareableMedia } from '../types'
 import { MarkdownView } from './MarkdownView'
+import { loadModelViewer } from '../modelViewer'
 
 const KIND_FILTERS: [string, string][] = [
   ['', 'Everything'],
@@ -465,15 +466,7 @@ function PostViewer({
                       <audio src={f.url} controls preload="metadata" />
                     </div>
                   ) : f.kind === 'model' ? (
-                    <model-viewer
-                      key={f.id}
-                      src={f.url}
-                      alt={f.filename}
-                      camera-controls
-                      auto-rotate
-                      shadow-intensity="0.8"
-                      style={{ width: '100%', height: '420px', background: '#16181b', borderRadius: '6px' }}
-                    />
+                    <CommunityModel key={f.id} url={f.url} filename={f.filename} />
                   ) : f.kind === 'doc' || f.kind === 'code' ? (
                     <TextFile key={f.id} url={f.url} filename={f.filename} markdown={f.kind === 'doc'} />
                   ) : (
@@ -711,5 +704,21 @@ export function CommunityComposer({
         </div>
       </form>
     </div>
+  )
+}
+
+function CommunityModel({ url, filename }: { url: string; filename: string }) {
+  useEffect(() => {
+    loadModelViewer()
+  }, [])
+  return (
+    <model-viewer
+      src={url}
+      alt={filename}
+      camera-controls
+      auto-rotate
+      shadow-intensity="0.8"
+      style={{ width: '100%', height: '420px', background: '#16181b', borderRadius: '6px' }}
+    />
   )
 }

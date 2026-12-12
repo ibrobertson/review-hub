@@ -1,8 +1,8 @@
-import '@google/model-viewer'
-import { useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { Box, Camera, Download, RotateCw, Sun } from 'lucide-react'
 import type { MediaItem } from '../types'
 import type { ModelViewerElement } from '../model-viewer'
+import { loadModelViewer } from '../modelViewer'
 
 interface ModelViewerCardProps {
   media: MediaItem
@@ -11,6 +11,10 @@ interface ModelViewerCardProps {
 
 export function ModelViewerCard({ media, onCaptureRedline }: ModelViewerCardProps) {
   const viewerRef = useRef<ModelViewerElement>(null)
+
+  useEffect(() => {
+    loadModelViewer()
+  }, [])
   const [autoRotate, setAutoRotate] = useState(true)
   const [exposure, setExposure] = useState(1.1)
   const [bg, setBg] = useState<'#141517' | '#6e7278' | '#f0ede7'>('#141517')

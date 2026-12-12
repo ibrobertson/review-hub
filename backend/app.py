@@ -20,7 +20,9 @@ from typing import Any
 from fastapi import FastAPI, File, Form, HTTPException, Query, Request, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, StreamingResponse
-from fastapi.staticfiles import StaticFiles
+from starlette.datastructures import Headers
+from starlette.middleware.gzip import GZipResponder
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from pydantic import BaseModel, Field
 
 from auth import (
@@ -91,6 +93,57 @@ if _cors_raw:
     )
 
 
+# ---- Compression ----
+# Text-like responses (JSON, HTML, JS, CSS, SVG, WebAssembly) are gzipped for browsers
+# that accept it. Images, video, audio and zips are already compressed and are sent as
+# they are; so are range (206) responses, which video seeking uses, and the SSE stream.
+_COMPRESSIBLE_TYPES = (
+    "text/html",
+    "text/plain",
+    "text/css",
+    "text/markdown",
+    "text/javascript",
+    "application/javascript",
+    "application/json",
+    "application/wasm",
+    "image/svg+xml",
+    "model/gltf+json",
+)
+
+
+class _SelectiveGZipResponder(GZipResponder):
+    async def send_with_compression(self, message: Message) -> None:
+        if message["type"] == "http.response.start":
+            await super().send_with_compression(message)
+            headers = Headers(raw=message["headers"])
+            ctype = headers.get("content-type", "").split(";")[0].strip().lower()
+            if (
+                message.get("status") == 206
+                or "content-range" in headers
+                or ctype not in _COMPRESSIBLE_TYPES
+            ):
+                self.content_type_is_excluded = True
+            return
+        await super().send_with_compression(message)
+
+
+class SelectiveGZipMiddleware:
+    def __init__(self, app: ASGIApp, minimum_size: int = 1024, compresslevel: int = 6) -> None:
+        self.app = app
+        self.minimum_size = minimum_size
+        self.compresslevel = compresslevel
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] == "http" and "gzip" in Headers(scope=scope).get("accept-encoding", ""):
+            responder = _SelectiveGZipResponder(self.app, self.minimum_size, compresslevel=self.compresslevel)
+            await responder(scope, receive, send)
+            return
+        await self.app(scope, receive, send)
+
+
+app.add_middleware(SelectiveGZipMiddleware)
+
+
 @app.middleware("http")
 async def security_headers_middleware(request: Request, call_next):
     resp = await call_next(request)
@@ -98,6 +151,12 @@ async def security_headers_middleware(request: Request, call_next):
     resp.headers.setdefault("X-Frame-Options", "DENY")
     resp.headers.setdefault("Referrer-Policy", "same-origin")
     return resp
+
+
+# Uploaded media never changes under its id (ids are never reused: AUTOINCREMENT), so
+# browsers may keep it for a week without asking again. "private": only the viewer's
+# own browser, never a shared cache, since access depends on who is signed in.
+MEDIA_CACHE_CONTROL = "private, max-age=604800"
 
 
 # Per-subscriber SSE entry: (actor_kind, user_id, scoped_project_slug, accessible_slugs, queue)
@@ -3005,7 +3064,12 @@ def serve_media(media_id: int, request: Request) -> FileResponse:
         if not path.exists():
             raise HTTPException(404, "Media file missing on disk")
         mime, _ = mimetypes.guess_type(str(path))
-        return FileResponse(path, media_type=mime or "application/octet-stream", filename=row["filename"])
+        return FileResponse(
+            path,
+            media_type=mime or "application/octet-stream",
+            filename=row["filename"],
+            headers={"Cache-Control": MEDIA_CACHE_CONTROL},
+        )
 
 
 @app.get("/api/media/{media_id}/thumb")
@@ -3020,7 +3084,7 @@ def serve_media_thumb(media_id: int, request: Request) -> FileResponse:
         path = DATA_DIR / rel
         if not path.exists():
             raise HTTPException(404, "Thumbnail missing")
-        return FileResponse(path)
+        return FileResponse(path, headers={"Cache-Control": MEDIA_CACHE_CONTROL})
 
 
 @app.get("/api/media/{media_id}/text")
@@ -3066,7 +3130,7 @@ def serve_redline_frame(redline_id: int, request: Request) -> FileResponse:
         path = DATA_DIR / d["base_frame_path"]
         if not path.exists():
             raise HTTPException(404, "Base frame PNG missing")
-        return FileResponse(path, media_type="image/png")
+        return FileResponse(path, media_type="image/png", headers={"Cache-Control": MEDIA_CACHE_CONTROL})
 
 
 @app.post("/api/decisions/{decision_id}/answer")
@@ -3746,8 +3810,25 @@ app.include_router(community.router)
 
 if STATIC_DIR.is_dir():
     assets_dir = STATIC_DIR / "assets"
-    if assets_dir.is_dir():
-        app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="assets")
+    assets_root = assets_dir.resolve()
+
+    @app.get("/assets/{asset_path:path}")
+    def serve_asset(asset_path: str, request: Request) -> FileResponse:
+        """Built JS/CSS. File names carry a content hash, so browsers keep them for a year.
+
+        The Docker build stores a gzipped copy (.gz) next to each text asset, sent to
+        browsers that accept gzip so nothing is compressed per request.
+        """
+        target = (assets_root / asset_path).resolve()
+        if assets_root not in target.parents or not target.is_file():
+            raise HTTPException(404, "Not found")
+        headers = {"Cache-Control": "public, max-age=31536000, immutable", "Vary": "Accept-Encoding"}
+        mime, _ = mimetypes.guess_type(str(target))
+        gz = target.with_name(target.name + ".gz")
+        if "gzip" in request.headers.get("accept-encoding", "") and gz.is_file():
+            headers["Content-Encoding"] = "gzip"
+            return FileResponse(gz, media_type=mime or "application/octet-stream", headers=headers)
+        return FileResponse(target, media_type=mime or "application/octet-stream", headers=headers)
 
     @app.get("/{full_path:path}")
     def spa_fallback(full_path: str) -> FileResponse:
@@ -3756,4 +3837,5 @@ if STATIC_DIR.is_dir():
         candidate = STATIC_DIR / full_path
         if full_path and candidate.is_file():
             return FileResponse(candidate)
-        return FileResponse(STATIC_DIR / "index.html")
+        # index.html names the current assets: always check for a newer one after a deploy.
+        return FileResponse(STATIC_DIR / "index.html", headers={"Cache-Control": "no-cache"})

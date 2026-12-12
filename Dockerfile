@@ -26,6 +26,9 @@ COPY backend/ ./backend/
 # The public starter kit, served as /kit.tar.gz (see kit/README.md)
 COPY kit/ ./kit/
 COPY --from=frontend /build/dist ./frontend/dist
+# Gzipped copies of the text assets, served to browsers that accept gzip (see serve_asset)
+RUN find ./frontend/dist/assets -type f \( -name '*.js' -o -name '*.css' -o -name '*.svg' -o -name '*.json' -o -name '*.wasm' \) \
+      -size +1k -exec gzip -9 -k {} \;
 
 ENV REVIEW_HUB_DATA=/data \
     REVIEW_HUB_STATIC=/app/frontend/dist \
