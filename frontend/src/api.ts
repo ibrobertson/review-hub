@@ -1,9 +1,11 @@
 import type {
+  AdminProjectRecord,
   AnswerItem,
   ApiKeyRecord,
   AuthState,
   BoardPayload,
   DecisionItem,
+  DirectoryUser,
   FeedbackEntry,
   GrantRecord,
   ProjectOverviewPayload,
@@ -64,19 +66,33 @@ export const api = {
       body: JSON.stringify({ token }),
     }),
 
-  // Admin: Users, Grants, Share Links, API Keys
+  // Admin & Creator: Users, Directory, Projects, Grants, Share Links, API Keys
+  listDirectoryUsers: () => req<{ users: DirectoryUser[] }>('/api/directory/users'),
   listUsers: () => req<{ users: UserRecord[] }>('/api/admin/users'),
   createUser: (payload: {
     username: string
     display_name: string
     password: string
+    can_create_projects?: boolean
     grants?: Array<{ scope_type: string; project_slug: string; scope_value: string; permission: string }>
   }) =>
     req<{ user: UserRecord }>('/api/admin/users', { method: 'POST', body: JSON.stringify(payload) }),
-  updateUser: (userId: number, payload: { display_name?: string; active?: boolean; password?: string }) =>
+  updateUser: (
+    userId: number,
+    payload: { display_name?: string; active?: boolean; password?: string; can_create_projects?: boolean },
+  ) =>
     req<{ user: UserRecord }>(`/api/admin/users/${userId}`, { method: 'PATCH', body: JSON.stringify(payload) }),
   deleteUser: (userId: number) =>
     req<{ deleted: number }>(`/api/admin/users/${userId}`, { method: 'DELETE' }),
+  listAdminProjects: () =>
+    req<{
+      projects: AdminProjectRecord[]
+      total_storage_bytes: number
+      default_quota_mb: number
+      max_file_mb: number
+    }>('/api/admin/projects'),
+  listProjectGrants: (slug: string) =>
+    req<{ grants: GrantRecord[] }>(`/api/projects/${encodeURIComponent(slug)}/grants`),
   addGrant: (
     userId: number,
     payload: { scope_type: string; project_slug: string; scope_value: string; permission: string },
@@ -105,16 +121,32 @@ export const api = {
   revokeShare: (shareId: number) =>
     req<{ revoked: number }>(`/api/admin/shares/${shareId}`, { method: 'DELETE' }),
 
-  listApiKeys: () => req<{ api_keys: ApiKeyRecord[] }>('/api/admin/api-keys'),
-  createApiKey: (name: string) =>
+  listApiKeys: (allKeys = false) =>
+    req<{ api_keys: ApiKeyRecord[] }>(`/api/admin/api-keys${allKeys ? '?all_keys=true' : ''}`),
+  createApiKey: (name: string, projectSlug = '') =>
     req<{ key: string; api_key: ApiKeyRecord }>('/api/admin/api-keys', {
       method: 'POST',
-      body: JSON.stringify({ name }),
+      body: JSON.stringify({ name, project_slug: projectSlug }),
     }),
   revokeApiKey: (keyId: number) =>
     req<{ revoked: number }>(`/api/admin/api-keys/${keyId}`, { method: 'DELETE' }),
 
   getProjects: () => req<{ projects: ProjectSummary[] }>('/api/projects'),
+  createProject: (payload: { slug: string; name: string; description?: string }) =>
+    req<{ slug: string; name: string; description: string; storage_quota_mb: number }>('/api/projects', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  patchProject: (
+    slug: string,
+    payload: { name?: string; description?: string; storage_quota_mb?: number; owner_user_id?: number },
+  ) =>
+    req<{ slug: string; name: string; description: string; storage_quota_mb: number; storage_used_bytes: number }>(
+      `/api/projects/${encodeURIComponent(slug)}`,
+      { method: 'PATCH', body: JSON.stringify(payload) },
+    ),
+  deleteProject: (slug: string) =>
+    req<{ deleted: string }>(`/api/projects/${encodeURIComponent(slug)}`, { method: 'DELETE' }),
   getOverview: (slug: string) => req<ProjectOverviewPayload>(`/api/projects/${encodeURIComponent(slug)}/overview`),
   getReviews: (params: { project?: string; dept?: string; status?: string; agent?: string; q?: string }) => {
     const qs = new URLSearchParams()
@@ -208,10 +240,15 @@ export const api = {
     review_id?: string
     media_filename?: string
     attachment_data_url?: string | null
+    author_name?: string
   }) =>
     req<{ ticket: TicketItem }>('/api/tickets', {
       method: 'POST',
       body: JSON.stringify(payload),
+    }),
+  forwardTicket: (ticketId: string) =>
+    req<{ ticket: TicketItem }>(`/api/tickets/${encodeURIComponent(ticketId)}/forward`, {
+      method: 'POST',
     }),
   updateTicket: (
     ticketId: string,
@@ -234,6 +271,14 @@ export const api = {
     req<{ deleted: string }>(`/api/tickets/${encodeURIComponent(ticketId)}`, {
       method: 'DELETE',
     }),
+}
+
+export function formatBytes(bytes: number): string {
+  if (!bytes || bytes <= 0) return '0 B'
+  if (bytes < 1024) return `${bytes} B`
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`
 }
 
 export function normReviewId(s: string | undefined | null): string {

@@ -1,9 +1,10 @@
-"""Authentication, session management, API keys, scoped user grants & share links for Review Hub."""
+"""Authentication, session management, scoped API keys, project ownership & share links for Review Hub."""
 from __future__ import annotations
 
 import base64
 import hashlib
 import hmac
+import os
 import re
 import secrets
 import sqlite3
@@ -14,7 +15,7 @@ from typing import Any
 
 from fastapi import HTTPException, Request, Response
 
-from db import utc_now
+from db import DEFAULT_QUOTA_MB, MAX_FILE_MB, utc_now
 
 SESSION_COOKIE = "rh_session"
 SHARE_COOKIE = "rh_share"
@@ -41,20 +42,34 @@ class Actor:
     user_id: int | None = None
     username: str = ""
     display_name: str = ""
+    creator_role: str = ""  # for agents: 'owner' | 'friend'
+    can_create_projects: bool = False
+    scoped_project_slug: str = ""  # for project-locked API keys
     api_key_id: int | None = None
     api_key_name: str = ""
     share_id: int | None = None
     share_token: str = ""
     share_label: str = ""
     grants: list[Grant] = field(default_factory=list)
+    owned_projects: set[str] = field(default_factory=set)
 
     @property
-    def is_privileged(self) -> bool:
-        return self.kind in ("owner", "agent", "setup_open")
+    def is_site_admin(self) -> bool:
+        return self.kind in ("owner", "setup_open")
 
     @property
     def is_owner(self) -> bool:
-        return self.kind in ("owner", "setup_open")
+        """True for the global site admin (or pre-setup bootstrap)."""
+        return self.is_site_admin
+
+    @property
+    def is_admin_agent(self) -> bool:
+        return self.kind == "agent" and self.creator_role == "owner"
+
+    @property
+    def is_privileged(self) -> bool:
+        """True for site admin or site-admin agent (legacy global helper; prefer per-project checks)."""
+        return self.kind in ("owner", "setup_open") or self.is_admin_agent
 
     @property
     def is_authenticated(self) -> bool:
@@ -96,6 +111,24 @@ def normalize_username(raw: str) -> str:
     return u
 
 
+def get_client_ip(request: Request) -> str:
+    """Proxy-aware client IP extraction for rate limiting behind Cloudflare/Caddy/Nginx."""
+    trust_proxy = os.environ.get("REVIEW_HUB_TRUST_PROXY", "auto").strip().lower()
+    if trust_proxy != "false":
+        cf_ip = request.headers.get("cf-connecting-ip", "").strip()
+        if cf_ip:
+            return cf_ip
+        xff = request.headers.get("x-forwarded-for", "").strip()
+        if xff:
+            first = xff.split(",")[0].strip()
+            if first:
+                return first
+        xri = request.headers.get("x-real-ip", "").strip()
+        if xri:
+            return xri
+    return request.client.host if request.client else "unknown"
+
+
 def check_login_rate_limit(client_ip: str) -> None:
     now = time.monotonic()
     recent = [t for t in _login_failures.get(client_ip, []) if now - t < LOGIN_WINDOW_SEC]
@@ -116,6 +149,11 @@ def clear_login_failures(client_ip: str) -> None:
 
 
 def is_https_request(request: Request) -> bool:
+    override = os.environ.get("REVIEW_HUB_COOKIE_SECURE", "auto").strip().lower()
+    if override == "true":
+        return True
+    if override == "false":
+        return False
     proto = request.headers.get("x-forwarded-proto", "").split(",")[0].strip().lower()
     return proto == "https" or request.url.scheme == "https"
 
@@ -160,13 +198,18 @@ def create_session(conn: sqlite3.Connection, user_id: int) -> str:
     return raw
 
 
-def create_api_key(conn: sqlite3.Connection, name: str, created_by: int | None = None) -> tuple[str, sqlite3.Row]:
+def create_api_key(
+    conn: sqlite3.Connection,
+    name: str,
+    created_by: int | None = None,
+    project_slug: str = "",
+) -> tuple[str, sqlite3.Row]:
     raw = f"rhk_{secrets.token_urlsafe(28)}"
     prefix = raw[:12]
     cur = conn.execute(
-        """INSERT INTO api_keys (name, key_prefix, key_hash, created_by, created_at)
-           VALUES (?, ?, ?, ?, ?)""",
-        (name.strip() or "Agent Key", prefix, sha256_hex(raw), created_by, utc_now()),
+        """INSERT INTO api_keys (name, key_prefix, key_hash, created_by, project_slug, created_at)
+           VALUES (?, ?, ?, ?, ?, ?)""",
+        (name.strip() or "Agent Key", prefix, sha256_hex(raw), created_by, project_slug.strip(), utc_now()),
     )
     row = conn.execute("SELECT * FROM api_keys WHERE id = ?", (cur.lastrowid,)).fetchone()
     return raw, row
@@ -192,6 +235,21 @@ def _load_user_grants(conn: sqlite3.Connection, user_id: int) -> list[Grant]:
     ]
 
 
+def _load_owned_projects(conn: sqlite3.Connection, user_id: int | None, include_unowned: bool = False) -> set[str]:
+    if user_id is None and not include_unowned:
+        return set()
+    if include_unowned and user_id is not None:
+        rows = conn.execute(
+            "SELECT slug FROM projects WHERE owner_user_id = ? OR owner_user_id IS NULL",
+            (user_id,),
+        ).fetchall()
+    elif include_unowned:
+        rows = conn.execute("SELECT slug FROM projects WHERE owner_user_id IS NULL").fetchall()
+    else:
+        rows = conn.execute("SELECT slug FROM projects WHERE owner_user_id = ?", (user_id,)).fetchall()
+    return {r["slug"] for r in rows}
+
+
 def _resolve_share_link(conn: sqlite3.Connection, token: str) -> sqlite3.Row | None:
     if not token:
         return None
@@ -204,6 +262,23 @@ def _resolve_share_link(conn: sqlite3.Connection, token: str) -> sqlite3.Row | N
     if row["expires_at"] and row["expires_at"] < utc_now():
         return None
     return row
+
+
+def build_user_actor(conn: sqlite3.Connection, user_row: sqlite3.Row) -> Actor:
+    is_admin = user_row["role"] == "owner"
+    grants = _load_user_grants(conn, user_row["id"])
+    owned = _load_owned_projects(conn, user_row["id"], include_unowned=is_admin)
+    can_create = bool(is_admin or dict(user_row).get("can_create_projects", 0))
+    return Actor(
+        kind="owner" if is_admin else "friend",
+        user_id=user_row["id"],
+        username=user_row["username"],
+        display_name=user_row["display_name"],
+        creator_role=user_row["role"],
+        can_create_projects=can_create,
+        grants=grants,
+        owned_projects=owned,
+    )
 
 
 def resolve_actor(request: Request, conn: sqlite3.Connection) -> Actor:
@@ -222,12 +297,34 @@ def resolve_actor(request: Request, conn: sqlite3.Connection) -> Actor:
         ).fetchone()
         if not row:
             raise HTTPException(401, "Invalid or revoked API key")
+        drow = dict(row)
+        created_by = drow.get("created_by")
+        scoped_slug = (drow.get("project_slug") or "").strip()
+        creator_role = "owner"
+        creator_username = ""
+        can_create = True
+        if created_by is not None:
+            creator = conn.execute("SELECT * FROM users WHERE id = ?", (created_by,)).fetchone()
+            if not creator or not creator["active"]:
+                raise HTTPException(401, "API key owner account is disabled or deleted")
+            creator_role = creator["role"]
+            creator_username = creator["username"]
+            can_create = bool(creator_role == "owner" or dict(creator).get("can_create_projects", 0))
+        owned = _load_owned_projects(conn, created_by, include_unowned=(creator_role == "owner"))
+        if scoped_slug:
+            owned = {s for s in owned if s == scoped_slug}
         conn.execute("UPDATE api_keys SET last_used_at = ? WHERE id = ?", (utc_now(), row["id"]))
         return Actor(
             kind="agent",
+            user_id=created_by,
+            username=creator_username,
             display_name=row["name"],
+            creator_role=creator_role,
+            can_create_projects=can_create,
+            scoped_project_slug=scoped_slug,
             api_key_id=row["id"],
             api_key_name=row["name"],
+            owned_projects=owned,
         )
 
     # 2. Browser user session cookie
@@ -241,14 +338,7 @@ def resolve_actor(request: Request, conn: sqlite3.Connection) -> Actor:
             (sha256_hex(sess_token),),
         ).fetchone()
         if row and row["expires_at"] > utc_now():
-            grants = [] if row["role"] == "owner" else _load_user_grants(conn, row["id"])
-            return Actor(
-                kind="owner" if row["role"] == "owner" else "friend",
-                user_id=row["id"],
-                username=row["username"],
-                display_name=row["display_name"],
-                grants=grants,
-            )
+            return build_user_actor(conn, row)
 
     # 3. Scoped share link (header, query param, or cookie)
     share_token = (
@@ -277,7 +367,14 @@ def resolve_actor(request: Request, conn: sqlite3.Connection) -> Actor:
 
     # 4. Pre-setup bootstrap grace mode when zero users exist in DB
     if not has_any_users(conn):
-        return Actor(kind="setup_open", display_name="Owner")
+        all_slugs = {r["slug"] for r in conn.execute("SELECT slug FROM projects").fetchall()}
+        return Actor(
+            kind="setup_open",
+            display_name="Owner",
+            creator_role="owner",
+            can_create_projects=True,
+            owned_projects=all_slugs,
+        )
 
     return Actor(kind="anonymous")
 
@@ -287,28 +384,79 @@ def require_authenticated(actor: Actor) -> None:
         raise HTTPException(401, "Authentication required")
 
 
+def require_site_admin(actor: Actor) -> None:
+    if not actor.is_authenticated:
+        raise HTTPException(401, "Authentication required")
+    if not actor.is_site_admin:
+        raise HTTPException(403, "Site admin permission required")
+
+
+# Backwards-compatible aliases
+require_owner = require_site_admin
+
+
 def require_privileged(actor: Actor) -> None:
     if not actor.is_authenticated:
         raise HTTPException(401, "Authentication required")
     if not actor.is_privileged:
-        raise HTTPException(403, "Owner or agent permission required")
+        raise HTTPException(403, "Admin or agent permission required")
 
 
-def require_owner(actor: Actor) -> None:
+def owns_project(actor: Actor, project_slug: str) -> bool:
+    if not actor.is_authenticated or not project_slug:
+        return False
+    if actor.kind == "setup_open":
+        return True
+    return project_slug in actor.owned_projects
+
+
+def require_project_owner(actor: Actor, project_slug: str) -> None:
+    require_authenticated(actor)
+    if not owns_project(actor, project_slug):
+        raise HTTPException(403, f"Project owner permission required for '{project_slug}'")
+
+
+def can_create_project(actor: Actor, slug: str = "") -> bool:
     if not actor.is_authenticated:
-        raise HTTPException(401, "Authentication required")
-    if not actor.is_owner:
-        raise HTTPException(403, "Owner permission required")
+        return False
+    if actor.kind == "setup_open":
+        return True
+    if actor.kind == "share":
+        return False
+    if actor.kind == "agent":
+        if actor.scoped_project_slug and slug and actor.scoped_project_slug != slug:
+            return False
+        return actor.can_create_projects or actor.is_admin_agent
+    return actor.is_site_admin or actor.can_create_projects
+
+
+def permission_for_project(actor: Actor, project_slug: str) -> str | None:
+    """Return 'owner' | 'commenter' | 'viewer' | None at the project level."""
+    if not actor.is_authenticated or not project_slug:
+        return None
+    if owns_project(actor, project_slug):
+        return "owner"
+    if actor.kind == "agent":
+        return None
+    best: str | None = None
+    for g in actor.grants:
+        if g.scope_type == "project" and g.scope_value == project_slug:
+            if g.permission == "commenter":
+                return "commenter"
+            best = "viewer"
+    return best
 
 
 def permission_for_review(actor: Actor, review_row: sqlite3.Row | dict[str, Any]) -> str | None:
     """Return 'owner' | 'commenter' | 'viewer' | None for the given review."""
-    if actor.is_privileged:
-        return "owner"
     if not actor.is_authenticated:
         return None
-    best: str | None = None
     proj = review_row["project_slug"]
+    if owns_project(actor, proj):
+        return "owner"
+    if actor.kind == "agent":
+        return None
+    best: str | None = None
     tk = review_row["thread_key"]
     rid = review_row["id"]
     for g in actor.grants:
@@ -327,9 +475,11 @@ def permission_for_review(actor: Actor, review_row: sqlite3.Row | dict[str, Any]
 
 
 def accessible_project_slugs(actor: Actor, conn: sqlite3.Connection) -> set[str]:
-    if actor.is_privileged:
+    if actor.kind == "setup_open":
         return {r["slug"] for r in conn.execute("SELECT slug FROM projects").fetchall()}
-    slugs: set[str] = set()
+    slugs: set[str] = set(actor.owned_projects)
+    if actor.kind == "agent":
+        return slugs
     for g in actor.grants:
         if g.scope_type == "project":
             slugs.add(g.scope_value)
@@ -344,17 +494,26 @@ def accessible_project_slugs(actor: Actor, conn: sqlite3.Connection) -> set[str]
 
 def serialize_actor(actor: Actor, conn: sqlite3.Connection) -> dict[str, Any]:
     needs_setup = not has_any_users(conn)
+    is_admin = actor.kind == "owner" or needs_setup
+    can_create = bool(is_admin or actor.can_create_projects)
+    has_owned = bool(actor.owned_projects) or is_admin
     return {
         "needs_setup": needs_setup,
         "authenticated": actor.is_authenticated and actor.kind != "setup_open",
         "kind": actor.kind,
-        "is_owner": actor.kind == "owner" or needs_setup,
-        "is_privileged": actor.is_privileged,
+        "is_owner": is_admin,
+        "is_site_admin": is_admin,
+        "is_privileged": is_admin or has_owned,
+        "can_create_projects": can_create,
+        "owned_projects": sorted(actor.owned_projects),
+        "default_quota_mb": DEFAULT_QUOTA_MB,
+        "max_file_mb": MAX_FILE_MB,
         "user": {
             "id": actor.user_id,
             "username": actor.username,
             "display_name": actor.display_name,
-            "role": "owner" if actor.is_owner else actor.kind,
+            "role": "owner" if is_admin else actor.kind,
+            "can_create_projects": can_create,
         }
         if actor.is_authenticated
         else None,

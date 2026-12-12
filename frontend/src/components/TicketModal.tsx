@@ -15,8 +15,9 @@ interface TicketModalProps {
   linkedReviewTitle?: string
   linkedMediaFilename?: string
   initialDetailsPrefix?: string
+  isGuestShare?: boolean
   onClose: () => void
-  onCreated: () => void
+  onCreated: (isAdvisory: boolean) => void
 }
 
 export function TicketModal({
@@ -31,30 +32,44 @@ export function TicketModal({
   linkedReviewTitle,
   linkedMediaFilename,
   initialDetailsPrefix,
+  isGuestShare = false,
   onClose,
   onCreated,
 }: TicketModalProps) {
-  const defaultTargetSlug = projectSlug && projectSlug !== 'all' ? projectSlug : projects[0]?.slug || 'default'
+  const commentableProjects = projects.filter(
+    (p) => p.my_permission === 'owner' || p.my_permission === 'commenter' || p.slug === projectSlug,
+  )
+  const defaultTargetSlug =
+    projectSlug && projectSlug !== 'all' ? projectSlug : commentableProjects[0]?.slug || projects[0]?.slug || 'default'
   const [targetProject, setTargetProject] = useState(defaultTargetSlug)
+  const targetObj = projects.find((p) => p.slug === targetProject)
+  const isAdvisory = targetObj ? targetObj.my_permission !== 'owner' : isGuestShare
+
   const [title, setTitle] = useState('')
-  const [type, setType] = useState('task')
+  const [type, setType] = useState(isAdvisory ? 'idea' : 'task')
   const [area, setArea] = useState(defaultArea || 'unsure')
   const [priority, setPriority] = useState('soon')
   const [milestone, setMilestone] = useState('producer decides')
   const [details, setDetails] = useState('')
+  const [authorName, setAuthorName] = useState(() => localStorage.getItem('rh_guest_name') || '')
   const [attachmentDataUrl, setAttachmentDataUrl] = useState<string | null>(null)
   const [saving, setSaving] = useState(false)
   const [err, setErr] = useState('')
 
   useEffect(() => {
     if (open) {
-      setTargetProject(projectSlug && projectSlug !== 'all' ? projectSlug : projects[0]?.slug || 'default')
+      const slug =
+        projectSlug && projectSlug !== 'all' ? projectSlug : commentableProjects[0]?.slug || projects[0]?.slug || 'default'
+      setTargetProject(slug)
+      const proj = projects.find((p) => p.slug === slug)
+      const adv = proj ? proj.my_permission !== 'owner' : isGuestShare
+      setType(adv ? 'idea' : 'task')
       setArea(defaultArea || 'unsure')
       setDetails(initialDetailsPrefix || '')
       setAttachmentDataUrl(null)
       setErr('')
     }
-  }, [open, defaultArea, projectSlug, projects, initialDetailsPrefix])
+  }, [open, defaultArea, projectSlug, projects, initialDetailsPrefix, isGuestShare]) // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
     if (!open) return
@@ -109,25 +124,29 @@ export function TicketModal({
     setSaving(true)
     setErr('')
     try {
+      if (isGuestShare && authorName.trim()) {
+        localStorage.setItem('rh_guest_name', authorName.trim())
+      }
       await api.createTicket({
         project_slug: targetProject,
         title: title.trim(),
         type,
         area,
         priority,
-        milestone,
+        milestone: isAdvisory ? 'producer decides' : milestone,
         details: details.trim(),
         review_id: linkedReviewId || '',
         media_filename: linkedMediaFilename || '',
         attachment_data_url: attachmentDataUrl,
+        author_name: isGuestShare ? authorName.trim() : '',
       })
       setTitle('')
       setDetails('')
       setAttachmentDataUrl(null)
-      onCreated()
+      onCreated(isAdvisory)
       onClose()
     } catch (ex) {
-      setErr(String(ex))
+      setErr(String(ex).replace(/^Error:\s*\d+:\s*/, ''))
     } finally {
       setSaving(false)
     }
@@ -137,18 +156,39 @@ export function TicketModal({
     <div className="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="ticket-modal-title">
       <form className="modal" onSubmit={submit}>
         <div className="modal-head">
-          <span id="ticket-modal-title">New Ticket — {projectSlug === 'all' ? 'Choose Project' : projectName}</span>
+          <span id="ticket-modal-title">
+            {isAdvisory ? 'Suggest Idea / Ticket' : 'New Ticket'} — {projectSlug === 'all' ? 'Choose Project' : targetObj?.name || projectName}
+          </span>
           <button type="button" className="btn ghost sm" onClick={onClose} aria-label="Close">
             <X size={15} />
           </button>
         </div>
         <div className="modal-body">
-          {(projectSlug === 'all' || projects.length > 1) && (
+          {isAdvisory && (
+            <div className="draft-banner" style={{ marginBottom: 4 }}>
+              <span>
+                Your suggestion goes into the game owner&apos;s triage queue clearly labeled with your name. They can send it to their AI agents with one click.
+              </span>
+            </div>
+          )}
+          {isGuestShare && (
             <label>
-              Project
+              Your Name
+              <input
+                value={authorName}
+                onChange={(e) => setAuthorName(e.target.value)}
+                placeholder="Your name (shown to the game owner)"
+              />
+            </label>
+          )}
+          {(projectSlug === 'all' || commentableProjects.length > 1) && !linkedReviewId && (
+            <label>
+              Game / Project
               <select value={targetProject} onChange={(e) => setTargetProject(e.target.value)}>
-                {projects.map((p) => (
-                  <option key={p.slug} value={p.slug}>{p.name}</option>
+                {commentableProjects.map((p) => (
+                  <option key={p.slug} value={p.slug}>
+                    {p.name}{p.my_permission !== 'owner' ? ' (Friend game — idea)' : ''}
+                  </option>
                 ))}
               </select>
             </label>
@@ -160,14 +200,14 @@ export function TicketModal({
               autoFocus
               value={title}
               onChange={(e) => setTitle(e.target.value)}
-              placeholder="One line: what you want or what's wrong"
+              placeholder={isAdvisory ? 'One line: your idea, feedback, or bug spotted' : "One line: what you want or what's wrong"}
             />
           </label>
           <div className="modal-grid-2">
             <label>
               Type
               <select value={type} onChange={(e) => setType(e.target.value)}>
-                {['bug', 'idea', 'art note', 'task', 'question'].map((x) => (
+                {['idea', 'bug', 'art note', 'task', 'question'].map((x) => (
                   <option key={x} value={x}>{x}</option>
                 ))}
               </select>
@@ -190,14 +230,16 @@ export function TicketModal({
                 ))}
               </select>
             </label>
-            <label>
-              Milestone
-              <select value={milestone} onChange={(e) => setMilestone(e.target.value)}>
-                {milestoneOptions.map((x) => (
-                  <option key={x} value={x}>{x}</option>
-                ))}
-              </select>
-            </label>
+            {!isAdvisory && (
+              <label>
+                Milestone
+                <select value={milestone} onChange={(e) => setMilestone(e.target.value)}>
+                  {milestoneOptions.map((x) => (
+                    <option key={x} value={x}>{x}</option>
+                  ))}
+                </select>
+              </label>
+            )}
           </div>
           <label>
             Details
@@ -254,7 +296,7 @@ export function TicketModal({
         <div className="modal-actions">
           <button type="button" className="btn" onClick={onClose}>Cancel</button>
           <button type="submit" className="btn primary" disabled={saving}>
-            {saving ? 'Saving…' : 'Create Ticket'}
+            {saving ? 'Saving…' : isAdvisory ? 'Send Idea to Triage' : 'Create Ticket'}
           </button>
         </div>
       </form>

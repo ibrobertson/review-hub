@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from 'react'
 import { Check, ClipboardCopy, Link2, Share2, Trash2, UserPlus, X } from 'lucide-react'
-import type { ShareLinkRecord, UserRecord } from '../types'
+import type { DirectoryUser, ShareLinkRecord } from '../types'
 import { api, formatRelativeTime } from '../api'
 
 interface ShareModalProps {
@@ -27,7 +27,7 @@ export function ShareModal({
   const [label, setLabel] = useState('')
   const [expiresDays, setExpiresDays] = useState<string>('7')
   const [shares, setShares] = useState<ShareLinkRecord[]>([])
-  const [friends, setFriends] = useState<UserRecord[]>([])
+  const [friends, setFriends] = useState<DirectoryUser[]>([])
   const [grantUserId, setGrantUserId] = useState<string>('')
   const [grantPerm, setGrantPerm] = useState<'commenter' | 'viewer'>('commenter')
   const [busy, setBusy] = useState(false)
@@ -38,10 +38,10 @@ export function ShareModal({
     try {
       const [sRes, uRes] = await Promise.all([
         api.listShares({ review_id: reviewId }),
-        api.listUsers(),
+        api.listDirectoryUsers(),
       ])
       setShares(sRes.shares)
-      const friendList = uRes.users.filter((u) => u.role === 'friend' && u.active)
+      const friendList = uRes.users
       setFriends(friendList)
       if (friendList.length > 0 && !grantUserId) setGrantUserId(String(friendList[0].id))
     } catch (ex) {

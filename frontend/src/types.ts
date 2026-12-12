@@ -17,6 +17,12 @@ export interface ProjectSummary {
   pending_decisions_count: number
   needs_you_count: number
   latest_activity: string
+  my_permission: 'owner' | 'commenter' | 'viewer'
+  owner_user_id?: number | null
+  owner_username?: string
+  owner_display_name?: string
+  storage_used_bytes?: number
+  storage_quota_mb?: number
 }
 
 export interface ReviewQuestion {
@@ -158,6 +164,11 @@ export interface TicketItem {
   attachment_url?: string
   status: string
   filed_as: string
+  author_name?: string
+  author_user_id?: number | null
+  author_role?: 'owner' | 'friend' | 'guest'
+  advisory?: boolean
+  forwarded_at?: string | null
   collected_at: string | null
   collected_by: string
   created_at: string
@@ -250,6 +261,10 @@ export interface ProjectOverviewPayload {
     name: string
     milestone: string
     board_updated_at: string
+    my_permission?: 'owner' | 'commenter' | 'viewer'
+    storage_used_bytes?: number
+    storage_quota_mb?: number
+    owner_display_name?: string
   }
   counts: {
     total_reviews: number
@@ -284,6 +299,8 @@ export interface BoardPayload {
 export interface GrantRecord {
   id?: number
   user_id?: number
+  username?: string
+  display_name?: string
   scope_type: 'project' | 'thread' | 'review'
   project_slug: string
   scope_value: string
@@ -296,12 +313,18 @@ export interface AuthState {
   authenticated: boolean
   kind: 'owner' | 'agent' | 'friend' | 'share' | 'setup_open' | 'anonymous'
   is_owner: boolean
+  is_site_admin: boolean
   is_privileged: boolean
+  can_create_projects: boolean
+  owned_projects: string[]
+  default_quota_mb?: number
+  max_file_mb?: number
   user: {
     id: number | null
     username: string
     display_name: string
     role: string
+    can_create_projects?: boolean
   } | null
   share: {
     id: number
@@ -319,9 +342,33 @@ export interface UserRecord {
   username: string
   display_name: string
   role: 'owner' | 'friend'
+  can_create_projects: boolean
   active: boolean
   created_at: string
+  owned_projects?: string[]
+  storage_used_bytes?: number
   grants: GrantRecord[]
+}
+
+export interface DirectoryUser {
+  id: number
+  username: string
+  display_name: string
+  role: 'owner' | 'friend'
+}
+
+export interface AdminProjectRecord {
+  slug: string
+  name: string
+  description: string
+  owner_user_id: number | null
+  owner_username: string
+  owner_display_name: string
+  storage_used_bytes: number
+  storage_quota_mb: number
+  review_count: number
+  grant_count: number
+  created_at: string
 }
 
 export interface ShareLinkRecord {
@@ -343,6 +390,10 @@ export interface ApiKeyRecord {
   id: number
   name: string
   key_prefix: string
+  project_slug?: string
+  created_by?: number | null
+  owner_username?: string
+  owner_display_name?: string
   last_used_at: string
   revoked: boolean
   created_at: string

@@ -312,11 +312,20 @@ export function BoardView({ projectSlug, refreshKey = 0, onOpenDept, onOpenRevie
                   <td className="mono">{t.id}</td>
                   <td>
                     {t.title}
-                    <div className="muted" style={{ fontSize: 11 }}>{formatRelativeTime(t.created_at)}</div>
+                    <div className="row-meta" style={{ marginTop: 3 }}>
+                      {t.advisory && t.author_name && (
+                        <span className="pill amber">From {t.author_name}</span>
+                      )}
+                      <span className="muted" style={{ fontSize: 11 }}>{formatRelativeTime(t.created_at)}</span>
+                    </div>
                   </td>
                   <td>{t.area}</td>
                   <td><span className={`pill ${t.priority === 'now' ? 'red' : ''}`}>{t.priority}</span></td>
-                  <td><span className={`pill ${statusPillClass(t.status)}`}>{t.status}</span></td>
+                  <td>
+                    <span className={`pill ${t.advisory && !t.forwarded_at ? 'amber' : statusPillClass(t.status)}`}>
+                      {t.advisory && !t.forwarded_at ? 'friend idea' : t.status}
+                    </span>
+                  </td>
                   <td className="mono">{t.filed_as || '—'}</td>
                 </tr>
               ))}

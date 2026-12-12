@@ -1,7 +1,10 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
 import {
   Check,
   ClipboardCopy,
+  FolderPlus,
+  Gamepad2,
+  HardDrive,
   KeyRound,
   Link2,
   Plus,
@@ -10,26 +13,68 @@ import {
   UserPlus,
   Users,
 } from 'lucide-react'
-import type { ApiKeyRecord, ProjectSummary, ReviewSummary, ShareLinkRecord, UserRecord } from '../types'
-import { api, formatRelativeTime } from '../api'
+import type {
+  AdminProjectRecord,
+  ApiKeyRecord,
+  AuthState,
+  DirectoryUser,
+  GrantRecord,
+  ProjectSummary,
+  ReviewSummary,
+  ShareLinkRecord,
+  UserRecord,
+} from '../types'
+import { api, formatBytes, formatRelativeTime } from '../api'
 
 interface AdminViewProps {
+  auth: AuthState
   projects: ProjectSummary[]
   reviews: ReviewSummary[]
   onFlash: (msg: string) => void
+  onProjectsChanged: (selectSlug?: string) => Promise<void> | void
 }
 
-export function AdminView({ projects, reviews, onFlash }: AdminViewProps) {
-  const [tab, setTab] = useState<'users' | 'shares' | 'keys'>('users')
+function slugifyName(s: string): string {
+  return s
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+}
+
+export function AdminView({ auth, projects, reviews, onFlash, onProjectsChanged }: AdminViewProps) {
+  const isSiteAdmin = Boolean(auth.is_site_admin || auth.is_owner)
+  const canCreate = Boolean(auth.can_create_projects || isSiteAdmin)
+  const ownedProjects = useMemo(() => projects.filter((p) => p.my_permission === 'owner'), [projects])
+
+  const [tab, setTab] = useState<'games' | 'keys' | 'shares' | 'users' | 'storage'>(isSiteAdmin ? 'users' : 'games')
   const [users, setUsers] = useState<UserRecord[]>([])
+  const [directory, setDirectory] = useState<DirectoryUser[]>([])
   const [shares, setShares] = useState<ShareLinkRecord[]>([])
   const [keys, setKeys] = useState<ApiKeyRecord[]>([])
+  const [showAllKeys, setShowAllKeys] = useState(false)
+  const [adminProjects, setAdminProjects] = useState<AdminProjectRecord[]>([])
+  const [serverTotalBytes, setServerTotalBytes] = useState(0)
+  const [grantsByProject, setGrantsByProject] = useState<Record<string, GrantRecord[]>>({})
   const [loading, setLoading] = useState(true)
   const [err, setErr] = useState('')
 
-  // Create Friend form
-  const [newUser, setNewUser] = useState({ username: '', displayName: '', password: '' })
-  // Add grant state per user
+  // Create Game form
+  const [newGame, setNewGame] = useState({ name: '', slug: '', description: '' })
+  // Per-game friend share form
+  const [gameShareTarget, setGameShareTarget] = useState<{
+    slug: string
+    userId: string
+    permission: 'commenter' | 'viewer'
+  } | null>(null)
+
+  // Site Admin: Create Friend form
+  const [newUser, setNewUser] = useState({
+    username: '',
+    displayName: '',
+    password: '',
+    canCreateProjects: false,
+  })
+  // Site Admin: Add grant state per user
   const [grantTarget, setGrantTarget] = useState<{
     userId: number
     scopeType: 'project' | 'thread' | 'review'
@@ -40,6 +85,7 @@ export function AdminView({ projects, reviews, onFlash }: AdminViewProps) {
 
   // New API Key state
   const [newKeyName, setNewKeyName] = useState('')
+  const [newKeyProject, setNewKeyProject] = useState('')
   const [justCreatedKey, setJustCreatedKey] = useState('')
   const [copiedId, setCopiedId] = useState<string>('')
 
@@ -47,32 +93,96 @@ export function AdminView({ projects, reviews, onFlash }: AdminViewProps) {
     setLoading(true)
     setErr('')
     try {
-      const [uRes, sRes, kRes] = await Promise.all([
-        api.listUsers(),
-        api.listShares(),
-        api.listApiKeys(),
+      const [dirRes, sRes, kRes] = await Promise.all([
+        api.listDirectoryUsers().catch(() => ({ users: [] as DirectoryUser[] })),
+        api.listShares().catch(() => ({ shares: [] as ShareLinkRecord[] })),
+        api.listApiKeys(isSiteAdmin && showAllKeys).catch(() => ({ api_keys: [] as ApiKeyRecord[] })),
       ])
-      setUsers(uRes.users)
+      setDirectory(dirRes.users)
       setShares(sRes.shares)
       setKeys(kRes.api_keys)
+
+      // Load grants for each owned project
+      const grantEntries = await Promise.all(
+        ownedProjects.map(async (p) => {
+          try {
+            const gRes = await api.listProjectGrants(p.slug)
+            return [p.slug, gRes.grants] as const
+          } catch {
+            return [p.slug, [] as GrantRecord[]] as const
+          }
+        }),
+      )
+      setGrantsByProject(Object.fromEntries(grantEntries))
+
+      if (isSiteAdmin) {
+        const [uRes, pRes] = await Promise.all([api.listUsers(), api.listAdminProjects()])
+        setUsers(uRes.users)
+        setAdminProjects(pRes.projects)
+        setServerTotalBytes(pRes.total_storage_bytes)
+      }
     } catch (ex) {
-      setErr(String(ex))
+      setErr(String(ex).replace(/^Error:\s*\d+:\s*/, ''))
     } finally {
       setLoading(false)
     }
-  }, [])
+  }, [isSiteAdmin, showAllKeys, ownedProjects])
 
   useEffect(() => {
     loadAll()
   }, [loadAll])
 
+  const ownedReviews = useMemo(() => {
+    const ownedSet = new Set(ownedProjects.map((p) => p.slug))
+    return reviews.filter((r) => ownedSet.has(r.project_slug))
+  }, [reviews, ownedProjects])
+
   const uniqueThreads = Array.from(
     new Map(
-      reviews
+      ownedReviews
         .filter((r) => r.thread_key)
         .map((r) => [`${r.project_slug}:${r.thread_key}`, { project: r.project_slug, thread: r.thread_key, title: r.title }]),
     ).values(),
   )
+
+  const handleCreateGame = async (e: React.FormEvent) => {
+    e.preventDefault()
+    const name = newGame.name.trim()
+    const slug = slugifyName(newGame.slug.trim() || name)
+    if (!name || !slug) return
+    setErr('')
+    try {
+      const res = await api.createProject({
+        slug,
+        name,
+        description: newGame.description.trim(),
+      })
+      setNewGame({ name: '', slug: '', description: '' })
+      onFlash(`Created private game "${res.name}" (${res.slug})`)
+      await onProjectsChanged(res.slug)
+    } catch (ex) {
+      setErr(String(ex).replace(/^Error:\s*\d+:\s*/, ''))
+    }
+  }
+
+  const handleGrantGameFriend = async (e: React.FormEvent) => {
+    e.preventDefault()
+    if (!gameShareTarget || !gameShareTarget.userId) return
+    setErr('')
+    try {
+      await api.addGrant(Number(gameShareTarget.userId), {
+        scope_type: 'project',
+        project_slug: gameShareTarget.slug,
+        scope_value: gameShareTarget.slug,
+        permission: gameShareTarget.permission,
+      })
+      setGameShareTarget(null)
+      onFlash('Shared game with friend')
+      loadAll()
+    } catch (ex) {
+      setErr(String(ex).replace(/^Error:\s*\d+:\s*/, ''))
+    }
+  }
 
   const handleCreateUser = async (e: React.FormEvent) => {
     e.preventDefault()
@@ -83,8 +193,9 @@ export function AdminView({ projects, reviews, onFlash }: AdminViewProps) {
         username: newUser.username.trim().toLowerCase(),
         display_name: newUser.displayName.trim() || newUser.username.trim(),
         password: newUser.password,
+        can_create_projects: newUser.canCreateProjects,
       })
-      setNewUser({ username: '', displayName: '', password: '' })
+      setNewUser({ username: '', displayName: '', password: '', canCreateProjects: false })
       onFlash('Friend account created')
       loadAll()
     } catch (ex) {
@@ -107,7 +218,7 @@ export function AdminView({ projects, reviews, onFlash }: AdminViewProps) {
       onFlash('Permission grant added')
       loadAll()
     } catch (ex) {
-      setErr(String(ex))
+      setErr(String(ex).replace(/^Error:\s*\d+:\s*/, ''))
     }
   }
 
@@ -115,13 +226,14 @@ export function AdminView({ projects, reviews, onFlash }: AdminViewProps) {
     e.preventDefault()
     setErr('')
     try {
-      const res = await api.createApiKey(newKeyName.trim() || 'Agent Key')
+      const res = await api.createApiKey(newKeyName.trim() || 'Agent Key', newKeyProject)
       setJustCreatedKey(res.key)
       setNewKeyName('')
+      setNewKeyProject('')
       onFlash('Agent API key created')
       loadAll()
     } catch (ex) {
-      setErr(String(ex))
+      setErr(String(ex).replace(/^Error:\s*\d+:\s*/, ''))
     }
   }
 
@@ -131,28 +243,44 @@ export function AdminView({ projects, reviews, onFlash }: AdminViewProps) {
     window.setTimeout(() => setCopiedId((cur) => (cur === key ? '' : cur)), 2000)
   }
 
+  const defaultQuotaMb = auth.default_quota_mb ?? 500
+  const maxFileMb = auth.max_file_mb ?? 100
+  const hubOrigin = window.location.origin
+
   return (
     <>
       <div className="page-title">
         <div>
-          <div className="eyebrow">OWNER / SECURITY</div>
-          <h1>Access &amp; Sharing</h1>
+          <div className="eyebrow">{isSiteAdmin ? 'SITE ADMIN / STUDIO' : 'CREATOR / STUDIO'}</div>
+          <h1>{isSiteAdmin ? 'Admin, Games & Sharing' : 'My Games, Sharing & Agent Keys'}</h1>
           <p className="subtitle">
-            Manage Friend accounts, scoped project/thread/review permissions, secret Share Links, and Agent API keys.
+            {isSiteAdmin
+              ? 'Manage friend accounts, per-user game-creation toggles, per-game storage quotas, share links, and Agent API keys.'
+              : 'Create your own private games, share them with friends for feedback & ideas, and generate Agent API keys scoped strictly to your games.'}
           </p>
         </div>
       </div>
 
       <div className="filters" style={{ marginTop: 0 }}>
-        <button className={`btn sm ${tab === 'users' ? 'selected' : ''}`} onClick={() => setTab('users')}>
-          <Users size={13} /> Users &amp; Grants ({users.length})
-        </button>
-        <button className={`btn sm ${tab === 'shares' ? 'selected' : ''}`} onClick={() => setTab('shares')}>
-          <Link2 size={13} /> Active Share Links ({shares.length})
+        <button className={`btn sm ${tab === 'games' ? 'selected' : ''}`} onClick={() => setTab('games')}>
+          <Gamepad2 size={13} /> My Games ({ownedProjects.length})
         </button>
         <button className={`btn sm ${tab === 'keys' ? 'selected' : ''}`} onClick={() => setTab('keys')}>
           <KeyRound size={13} /> Agent API Keys ({keys.filter((k) => !k.revoked).length})
         </button>
+        <button className={`btn sm ${tab === 'shares' ? 'selected' : ''}`} onClick={() => setTab('shares')}>
+          <Link2 size={13} /> Share Links ({shares.length})
+        </button>
+        {isSiteAdmin && (
+          <>
+            <button className={`btn sm ${tab === 'users' ? 'selected' : ''}`} onClick={() => setTab('users')}>
+              <Users size={13} /> Users &amp; Grants ({users.length})
+            </button>
+            <button className={`btn sm ${tab === 'storage' ? 'selected' : ''}`} onClick={() => setTab('storage')}>
+              <HardDrive size={13} /> Server Storage ({adminProjects.length})
+            </button>
+          </>
+        )}
       </div>
 
       {err && (
@@ -162,227 +290,341 @@ export function AdminView({ projects, reviews, onFlash }: AdminViewProps) {
       )}
 
       {loading ? (
-        <p className="muted">Loading security settings…</p>
-      ) : tab === 'users' ? (
+        <p className="muted">Loading settings…</p>
+      ) : tab === 'games' ? (
         <>
-          <form className="panel" style={{ padding: 16, marginBottom: 18 }} onSubmit={handleCreateUser}>
-            <div className="eyebrow" style={{ marginBottom: 10 }}>Create Friend Account</div>
-            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
-              <input
-                required
-                placeholder="username (e.g. alex)"
-                value={newUser.username}
-                onChange={(e) => setNewUser({ ...newUser, username: e.target.value })}
-                style={{ padding: '7px 9px', minWidth: 150 }}
-              />
-              <input
-                placeholder="Display name (e.g. Alex)"
-                value={newUser.displayName}
-                onChange={(e) => setNewUser({ ...newUser, displayName: e.target.value })}
-                style={{ padding: '7px 9px', minWidth: 160 }}
-              />
-              <input
-                required
-                type="password"
-                placeholder="Temporary password (6+ chars)"
-                value={newUser.password}
-                onChange={(e) => setNewUser({ ...newUser, password: e.target.value })}
-                style={{ padding: '7px 9px', minWidth: 190 }}
-              />
-              <button type="submit" className="btn primary sm">
-                <UserPlus size={13} /> Add Friend
-              </button>
-            </div>
-          </form>
+          {canCreate && (
+            <form className="panel" style={{ padding: 16, marginBottom: 18 }} onSubmit={handleCreateGame}>
+              <div className="eyebrow" style={{ marginBottom: 8 }}>Create New Game (Private Until Shared)</div>
+              <p className="muted" style={{ fontSize: 12, marginBottom: 10 }}>
+                New games start private to you and your AI agents.{' '}
+                {isSiteAdmin
+                  ? `Your games have unlimited storage (max ${maxFileMb} MB/file).`
+                  : `Storage limit: ${defaultQuotaMb} MB per game, max ${maxFileMb} MB per file.`}
+              </p>
+              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+                <input
+                  required
+                  placeholder="Game title (e.g. Starlight Drift)"
+                  value={newGame.name}
+                  onChange={(e) =>
+                    setNewGame((cur) => ({
+                      ...cur,
+                      name: e.target.value,
+                      slug: cur.slug === slugifyName(cur.name) ? slugifyName(e.target.value) : cur.slug,
+                    }))
+                  }
+                  style={{ padding: '7px 9px', minWidth: 200 }}
+                />
+                <input
+                  placeholder="slug (e.g. starlight-drift)"
+                  value={newGame.slug}
+                  onChange={(e) => setNewGame({ ...newGame, slug: e.target.value })}
+                  style={{ padding: '7px 9px', minWidth: 160 }}
+                />
+                <input
+                  placeholder="Short description (optional)"
+                  value={newGame.description}
+                  onChange={(e) => setNewGame({ ...newGame, description: e.target.value })}
+                  style={{ padding: '7px 9px', flex: 1, minWidth: 200 }}
+                />
+                <button type="submit" className="btn primary sm">
+                  <FolderPlus size={13} /> Create Game
+                </button>
+              </div>
+            </form>
+          )}
 
-          <div className="queue">
-            {users.map((u) => (
-              <div className="decision-card" key={u.id}>
-                <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                  {u.role === 'owner' ? <Shield size={15} color="var(--orange)" /> : <Users size={15} color="var(--blue)" />}
-                  <strong>{u.display_name}</strong>
-                  <span className="muted mono">@{u.username}</span>
-                  <span className={`pill ${u.role === 'owner' ? 'green' : 'blue'}`}>{u.role}</span>
-                  {!u.active && <span className="pill red">Disabled</span>}
-                  <div style={{ marginLeft: 'auto', display: 'flex', gap: 6 }}>
-                    {u.role === 'friend' && (
-                      <>
+          {ownedProjects.length === 0 ? (
+            <div className="panel" style={{ padding: 28, textAlign: 'center' }}>
+              <Gamepad2 size={24} className="muted" style={{ marginBottom: 8 }} />
+              <div style={{ fontWeight: 600 }}>You don&apos;t own any games yet</div>
+              <p className="subtitle" style={{ marginTop: 4 }}>
+                {canCreate
+                  ? 'Create one above, or generate an Agent API key and let your AI agent upload its first review.'
+                  : 'Ask the server admin to enable game creation on your account.'}
+              </p>
+            </div>
+          ) : (
+            <div className="queue">
+              {ownedProjects.map((p) => {
+                const used = p.storage_used_bytes || 0
+                const quotaMb = p.storage_quota_mb || 0
+                const pct = quotaMb > 0 ? Math.min(100, Math.round((used / (quotaMb * 1024 * 1024)) * 100)) : 0
+                const pGrants = grantsByProject[p.slug] || []
+                return (
+                  <div className="decision-card" key={p.slug}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                      <Gamepad2 size={15} color="var(--orange)" />
+                      <strong>{p.name}</strong>
+                      <span className="pill mono">{p.slug}</span>
+                      <span className="pill">{p.review_count} review{p.review_count === 1 ? '' : 's'}</span>
+                      <span className="pill blue">
+                        {formatBytes(used)}
+                        {quotaMb > 0 ? ` / ${quotaMb} MB` : ' · unlimited'}
+                      </span>
+                      <div style={{ marginLeft: 'auto', display: 'flex', gap: 6 }}>
                         <button
                           className="btn sm"
-                          onClick={() =>
-                            setGrantTarget({
-                              userId: u.id,
-                              scopeType: 'project',
-                              projectSlug: projects[0]?.slug || '',
-                              scopeValue: projects[0]?.slug || '',
-                              permission: 'commenter',
-                            })
-                          }
+                          onClick={() => onProjectsChanged(p.slug)}
                         >
-                          <Plus size={12} /> Grant Access
+                          Open
                         </button>
+                        {directory.length > 0 && (
+                          <button
+                            className="btn sm"
+                            onClick={() =>
+                              setGameShareTarget({
+                                slug: p.slug,
+                                userId: String(directory[0].id),
+                                permission: 'commenter',
+                              })
+                            }
+                          >
+                            <UserPlus size={12} /> Share with Friend
+                          </button>
+                        )}
                         <button
                           className="btn ghost sm"
+                          title="Delete game and all its media"
                           onClick={async () => {
-                            const pw = window.prompt(`New password for @${u.username} (6+ chars):`)
-                            if (!pw) return
-                            await api.updateUser(u.id, { password: pw })
-                            onFlash(`Password updated for @${u.username}`)
-                          }}
-                        >
-                          Reset PW
-                        </button>
-                        <button
-                          className="btn ghost sm"
-                          onClick={async () => {
-                            await api.updateUser(u.id, { active: !u.active })
-                            onFlash(u.active ? `Disabled @${u.username}` : `Re-enabled @${u.username}`)
+                            if (!window.confirm(`Permanently delete game "${p.name}" (${p.slug}) and all its reviews/media?`)) return
+                            await api.deleteProject(p.slug)
+                            onFlash(`Deleted game "${p.name}"`)
+                            await onProjectsChanged()
                             loadAll()
                           }}
-                        >
-                          {u.active ? 'Disable' : 'Enable'}
-                        </button>
-                        <button
-                          className="btn ghost sm"
-                          onClick={async () => {
-                            if (!window.confirm(`Delete friend account @${u.username}?`)) return
-                            await api.deleteUser(u.id)
-                            onFlash(`Deleted @${u.username}`)
-                            loadAll()
-                          }}
-                          title="Delete friend account"
                         >
                           <Trash2 size={12} />
                         </button>
-                      </>
-                    )}
-                  </div>
-                </div>
-
-                {u.role === 'friend' && (
-                  <div style={{ marginTop: 10 }}>
-                    {u.grants.length === 0 ? (
-                      <div className="muted" style={{ fontSize: 11.5 }}>
-                        No grants yet — this user cannot see any projects or reviews until granted access.
                       </div>
-                    ) : (
-                      <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-                        {u.grants.map((g) => (
-                          <span className="pill" key={g.id} style={{ gap: 6 }}>
-                            <strong>{g.scope_type}:</strong> {g.scope_value}
-                            <span className={`pill ${g.permission === 'commenter' ? 'amber' : 'blue'}`} style={{ padding: '0 5px' }}>
-                              {g.permission}
+                    </div>
+
+                    {quotaMb > 0 && (
+                      <div style={{ marginTop: 8, maxWidth: 340 }}>
+                        <div className="progress-track" style={{ height: 5 }}>
+                          <div
+                            className="progress-fill"
+                            style={{
+                              width: `${pct}%`,
+                              background: pct >= 90 ? 'var(--red)' : pct >= 75 ? 'var(--amber)' : undefined,
+                            }}
+                          />
+                        </div>
+                      </div>
+                    )}
+
+                    <div style={{ marginTop: 10 }}>
+                      {pGrants.length === 0 ? (
+                        <div className="muted" style={{ fontSize: 11.5 }}>
+                          Private — only visible to you (and your agents). Share with friends above or create a Share Link on any review.
+                        </div>
+                      ) : (
+                        <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                          {pGrants.map((g) => (
+                            <span className="pill" key={g.id} style={{ gap: 6 }}>
+                              <strong>{g.display_name || `@${g.username}`}</strong>
+                              <span className="muted">({g.scope_type})</span>
+                              <span className={`pill ${g.permission === 'commenter' ? 'amber' : 'blue'}`} style={{ padding: '0 5px' }}>
+                                {g.permission}
+                              </span>
+                              <button
+                                type="button"
+                                style={{ background: 'none', border: 0, color: 'var(--muted)', padding: 0, display: 'inline-flex' }}
+                                onClick={async () => {
+                                  if (!g.id) return
+                                  await api.deleteGrant(g.id)
+                                  onFlash('Friend access removed')
+                                  loadAll()
+                                }}
+                                title="Revoke friend access"
+                              >
+                                <Trash2 size={11} />
+                              </button>
                             </span>
-                            <button
-                              type="button"
-                              style={{ background: 'none', border: 0, color: 'var(--muted)', padding: 0, display: 'inline-flex' }}
-                              onClick={async () => {
-                                if (!g.id) return
-                                await api.deleteGrant(g.id)
-                                onFlash('Grant removed')
-                                loadAll()
-                              }}
-                              title="Remove grant"
-                            >
-                              <Trash2 size={11} />
-                            </button>
-                          </span>
-                        ))}
-                      </div>
-                    )}
+                          ))}
+                        </div>
+                      )}
 
-                    {grantTarget && grantTarget.userId === u.id && (
-                      <form onSubmit={handleAddGrant} className="share-box" style={{ marginTop: 10 }}>
-                        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
-                          <select
-                            value={grantTarget.scopeType}
-                            onChange={(e) => {
-                              const st = e.target.value as 'project' | 'thread' | 'review'
-                              const defaultVal =
-                                st === 'project'
-                                  ? projects[0]?.slug || ''
-                                  : st === 'thread'
-                                    ? uniqueThreads[0]?.thread || ''
-                                    : reviews[0]?.id || ''
-                              const defaultProj =
-                                st === 'project'
-                                  ? defaultVal
-                                  : st === 'thread'
-                                    ? uniqueThreads[0]?.project || ''
-                                    : reviews[0]?.project_slug || ''
-                              setGrantTarget({ ...grantTarget, scopeType: st, projectSlug: defaultProj, scopeValue: defaultVal })
+                      {gameShareTarget && gameShareTarget.slug === p.slug && (
+                        <form onSubmit={handleGrantGameFriend} className="share-box" style={{ marginTop: 10 }}>
+                          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+                            <select
+                              value={gameShareTarget.userId}
+                              onChange={(e) => setGameShareTarget({ ...gameShareTarget, userId: e.target.value })}
+                            >
+                              {directory.map((d) => (
+                                <option key={d.id} value={d.id}>
+                                  {d.display_name} (@{d.username})
+                                </option>
+                              ))}
+                            </select>
+                            <select
+                              value={gameShareTarget.permission}
+                              onChange={(e) =>
+                                setGameShareTarget({
+                                  ...gameShareTarget,
+                                  permission: e.target.value as 'commenter' | 'viewer',
+                                })
+                              }
+                            >
+                              <option value="commenter">Commenter (feedback, redlines &amp; triage ideas)</option>
+                              <option value="viewer">Viewer (read-only)</option>
+                            </select>
+                            <button type="submit" className="btn primary sm">Grant Access</button>
+                            <button type="button" className="btn ghost sm" onClick={() => setGameShareTarget(null)}>Cancel</button>
+                          </div>
+                        </form>
+                      )}
+                    </div>
+                  </div>
+                )
+              })}
+            </div>
+          )}
+        </>
+      ) : tab === 'keys' ? (
+        <>
+          <form className="panel" style={{ padding: 16, marginBottom: 18 }} onSubmit={handleCreateKey}>
+            <div className="eyebrow" style={{ marginBottom: 6 }}>Generate Agent API Key</div>
+            <p className="muted" style={{ fontSize: 12, marginBottom: 10 }}>
+              Give this key to Claude Code, Antigravity, OpenCode, or scripts. Keys only have access to{' '}
+              <strong>your own games</strong> (never other users&apos; games), and agents can read{' '}
+              <code>{hubOrigin}/api/agent-guide</code> for full upload &amp; inbox instructions.
+            </p>
+            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+              <input
+                placeholder="Key name (e.g. My Laptop Claude Code)"
+                value={newKeyName}
+                onChange={(e) => setNewKeyName(e.target.value)}
+                style={{ padding: '7px 9px', minWidth: 230 }}
+              />
+              {ownedProjects.length > 0 && (
+                <select
+                  value={newKeyProject}
+                  onChange={(e) => setNewKeyProject(e.target.value)}
+                  style={{ height: 34, fontSize: 12 }}
+                >
+                  <option value="">All games I own</option>
+                  {ownedProjects.map((p) => (
+                    <option key={p.slug} value={p.slug}>
+                      Lock to: {p.name} ({p.slug})
+                    </option>
+                  ))}
+                </select>
+              )}
+              <button type="submit" className="btn primary sm">
+                <KeyRound size={13} /> Generate Key
+              </button>
+            </div>
+            {justCreatedKey && (
+              <div className="history-card" style={{ borderColor: '#2f5543', background: '#17231d', marginTop: 12 }}>
+                <div style={{ fontWeight: 600, marginBottom: 6 }}>New key created (copy now — shown once):</div>
+                <div className="code-block" style={{ padding: 8, background: '#111315', borderRadius: 5, userSelect: 'all', whiteSpace: 'pre-wrap' }}>
+                  {`REVIEW_HUB_URL=${hubOrigin}\nREVIEW_HUB_API_KEY=${justCreatedKey}`}
+                </div>
+                <div style={{ display: 'flex', gap: 8, marginTop: 8, flexWrap: 'wrap' }}>
+                  <button
+                    type="button"
+                    className="btn sm"
+                    onClick={() => copyText('new-key', `REVIEW_HUB_URL=${hubOrigin}\nREVIEW_HUB_API_KEY=${justCreatedKey}`)}
+                  >
+                    {copiedId === 'new-key' ? <Check size={12} /> : <ClipboardCopy size={12} />}
+                    {copiedId === 'new-key' ? 'Copied' : 'Copy env snippet'}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn ghost sm"
+                    onClick={() =>
+                      copyText(
+                        'agent-curl',
+                        `curl -s -H "X-API-Key: ${justCreatedKey}" ${hubOrigin}/api/agent-guide`,
+                      )
+                    }
+                  >
+                    {copiedId === 'agent-curl' ? <Check size={12} /> : <ClipboardCopy size={12} />}
+                    {copiedId === 'agent-curl' ? 'Copied' : 'Copy agent-guide curl'}
+                  </button>
+                </div>
+              </div>
+            )}
+          </form>
+
+          {isSiteAdmin && (
+            <div style={{ marginBottom: 10 }}>
+              <label className="option" style={{ display: 'inline-flex', fontSize: 12 }}>
+                <input
+                  type="checkbox"
+                  checked={showAllKeys}
+                  onChange={(e) => setShowAllKeys(e.target.checked)}
+                />
+                Show all users&apos; API keys (Site Admin)
+              </label>
+            </div>
+          )}
+
+          <div className="panel" style={{ overflowX: 'auto' }}>
+            {keys.length === 0 ? (
+              <div style={{ padding: 28, textAlign: 'center' }} className="muted">
+                No Agent API keys yet. Generate one above to connect your AI agents.
+              </div>
+            ) : (
+              <table className="table">
+                <thead>
+                  <tr>
+                    <th>Name</th>
+                    {isSiteAdmin && showAllKeys && <th>User</th>}
+                    <th>Scope</th>
+                    <th>Prefix</th>
+                    <th>Last Used</th>
+                    <th>Status</th>
+                    <th></th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {keys.map((k) => (
+                    <tr key={k.id}>
+                      <td><strong>{k.name}</strong></td>
+                      {isSiteAdmin && showAllKeys && (
+                        <td className="muted mono">@{k.owner_username || 'admin'}</td>
+                      )}
+                      <td>
+                        <span className="pill mono">{k.project_slug || 'all owned games'}</span>
+                      </td>
+                      <td className="mono">{k.key_prefix}…</td>
+                      <td className="muted">{k.last_used_at ? formatRelativeTime(k.last_used_at) : 'Never'}</td>
+                      <td>
+                        <span className={`pill ${k.revoked ? 'red' : 'green'}`}>
+                          {k.revoked ? 'Revoked' : 'Active'}
+                        </span>
+                      </td>
+                      <td style={{ textAlign: 'right' }}>
+                        {!k.revoked && (
+                          <button
+                            className="btn ghost sm"
+                            onClick={async () => {
+                              if (!window.confirm(`Revoke API key "${k.name}"? Agents using it will get 401.`)) return
+                              await api.revokeApiKey(k.id)
+                              onFlash('API key revoked')
+                              loadAll()
                             }}
                           >
-                            <option value="project">Project</option>
-                            <option value="thread">Thread / Work Order</option>
-                            <option value="review">Single Review</option>
-                          </select>
-
-                          {grantTarget.scopeType === 'project' ? (
-                            <select
-                              value={grantTarget.scopeValue}
-                              onChange={(e) => setGrantTarget({ ...grantTarget, projectSlug: e.target.value, scopeValue: e.target.value })}
-                            >
-                              {projects.map((p) => (
-                                <option key={p.slug} value={p.slug}>{p.name}</option>
-                              ))}
-                            </select>
-                          ) : grantTarget.scopeType === 'thread' ? (
-                            <select
-                              value={`${grantTarget.projectSlug}:::${grantTarget.scopeValue}`}
-                              onChange={(e) => {
-                                const [ps, tk] = e.target.value.split(':::')
-                                setGrantTarget({ ...grantTarget, projectSlug: ps, scopeValue: tk })
-                              }}
-                              style={{ maxWidth: 280 }}
-                            >
-                              {uniqueThreads.map((t) => (
-                                <option key={`${t.project}:${t.thread}`} value={`${t.project}:::${t.thread}`}>
-                                  {t.thread} — {t.title}
-                                </option>
-                              ))}
-                            </select>
-                          ) : (
-                            <select
-                              value={grantTarget.scopeValue}
-                              onChange={(e) => {
-                                const rv = reviews.find((r) => r.id === e.target.value)
-                                setGrantTarget({ ...grantTarget, projectSlug: rv?.project_slug || '', scopeValue: e.target.value })
-                              }}
-                              style={{ maxWidth: 280 }}
-                            >
-                              {reviews.map((r) => (
-                                <option key={r.id} value={r.id}>
-                                  {r.work_order ? `[${r.work_order}] ` : ''}{r.title}
-                                </option>
-                              ))}
-                            </select>
-                          )}
-
-                          <select
-                            value={grantTarget.permission}
-                            onChange={(e) => setGrantTarget({ ...grantTarget, permission: e.target.value as 'viewer' | 'commenter' })}
-                          >
-                            <option value="commenter">Commenter (advisory)</option>
-                            <option value="viewer">Viewer (read-only)</option>
-                          </select>
-
-                          <button type="submit" className="btn primary sm">Save Grant</button>
-                          <button type="button" className="btn ghost sm" onClick={() => setGrantTarget(null)}>Cancel</button>
-                        </div>
-                      </form>
-                    )}
-                  </div>
-                )}
-              </div>
-            ))}
+                            Revoke
+                          </button>
+                        )}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            )}
           </div>
         </>
       ) : tab === 'shares' ? (
         <div className="panel" style={{ overflowX: 'auto' }}>
           {shares.length === 0 ? (
             <div style={{ padding: 28, textAlign: 'center' }} className="muted">
-              No active share links. Open any review and click <strong>Share</strong> to create one.
+              No active share links on your games. Open any review and click <strong>Share</strong> to create one.
             </div>
           ) : (
             <table className="table">
@@ -430,84 +672,349 @@ export function AdminView({ projects, reviews, onFlash }: AdminViewProps) {
             </table>
           )}
         </div>
-      ) : (
+      ) : tab === 'users' && isSiteAdmin ? (
         <>
-          <form className="panel" style={{ padding: 16, marginBottom: 18 }} onSubmit={handleCreateKey}>
-            <div className="eyebrow" style={{ marginBottom: 10 }}>Generate Agent API Key</div>
+          <form className="panel" style={{ padding: 16, marginBottom: 18 }} onSubmit={handleCreateUser}>
+            <div className="eyebrow" style={{ marginBottom: 10 }}>Create Friend Account</div>
             <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
               <input
-                placeholder="Key name (e.g. Workstation Claude Code)"
-                value={newKeyName}
-                onChange={(e) => setNewKeyName(e.target.value)}
-                style={{ padding: '7px 9px', minWidth: 240 }}
+                required
+                placeholder="username (e.g. alex)"
+                value={newUser.username}
+                onChange={(e) => setNewUser({ ...newUser, username: e.target.value })}
+                style={{ padding: '7px 9px', minWidth: 140 }}
               />
+              <input
+                placeholder="Display name (e.g. Alex)"
+                value={newUser.displayName}
+                onChange={(e) => setNewUser({ ...newUser, displayName: e.target.value })}
+                style={{ padding: '7px 9px', minWidth: 150 }}
+              />
+              <input
+                required
+                type="password"
+                placeholder="Temporary password (6+ chars)"
+                value={newUser.password}
+                onChange={(e) => setNewUser({ ...newUser, password: e.target.value })}
+                style={{ padding: '7px 9px', minWidth: 185 }}
+              />
+              <label className="option" style={{ fontSize: 12 }}>
+                <input
+                  type="checkbox"
+                  checked={newUser.canCreateProjects}
+                  onChange={(e) => setNewUser({ ...newUser, canCreateProjects: e.target.checked })}
+                />
+                Can create own games ({defaultQuotaMb} MB/game)
+              </label>
               <button type="submit" className="btn primary sm">
-                <KeyRound size={13} /> Generate Key
+                <UserPlus size={13} /> Add Friend
               </button>
             </div>
-            {justCreatedKey && (
-              <div className="history-card" style={{ borderColor: '#2f5543', background: '#17231d', marginTop: 12 }}>
-                <div style={{ fontWeight: 600, marginBottom: 6 }}>New key created (copy now — shown once):</div>
-                <div className="code-block" style={{ padding: 8, background: '#111315', borderRadius: 5, userSelect: 'all' }}>
-                  REVIEW_HUB_API_KEY={justCreatedKey}
-                </div>
-                <button
-                  type="button"
-                  className="btn sm"
-                  style={{ marginTop: 8 }}
-                  onClick={() => copyText('new-key', `REVIEW_HUB_API_KEY=${justCreatedKey}`)}
-                >
-                  {copiedId === 'new-key' ? <Check size={12} /> : <ClipboardCopy size={12} />}
-                  {copiedId === 'new-key' ? 'Copied' : 'Copy hosts.env line'}
-                </button>
-              </div>
-            )}
           </form>
+
+          <div className="queue">
+            {users.map((u) => (
+              <div className="decision-card" key={u.id}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                  {u.role === 'owner' ? <Shield size={15} color="var(--orange)" /> : <Users size={15} color="var(--blue)" />}
+                  <strong>{u.display_name}</strong>
+                  <span className="muted mono">@{u.username}</span>
+                  <span className={`pill ${u.role === 'owner' ? 'green' : 'blue'}`}>
+                    {u.role === 'owner' ? 'site admin' : u.can_create_projects ? 'creator' : 'friend'}
+                  </span>
+                  {(u.owned_projects?.length || 0) > 0 && (
+                    <span className="pill">
+                      {u.owned_projects!.length} game{u.owned_projects!.length === 1 ? '' : 's'} · {formatBytes(u.storage_used_bytes || 0)}
+                    </span>
+                  )}
+                  {!u.active && <span className="pill red">Disabled</span>}
+                  <div style={{ marginLeft: 'auto', display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                    {u.role === 'friend' && (
+                      <>
+                        <button
+                          className={`btn sm ${u.can_create_projects ? 'selected' : ''}`}
+                          onClick={async () => {
+                            await api.updateUser(u.id, { can_create_projects: !u.can_create_projects })
+                            onFlash(
+                              !u.can_create_projects
+                                ? `Enabled game creation & Agent API keys for @${u.username}`
+                                : `Disabled new game creation for @${u.username}`,
+                            )
+                            loadAll()
+                          }}
+                          title="Toggle whether this friend can create their own games and generate Agent API keys"
+                        >
+                          <Gamepad2 size={12} /> {u.can_create_projects ? 'Creator: ON' : 'Creator: OFF'}
+                        </button>
+                        {ownedProjects.length > 0 && (
+                          <button
+                            className="btn sm"
+                            onClick={() =>
+                              setGrantTarget({
+                                userId: u.id,
+                                scopeType: 'project',
+                                projectSlug: ownedProjects[0]?.slug || '',
+                                scopeValue: ownedProjects[0]?.slug || '',
+                                permission: 'commenter',
+                              })
+                            }
+                          >
+                            <Plus size={12} /> Grant Access
+                          </button>
+                        )}
+                        <button
+                          className="btn ghost sm"
+                          onClick={async () => {
+                            const pw = window.prompt(`New password for @${u.username} (6+ chars):`)
+                            if (!pw) return
+                            await api.updateUser(u.id, { password: pw })
+                            onFlash(`Password updated for @${u.username}`)
+                          }}
+                        >
+                          Reset PW
+                        </button>
+                        <button
+                          className="btn ghost sm"
+                          onClick={async () => {
+                            await api.updateUser(u.id, { active: !u.active })
+                            onFlash(u.active ? `Disabled @${u.username}` : `Re-enabled @${u.username}`)
+                            loadAll()
+                          }}
+                        >
+                          {u.active ? 'Disable' : 'Enable'}
+                        </button>
+                        <button
+                          className="btn ghost sm"
+                          onClick={async () => {
+                            if (!window.confirm(`Delete friend account @${u.username}?`)) return
+                            await api.deleteUser(u.id)
+                            onFlash(`Deleted @${u.username}`)
+                            loadAll()
+                          }}
+                          title="Delete friend account"
+                        >
+                          <Trash2 size={12} />
+                        </button>
+                      </>
+                    )}
+                  </div>
+                </div>
+
+                {u.role === 'friend' && (
+                  <div style={{ marginTop: 10 }}>
+                    {u.grants.length === 0 ? (
+                      <div className="muted" style={{ fontSize: 11.5 }}>
+                        No shared grants yet — only sees games they own (if Creator is ON) or games granted to them.
+                      </div>
+                    ) : (
+                      <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                        {u.grants.map((g) => (
+                          <span className="pill" key={g.id} style={{ gap: 6 }}>
+                            <strong>{g.scope_type}:</strong> {g.scope_value}
+                            <span className={`pill ${g.permission === 'commenter' ? 'amber' : 'blue'}`} style={{ padding: '0 5px' }}>
+                              {g.permission}
+                            </span>
+                            <button
+                              type="button"
+                              style={{ background: 'none', border: 0, color: 'var(--muted)', padding: 0, display: 'inline-flex' }}
+                              onClick={async () => {
+                                if (!g.id) return
+                                await api.deleteGrant(g.id)
+                                onFlash('Grant removed')
+                                loadAll()
+                              }}
+                              title="Remove grant"
+                            >
+                              <Trash2 size={11} />
+                            </button>
+                          </span>
+                        ))}
+                      </div>
+                    )}
+
+                    {grantTarget && grantTarget.userId === u.id && (
+                      <form onSubmit={handleAddGrant} className="share-box" style={{ marginTop: 10 }}>
+                        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+                          <select
+                            value={grantTarget.scopeType}
+                            onChange={(e) => {
+                              const st = e.target.value as 'project' | 'thread' | 'review'
+                              const defaultVal =
+                                st === 'project'
+                                  ? ownedProjects[0]?.slug || ''
+                                  : st === 'thread'
+                                    ? uniqueThreads[0]?.thread || ''
+                                    : ownedReviews[0]?.id || ''
+                              const defaultProj =
+                                st === 'project'
+                                  ? defaultVal
+                                  : st === 'thread'
+                                    ? uniqueThreads[0]?.project || ''
+                                    : ownedReviews[0]?.project_slug || ''
+                              setGrantTarget({ ...grantTarget, scopeType: st, projectSlug: defaultProj, scopeValue: defaultVal })
+                            }}
+                          >
+                            <option value="project">Project</option>
+                            <option value="thread">Thread / Work Order</option>
+                            <option value="review">Single Review</option>
+                          </select>
+
+                          {grantTarget.scopeType === 'project' ? (
+                            <select
+                              value={grantTarget.scopeValue}
+                              onChange={(e) => setGrantTarget({ ...grantTarget, projectSlug: e.target.value, scopeValue: e.target.value })}
+                            >
+                              {ownedProjects.map((p) => (
+                                <option key={p.slug} value={p.slug}>{p.name}</option>
+                              ))}
+                            </select>
+                          ) : grantTarget.scopeType === 'thread' ? (
+                            <select
+                              value={`${grantTarget.projectSlug}:::${grantTarget.scopeValue}`}
+                              onChange={(e) => {
+                                const [ps, tk] = e.target.value.split(':::')
+                                setGrantTarget({ ...grantTarget, projectSlug: ps, scopeValue: tk })
+                              }}
+                              style={{ maxWidth: 280 }}
+                            >
+                              {uniqueThreads.map((t) => (
+                                <option key={`${t.project}:${t.thread}`} value={`${t.project}:::${t.thread}`}>
+                                  {t.thread} — {t.title}
+                                </option>
+                              ))}
+                            </select>
+                          ) : (
+                            <select
+                              value={grantTarget.scopeValue}
+                              onChange={(e) => {
+                                const rv = ownedReviews.find((r) => r.id === e.target.value)
+                                setGrantTarget({ ...grantTarget, projectSlug: rv?.project_slug || '', scopeValue: e.target.value })
+                              }}
+                              style={{ maxWidth: 280 }}
+                            >
+                              {ownedReviews.map((r) => (
+                                <option key={r.id} value={r.id}>
+                                  {r.work_order ? `[${r.work_order}] ` : ''}{r.title}
+                                </option>
+                              ))}
+                            </select>
+                          )}
+
+                          <select
+                            value={grantTarget.permission}
+                            onChange={(e) => setGrantTarget({ ...grantTarget, permission: e.target.value as 'viewer' | 'commenter' })}
+                          >
+                            <option value="commenter">Commenter (feedback, redlines &amp; triage ideas)</option>
+                            <option value="viewer">Viewer (read-only)</option>
+                          </select>
+
+                          <button type="submit" className="btn primary sm">Save Grant</button>
+                          <button type="button" className="btn ghost sm" onClick={() => setGrantTarget(null)}>Cancel</button>
+                        </div>
+                      </form>
+                    )}
+                  </div>
+                )}
+              </div>
+            ))}
+          </div>
+        </>
+      ) : tab === 'storage' && isSiteAdmin ? (
+        <>
+          <div className="kpis" style={{ marginBottom: 18 }}>
+            <div className="kpi">Total Games<b className="mono">{adminProjects.length}</b></div>
+            <div className="kpi">Server Media Used<b className="mono">{formatBytes(serverTotalBytes)}</b></div>
+            <div className="kpi">Default Friend Quota<b className="mono">{defaultQuotaMb} MB</b></div>
+            <div className="kpi">Max Single File<b className="mono">{maxFileMb} MB</b></div>
+          </div>
 
           <div className="panel" style={{ overflowX: 'auto' }}>
             <table className="table">
               <thead>
                 <tr>
-                  <th>Name</th>
-                  <th>Prefix</th>
-                  <th>Last Used</th>
-                  <th>Status</th>
+                  <th>Game</th>
+                  <th>Owner</th>
+                  <th className="num">Reviews</th>
+                  <th>Storage Used</th>
+                  <th className="num">Quota</th>
                   <th></th>
                 </tr>
               </thead>
               <tbody>
-                {keys.map((k) => (
-                  <tr key={k.id}>
-                    <td><strong>{k.name}</strong></td>
-                    <td className="mono">{k.key_prefix}…</td>
-                    <td className="muted">{k.last_used_at ? formatRelativeTime(k.last_used_at) : 'Never'}</td>
-                    <td>
-                      <span className={`pill ${k.revoked ? 'red' : 'green'}`}>
-                        {k.revoked ? 'Revoked' : 'Active'}
-                      </span>
-                    </td>
-                    <td style={{ textAlign: 'right' }}>
-                      {!k.revoked && (
+                {adminProjects.map((p) => {
+                  const pct =
+                    p.storage_quota_mb > 0
+                      ? Math.min(100, Math.round((p.storage_used_bytes / (p.storage_quota_mb * 1024 * 1024)) * 100))
+                      : 0
+                  return (
+                    <tr key={p.slug}>
+                      <td>
+                        <strong>{p.name}</strong>
+                        <div className="muted mono" style={{ fontSize: 11 }}>{p.slug}</div>
+                      </td>
+                      <td>
+                        {p.owner_display_name}
+                        {p.owner_username && <span className="muted mono"> (@{p.owner_username})</span>}
+                      </td>
+                      <td className="num mono">{p.review_count}</td>
+                      <td style={{ minWidth: 160 }}>
+                        <div className="mono" style={{ fontSize: 11.5 }}>{formatBytes(p.storage_used_bytes)}</div>
+                        {p.storage_quota_mb > 0 && (
+                          <div className="progress-track" style={{ height: 4, marginTop: 4 }}>
+                            <div
+                              className="progress-fill"
+                              style={{
+                                width: `${pct}%`,
+                                background: pct >= 90 ? 'var(--red)' : pct >= 75 ? 'var(--amber)' : undefined,
+                              }}
+                            />
+                          </div>
+                        )}
+                      </td>
+                      <td className="num mono">
+                        {p.storage_quota_mb > 0 ? `${p.storage_quota_mb} MB` : 'Unlimited'}
+                      </td>
+                      <td style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
                         <button
-                          className="btn ghost sm"
+                          className="btn sm"
+                          style={{ marginRight: 6 }}
                           onClick={async () => {
-                            if (!window.confirm(`Revoke API key "${k.name}"? Agents using it will get 401.`)) return
-                            await api.revokeApiKey(k.id)
-                            onFlash('API key revoked')
+                            const raw = window.prompt(
+                              `Storage quota in MB for "${p.name}" (enter 0 for unlimited):`,
+                              String(p.storage_quota_mb),
+                            )
+                            if (raw === null) return
+                            const mb = Math.max(0, parseInt(raw, 10) || 0)
+                            await api.patchProject(p.slug, { storage_quota_mb: mb })
+                            onFlash(`Updated quota for ${p.name} to ${mb === 0 ? 'Unlimited' : `${mb} MB`}`)
+                            await onProjectsChanged()
                             loadAll()
                           }}
                         >
-                          Revoke
+                          Edit Quota
                         </button>
-                      )}
-                    </td>
-                  </tr>
-                ))}
+                        <button
+                          className="btn ghost sm"
+                          title="Delete game"
+                          onClick={async () => {
+                            if (!window.confirm(`Permanently delete "${p.name}" (${p.slug}) and all its files?`)) return
+                            await api.deleteProject(p.slug)
+                            onFlash(`Deleted ${p.name}`)
+                            await onProjectsChanged()
+                            loadAll()
+                          }}
+                        >
+                          <Trash2 size={12} />
+                        </button>
+                      </td>
+                    </tr>
+                  )
+                })}
               </tbody>
             </table>
           </div>
         </>
-      )}
+      ) : null}
     </>
   )
 }

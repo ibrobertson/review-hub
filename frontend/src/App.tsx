@@ -26,6 +26,7 @@ import {
   Plus,
   RefreshCw,
   Search,
+  Send,
   Shield,
   Sparkles,
   Ticket,
@@ -40,7 +41,7 @@ import type {
   ReviewSummary,
   TicketItem,
 } from './types'
-import { api, formatRelativeTime, formatStatusLabel, statusPillClass } from './api'
+import { api, formatBytes, formatRelativeTime, formatStatusLabel, statusPillClass } from './api'
 import { ReviewDetail } from './components/ReviewDetail'
 import { BoardView } from './components/BoardView'
 import { TicketModal } from './components/TicketModal'
@@ -346,8 +347,36 @@ export default function App() {
   }, [initialRoute.view, initialRoute.selectedReviewId])
 
   const isSignedIn = Boolean(auth && auth.authenticated && !auth.needs_setup)
-  const isOwner = Boolean(auth?.is_owner && isSignedIn)
-  const isPrivileged = Boolean(auth?.is_privileged && isSignedIn)
+  const isSiteAdmin = Boolean((auth?.is_site_admin || auth?.is_owner) && isSignedIn)
+  const canCreateProjects = Boolean((auth?.can_create_projects || isSiteAdmin) && isSignedIn)
+  const ownedProjects = useMemo(() => projects.filter((p) => p.my_permission === 'owner'), [projects])
+  const sharedProjects = useMemo(() => projects.filter((p) => p.my_permission !== 'owner'), [projects])
+  const hasOwnedProjects = ownedProjects.length > 0 || (auth?.owned_projects?.length || 0) > 0 || isSiteAdmin
+  const canManageAccess = isSiteAdmin || canCreateProjects || hasOwnedProjects
+
+  const activeProject = projects.find((p) => p.slug === projectSlug)
+  const isActiveProjectOwner =
+    projectSlug === 'all'
+      ? hasOwnedProjects
+      : activeProject
+        ? activeProject.my_permission === 'owner'
+        : overview?.project.my_permission === 'owner' || isSiteAdmin
+  const canSubmitTicketOnActiveProject =
+    isActiveProjectOwner ||
+    activeProject?.my_permission === 'commenter' ||
+    overview?.project.my_permission === 'commenter' ||
+    (auth?.kind === 'share' && auth.share?.permission === 'commenter')
+
+  // If user switches to a friend's game while on an owner-only view, switch cleanly to reviews
+  useEffect(() => {
+    if (!isSignedIn || !projectSlug) return
+    if (!isActiveProjectOwner && (view === 'needs' || view === 'board')) {
+      setView('reviews')
+    }
+    if (!canManageAccess && view === 'admin') {
+      setView('reviews')
+    }
+  }, [isSignedIn, projectSlug, isActiveProjectOwner, canManageAccess, view])
 
   // Real browser history (pushState + popstate so Back/Forward work naturally!)
   useEffect(() => {
@@ -387,12 +416,15 @@ export default function App() {
     try {
       const res = await api.getProjects()
       setProjects(res.projects)
-      setProjectSlug((cur) => cur || res.projects[0]?.slug || 'all')
+      setProjectSlug((cur) => {
+        if (cur && (cur === 'all' || res.projects.some((p) => p.slug === cur))) return cur
+        return res.projects[0]?.slug || (isSiteAdmin ? 'all' : '')
+      })
       setConnectionErr('')
     } catch (ex) {
       setConnectionErr(`Cannot reach Review Hub API: ${ex}`)
     }
-  }, [isSignedIn])
+  }, [isSignedIn, isSiteAdmin])
 
   const loadWorkspace = useCallback(
     async (slug: string) => {
@@ -401,7 +433,7 @@ export default function App() {
         const [ov, rv, tk] = await Promise.all([
           api.getOverview(slug).catch(() => null),
           api.getReviews({ project: slug }),
-          isPrivileged ? api.getTickets(slug) : Promise.resolve({ tickets: [] as TicketItem[] }),
+          api.getTickets(slug).catch(() => ({ tickets: [] as TicketItem[] })),
         ])
         if (ov) setOverview(ov)
         setReviews(rv.reviews)
@@ -411,7 +443,7 @@ export default function App() {
         setConnectionErr(`Workspace sync failed: ${ex}`)
       }
     },
-    [isSignedIn, isPrivileged],
+    [isSignedIn],
   )
 
   useEffect(() => {
@@ -470,9 +502,12 @@ export default function App() {
     return () => window.removeEventListener('keydown', onKey)
   }, [])
 
-  const activeProject = projects.find((p) => p.slug === projectSlug)
   const projectName =
-    projectSlug === 'all' ? 'All Projects' : activeProject?.name || overview?.project.name || projectSlug || 'Review Hub'
+    projectSlug === 'all' ? 'My Games' : activeProject?.name || overview?.project.name || projectSlug || 'Review Hub'
+  const activeStorageUsed = activeProject?.storage_used_bytes ?? overview?.project.storage_used_bytes ?? 0
+  const activeStorageQuotaMb = activeProject?.storage_quota_mb ?? overview?.project.storage_quota_mb ?? 0
+  const storagePct =
+    activeStorageQuotaMb > 0 ? Math.min(100, Math.round((activeStorageUsed / (activeStorageQuotaMb * 1024 * 1024)) * 100)) : 0
   const departments = overview?.departments || []
   const deptDefs = useMemo(
     () => departments.map((d) => ({ id: d.id, name: d.name, agents: d.agents })),
@@ -637,7 +672,7 @@ export default function App() {
       if (ticketStatusFilter !== 'all' && t.status !== ticketStatusFilter) return false
       if (ticketPriorityFilter !== 'all' && t.priority !== ticketPriorityFilter) return false
       if (ticketAreaFilter && t.area !== ticketAreaFilter) return false
-      if (q && !`${t.id} ${t.title} ${t.details} ${t.area} ${t.type} ${t.filed_as} ${t.review_id}`.toLowerCase().includes(q)) {
+      if (q && !`${t.id} ${t.title} ${t.details} ${t.area} ${t.type} ${t.filed_as} ${t.review_id} ${t.author_name || ''}`.toLowerCase().includes(q)) {
         return false
       }
       return true
@@ -733,37 +768,71 @@ export default function App() {
                 setMobileMenuOpen(false)
               }}
             >
-              {projects.map((p) => (
-                <option key={p.slug} value={p.slug}>
-                  {p.name}
-                  {isPrivileged && p.needs_you_count > 0 ? ` (${p.needs_you_count})` : ''}
-                </option>
-              ))}
-              {isPrivileged && <option value="all">All Projects</option>}
+              {ownedProjects.length > 0 && (
+                <optgroup label="My Games">
+                  {ownedProjects.map((p) => (
+                    <option key={p.slug} value={p.slug}>
+                      {p.name}
+                      {p.needs_you_count > 0 ? ` (${p.needs_you_count})` : ''}
+                    </option>
+                  ))}
+                  {ownedProjects.length > 1 && <option value="all">All My Games</option>}
+                </optgroup>
+              )}
+              {sharedProjects.length > 0 && (
+                <optgroup label="Friends' Games">
+                  {sharedProjects.map((p) => (
+                    <option key={p.slug} value={p.slug}>
+                      {p.name}{p.owner_display_name ? ` — ${p.owner_display_name}` : ''}
+                    </option>
+                  ))}
+                </optgroup>
+              )}
+              {projects.length === 0 && <option value="">No games yet</option>}
             </select>
             <small>
-              {isPrivileged
+              {isActiveProjectOwner
                 ? overview?.project.milestone
                   ? `Milestone ${overview.project.milestone}`
-                  : 'Multi-agent hub'
+                  : 'Game Owner'
                 : auth.kind === 'share'
                   ? `Shared link (${auth.share?.permission || 'viewer'})`
-                  : 'Shared with you'}
+                  : `${activeProject?.owner_display_name ? `${activeProject.owner_display_name}'s game · ` : ''}${activeProject?.my_permission || 'viewer'}`}
             </small>
+            {isActiveProjectOwner && activeStorageQuotaMb > 0 && (
+              <div style={{ marginTop: 5 }} title={`Storage used: ${formatBytes(activeStorageUsed)} of ${activeStorageQuotaMb} MB limit`}>
+                <div className="progress-track" style={{ height: 4 }}>
+                  <div
+                    className="progress-fill"
+                    style={{
+                      width: `${storagePct}%`,
+                      background: storagePct >= 90 ? 'var(--red)' : storagePct >= 75 ? 'var(--amber)' : undefined,
+                    }}
+                  />
+                </div>
+                <div className="mono muted" style={{ fontSize: 10, marginTop: 2 }}>
+                  {formatBytes(activeStorageUsed)} / {activeStorageQuotaMb} MB
+                </div>
+              </div>
+            )}
           </div>
         </div>
 
         <div className="sidebar-section">
           <div className="sidebar-label">Workspace</div>
-          {(isPrivileged
+          {(isActiveProjectOwner
             ? ([
                 ['needs', 'Needs You', Inbox, needsCount],
                 ['reviews', 'All Reviews', Grid2X2, overview?.counts.total_reviews || reviews.length],
                 ['board', 'Roadmap & Board', LayoutDashboard, 0],
-                ['tickets', 'Tickets', Ticket, tickets.filter((t) => t.status === 'inbox').length],
-                ...(isOwner ? ([['admin', 'Access & Sharing', Shield, 0]] as const) : []),
+                ['tickets', 'Tickets & Ideas', Ticket, tickets.filter((t) => t.status === 'inbox').length],
               ] as const)
-            : ([['reviews', 'Shared Reviews', Grid2X2, reviews.length]] as const)
+            : ([
+                ['reviews', 'Shared Reviews', Grid2X2, reviews.length],
+                ...(canSubmitTicketOnActiveProject
+                  ? ([['tickets', 'My Ideas', Ticket, tickets.length]] as const)
+                  : []),
+              ] as const)
           ).map(([id, label, Icon, badge]) => (
             <button
               key={id}
@@ -777,6 +846,15 @@ export default function App() {
               )}
             </button>
           ))}
+          {canManageAccess && (
+            <button
+              className={`nav-item ${view === 'admin' && !selectedReviewId ? 'active' : ''}`}
+              onClick={() => navigateView('admin')}
+            >
+              <Shield />
+              <span>{isSiteAdmin ? 'Admin & Sharing' : 'My Games & Keys'}</span>
+            </button>
+          )}
         </div>
 
         <div className="sidebar-section departments">
@@ -818,10 +896,10 @@ export default function App() {
               {auth.user?.display_name || (auth.kind === 'share' ? 'Guest Link' : 'Review Hub')}
             </div>
             <span className="muted" style={{ fontSize: 10.5 }}>
-              {auth.kind === 'owner'
-                ? 'Owner'
+              {isSiteAdmin
+                ? 'Site Admin'
                 : auth.kind === 'friend'
-                  ? `@${auth.user?.username} · Friend`
+                  ? `@${auth.user?.username} · ${canCreateProjects ? 'Creator' : 'Friend'}`
                   : `Guest · ${auth.share?.permission || 'viewer'}`}
             </span>
           </div>
@@ -852,19 +930,23 @@ export default function App() {
                   : view === 'reviews'
                     ? deptFilter
                       ? `Reviews: ${deptName(deptFilter)}`
-                      : isPrivileged
+                      : isActiveProjectOwner
                         ? 'All Reviews'
                         : 'Shared Reviews'
                     : view === 'board'
                       ? 'Roadmap & Board'
                       : view === 'admin'
-                        ? 'Access & Sharing'
-                        : 'Tickets'}
+                        ? isSiteAdmin
+                          ? 'Admin & Sharing'
+                          : 'My Games & Keys'
+                        : isActiveProjectOwner
+                          ? 'Tickets & Ideas'
+                          : 'My Ideas'}
             </strong>
           </div>
 
           <div className="top-actions">
-            {isPrivileged && (
+            {isActiveProjectOwner && (
               <button
                 className="search-trigger"
                 onClick={() => setPaletteOpen(true)}
@@ -875,14 +957,14 @@ export default function App() {
                 <kbd>⌘K</kbd>
               </button>
             )}
-            {isPrivileged && waitingReviews.length > 0 && (
+            {isActiveProjectOwner && waitingReviews.length > 0 && (
               <button className="btn" onClick={() => openReview(waitingReviews[0].id, true)}>
                 <Sparkles size={13} color="var(--orange)" /> Start Triage <span className="mono">{waitingReviews.length}</span>
               </button>
             )}
-            {isPrivileged && (
+            {canSubmitTicketOnActiveProject && (
               <button className="btn primary" onClick={() => setTicketModalCtx({ open: true })}>
-                <Plus size={14} /> Ticket
+                <Plus size={14} /> {isActiveProjectOwner ? 'Ticket' : 'Suggest Idea'}
               </button>
             )}
           </div>
@@ -1209,18 +1291,22 @@ export default function App() {
                                   {s.collected_at
                                     ? `Picked up by ${s.collected_by || 'agent'}`
                                     : s.advisory && !s.forwarded_at
-                                      ? `Friend feedback (${s.author_name || 'Guest'})`
+                                      ? `${s.kind === 'ticket' ? 'Friend idea' : 'Friend feedback'} (${s.author_name || 'Guest'})`
                                       : 'Waiting for agent'}
                                 </span>
                                 <span>{formatStatusLabel(s.decision)}</span>
                                 <span>· {formatRelativeTime(s.created_at)}</span>
                               </div>
                             </div>
-                            {s.review_id && (
+                            {s.review_id ? (
                               <button className="btn ghost sm" onClick={() => openReview(s.review_id)}>
                                 View <ArrowRight size={12} />
                               </button>
-                            )}
+                            ) : s.kind === 'ticket' ? (
+                              <button className="btn ghost sm" onClick={() => navigateView('tickets')}>
+                                Triage <ArrowRight size={12} />
+                              </button>
+                            ) : null}
                           </div>
                         ))}
                       </div>
@@ -1447,26 +1533,30 @@ export default function App() {
               />
             )}
 
-            {/* VIEW 4: TICKETS (with filters, inline edit, screenshot previews & delete!) */}
+            {/* VIEW 4: TICKETS & FRIEND IDEAS (with attribution, Send-to-Agent forwarding, filters & delete!) */}
             {view === 'tickets' && (
               <>
                 <div className="page-title">
                   <div>
-                    <div className="eyebrow">{projectName} / TICKETS</div>
-                    <h1>Tickets</h1>
+                    <div className="eyebrow">{projectName} / {isActiveProjectOwner ? 'TRIAGE & TICKETS' : 'MY IDEAS'}</div>
+                    <h1>{isActiveProjectOwner ? 'Tickets & Friend Ideas' : 'My Submitted Ideas'}</h1>
                     <p className="subtitle">
-                      Bugs, ideas, art notes, and tasks filed for agents to pick up and triage into the backlog.
+                      {isActiveProjectOwner
+                        ? 'Bugs, ideas, art notes, and friend suggestions. Friend ideas stay clearly labeled until you click Send to Agent.'
+                        : 'Ideas and bug reports you submitted to this game. The game owner can forward them to their AI agents.'}
                     </p>
                   </div>
-                  <button className="btn primary" onClick={() => setTicketModalCtx({ open: true })}>
-                    <Plus size={14} /> New Ticket
-                  </button>
+                  {canSubmitTicketOnActiveProject && (
+                    <button className="btn primary" onClick={() => setTicketModalCtx({ open: true })}>
+                      <Plus size={14} /> {isActiveProjectOwner ? 'New Ticket' : 'Suggest Idea'}
+                    </button>
+                  )}
                 </div>
 
                 {tickets.length > 0 && (
                   <div className="filters">
                     <input
-                      placeholder="Filter tickets…"
+                      placeholder="Filter tickets or author…"
                       value={ticketSearch}
                       onChange={(e) => setTicketSearch(e.target.value)}
                     />
@@ -1511,10 +1601,12 @@ export default function App() {
                     <div style={{ padding: 40, textAlign: 'center' }}>
                       <ClipboardList size={24} className="muted" style={{ marginBottom: 8 }} />
                       <div style={{ fontWeight: 600 }}>
-                        {tickets.length === 0 ? 'No tickets yet' : 'No tickets match your filters'}
+                        {tickets.length === 0 ? (isActiveProjectOwner ? 'No tickets yet' : 'No ideas submitted yet') : 'No tickets match your filters'}
                       </div>
                       <p className="subtitle" style={{ marginTop: 4 }}>
-                        Click <strong>+ Ticket</strong> from anywhere to send work to the studio.
+                        {isActiveProjectOwner
+                          ? 'Click + Ticket from anywhere to send work to the studio, or let friends suggest ideas.'
+                          : 'Click + Suggest Idea to drop an idea or bug report into this game’s triage queue.'}
                       </p>
                     </div>
                   ) : (
@@ -1522,112 +1614,171 @@ export default function App() {
                       <thead>
                         <tr>
                           <th>Ticket</th>
-                          <th>Title & Details</th>
+                          <th>Title &amp; Details</th>
+                          <th>From</th>
                           <th>Type</th>
                           <th>Area</th>
                           <th>Priority</th>
-                          <th>Milestone</th>
-                          <th>Status</th>
+                          {isActiveProjectOwner && <th>Milestone</th>}
+                          <th>Status / Agent</th>
                           <th>Filed As</th>
                           <th></th>
                         </tr>
                       </thead>
                       <tbody>
-                        {filteredTickets.map((t) => (
-                          <tr key={t.id}>
-                            <td className="mono">{t.id}</td>
-                            <td>
-                              <strong>{t.title}</strong>
-                              {t.details && (
-                                <div className="muted" style={{ fontSize: 11.5, marginTop: 3, whiteSpace: 'pre-wrap' }}>
-                                  {t.details}
+                        {filteredTickets.map((t) => {
+                          const isPendingFriendIdea = Boolean(t.advisory && !t.forwarded_at)
+                          const canDelete =
+                            isActiveProjectOwner ||
+                            (Boolean(t.advisory) && !t.forwarded_at && !t.collected_at && t.author_user_id === auth.user?.id)
+                          return (
+                            <tr key={t.id}>
+                              <td className="mono">{t.id}</td>
+                              <td>
+                                <strong>{t.title}</strong>
+                                {t.details && (
+                                  <div className="muted" style={{ fontSize: 11.5, marginTop: 3, whiteSpace: 'pre-wrap' }}>
+                                    {t.details}
+                                  </div>
+                                )}
+                                <div className="row-meta" style={{ marginTop: 5 }}>
+                                  {t.review_id && (
+                                    <button
+                                      className="btn ghost sm"
+                                      style={{ paddingLeft: 0 }}
+                                      onClick={() => openReview(t.review_id)}
+                                    >
+                                      Review: {t.review_id} <ArrowRight size={11} />
+                                    </button>
+                                  )}
+                                  {t.media_filename && <span className="pill mono">{t.media_filename}</span>}
+                                  {t.attachment_url && (
+                                    <button
+                                      className="btn ghost sm"
+                                      onClick={() => setPreviewTicketShot(t.attachment_url!)}
+                                    >
+                                      <ImageIcon size={12} /> Screenshot
+                                    </button>
+                                  )}
+                                  <span className="muted">{formatRelativeTime(t.created_at)}</span>
                                 </div>
-                              )}
-                              <div className="row-meta" style={{ marginTop: 5 }}>
-                                {t.review_id && (
+                              </td>
+                              <td>
+                                {t.advisory ? (
+                                  <span className="pill amber" title="Submitted by a friend reviewer">
+                                    {t.author_name || 'Friend'}
+                                  </span>
+                                ) : (
+                                  <span className="muted" style={{ fontSize: 11.5 }}>
+                                    {t.author_name || 'Owner'}
+                                  </span>
+                                )}
+                              </td>
+                              <td><span className="pill">{t.type}</span></td>
+                              <td>{t.area}</td>
+                              <td>
+                                {isActiveProjectOwner ? (
+                                  <select
+                                    aria-label="Ticket priority"
+                                    className={`inline-select ${t.priority === 'now' ? 'red' : ''}`}
+                                    value={t.priority}
+                                    onChange={async (e) => {
+                                      await api.updateTicket(t.id, { priority: e.target.value })
+                                      refreshAll('Updated ticket priority')
+                                    }}
+                                  >
+                                    <option value="now">now</option>
+                                    <option value="soon">soon</option>
+                                    <option value="later">later</option>
+                                  </select>
+                                ) : (
+                                  <span className={`pill ${t.priority === 'now' ? 'red' : ''}`}>{t.priority}</span>
+                                )}
+                              </td>
+                              {isActiveProjectOwner && <td className="mono">{t.milestone}</td>}
+                              <td>
+                                {isPendingFriendIdea ? (
+                                  <div style={{ display: 'flex', flexDirection: 'column', gap: 4, alignItems: 'flex-start' }}>
+                                    <span className="pill amber">Awaiting owner</span>
+                                    {isActiveProjectOwner && (
+                                      <button
+                                        className="btn primary sm"
+                                        onClick={async () => {
+                                          await api.forwardTicket(t.id)
+                                          refreshAll('Friend idea sent to AI agent inbox')
+                                        }}
+                                        title="Forward this friend's idea to your AI agents (/api/inbox)"
+                                      >
+                                        <Send size={11} /> Send to Agent
+                                      </button>
+                                    )}
+                                  </div>
+                                ) : isActiveProjectOwner ? (
+                                  <select
+                                    aria-label="Ticket status"
+                                    className={`inline-select ${statusPillClass(t.status)}`}
+                                    value={t.status}
+                                    onChange={async (e) => {
+                                      await api.updateTicket(t.id, { status: e.target.value })
+                                      refreshAll('Updated ticket status')
+                                    }}
+                                  >
+                                    <option value="inbox">inbox (agent)</option>
+                                    <option value="collected">collected</option>
+                                    <option value="filed">filed</option>
+                                  </select>
+                                ) : (
+                                  <span className={`pill ${statusPillClass(t.status)}`}>
+                                    {t.status === 'inbox' ? 'sent to agents' : t.status}
+                                  </span>
+                                )}
+                              </td>
+                              <td className="mono">{t.filed_as || '—'}</td>
+                              <td style={{ textAlign: 'right' }}>
+                                {canDelete && (
                                   <button
                                     className="btn ghost sm"
-                                    style={{ paddingLeft: 0 }}
-                                    onClick={() => openReview(t.review_id)}
+                                    title="Delete ticket"
+                                    onClick={async () => {
+                                      if (!window.confirm(`Delete ticket ${t.id}?`)) return
+                                      await api.deleteTicket(t.id)
+                                      refreshAll('Ticket deleted')
+                                    }}
                                   >
-                                    Review: {t.review_id} <ArrowRight size={11} />
+                                    <Trash2 size={13} />
                                   </button>
                                 )}
-                                {t.media_filename && <span className="pill mono">{t.media_filename}</span>}
-                                {t.attachment_url && (
-                                  <button
-                                    className="btn ghost sm"
-                                    onClick={() => setPreviewTicketShot(t.attachment_url!)}
-                                  >
-                                    <ImageIcon size={12} /> Screenshot
-                                  </button>
-                                )}
-                              </div>
-                            </td>
-                            <td><span className="pill">{t.type}</span></td>
-                            <td>{t.area}</td>
-                            <td>
-                              <select
-                                aria-label="Ticket priority"
-                                className={`inline-select ${t.priority === 'now' ? 'red' : ''}`}
-                                value={t.priority}
-                                onChange={async (e) => {
-                                  await api.updateTicket(t.id, { priority: e.target.value })
-                                  refreshAll('Updated ticket priority')
-                                }}
-                              >
-                                <option value="now">now</option>
-                                <option value="soon">soon</option>
-                                <option value="later">later</option>
-                              </select>
-                            </td>
-                            <td className="mono">{t.milestone}</td>
-                            <td>
-                              <select
-                                aria-label="Ticket status"
-                                className={`inline-select ${statusPillClass(t.status)}`}
-                                value={t.status}
-                                onChange={async (e) => {
-                                  await api.updateTicket(t.id, { status: e.target.value })
-                                  refreshAll('Updated ticket status')
-                                }}
-                              >
-                                <option value="inbox">inbox</option>
-                                <option value="collected">collected</option>
-                                <option value="filed">filed</option>
-                              </select>
-                            </td>
-                            <td className="mono">{t.filed_as || '—'}</td>
-                            <td style={{ textAlign: 'right' }}>
-                              <button
-                                className="btn ghost sm"
-                                title="Delete ticket"
-                                onClick={async () => {
-                                  if (!window.confirm(`Delete ticket ${t.id}?`)) return
-                                  await api.deleteTicket(t.id)
-                                  refreshAll('Ticket deleted')
-                                }}
-                              >
-                                <Trash2 size={13} />
-                              </button>
-                            </td>
-                          </tr>
-                        ))}
+                              </td>
+                            </tr>
+                          )
+                        })}
                       </tbody>
                     </table>
                   )}
                 </div>
               </>
             )}
-            {/* VIEW 5: OWNER ACCESS & SHARING ADMIN */}
-            {view === 'admin' && isOwner && (
-              <AdminView projects={projects} reviews={reviews} onFlash={(msg) => flash(msg)} />
+            {/* VIEW 5: ADMIN & CREATOR ACCESS / MY GAMES / KEYS */}
+            {view === 'admin' && canManageAccess && (
+              <AdminView
+                auth={auth}
+                projects={projects}
+                reviews={reviews}
+                onFlash={(msg) => flash(msg)}
+                onProjectsChanged={async (selectSlug) => {
+                  await loadProjects()
+                  if (selectSlug) {
+                    setProjectSlug(selectSlug)
+                    setView('needs')
+                  }
+                }}
+              />
             )}
           </div>
         )}
       </main>
 
-      {isPrivileged && (
+      {isActiveProjectOwner && (
         <CommandPalette
           open={paletteOpen}
           onClose={() => setPaletteOpen(false)}
@@ -1648,7 +1799,7 @@ export default function App() {
         />
       )}
 
-      {isPrivileged && (
+      {canSubmitTicketOnActiveProject && (
         <TicketModal
           open={ticketModalCtx.open}
           projectSlug={projectSlug}
@@ -1661,8 +1812,9 @@ export default function App() {
           linkedReviewTitle={selectedSummary?.title || ''}
           linkedMediaFilename={ticketModalCtx.mediaFilename}
           initialDetailsPrefix={ticketModalCtx.detailsPrefix}
+          isGuestShare={auth.kind === 'share'}
           onClose={() => setTicketModalCtx({ open: false })}
-          onCreated={() => refreshAll('Ticket added to inbox')}
+          onCreated={(isAdv) => refreshAll(isAdv ? 'Idea sent to game owner triage queue' : 'Ticket added to inbox')}
         />
       )}
 

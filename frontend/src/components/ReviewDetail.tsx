@@ -1346,23 +1346,23 @@ export function ReviewDetail({
             </div>
           )}
 
-          {/* Linked Tickets filed from this review (Owner only) */}
-          {isOwner && (tickets.length > 0 || onCreateTicket) && (
+          {/* Linked Tickets & Friend Ideas filed from this review */}
+          {(isOwner || canComment) && (tickets.length > 0 || onCreateTicket) && (
             <div className="panel">
               <div className="panel-heading">
                 <span>
                   <Ticket size={14} style={{ verticalAlign: -2, marginRight: 6 }} />
-                  Linked Tickets ({tickets.length})
+                  {isOwner ? `Linked Tickets (${tickets.length})` : `Your Ideas on This Review (${tickets.length})`}
                 </span>
                 {onCreateTicket && (
                   <button className="btn ghost sm" onClick={() => onCreateTicket()}>
-                    <Plus size={12} /> File Ticket
+                    <Plus size={12} /> {isOwner ? 'File Ticket' : 'Suggest Idea'}
                   </button>
                 )}
               </div>
               {tickets.length === 0 ? (
                 <div style={{ padding: '12px 15px', fontSize: 12 }} className="muted">
-                  No tickets linked to this review yet.
+                  {isOwner ? 'No tickets linked to this review yet.' : 'No ideas submitted on this review yet.'}
                 </div>
               ) : (
                 <div style={{ display: 'flex', flexDirection: 'column' }}>
@@ -1374,13 +1374,31 @@ export function ReviewDetail({
                           {t.title}
                         </div>
                         <div className="row-meta">
+                          {t.advisory && t.author_name && (
+                            <span className="pill amber">From {t.author_name}</span>
+                          )}
                           <span className="pill">{t.type}</span>
                           <span className={`pill ${t.priority === 'now' ? 'red' : ''}`}>{t.priority}</span>
-                          <span className={`pill ${statusPillClass(t.status)}`}>{t.status}</span>
+                          <span className={`pill ${statusPillClass(t.status)}`}>
+                            {t.advisory && !t.forwarded_at ? 'friend triage' : t.status}
+                          </span>
                           {t.media_filename && <span className="mono">{t.media_filename}</span>}
                           {t.filed_as && <span className="mono">→ {t.filed_as}</span>}
                         </div>
                       </div>
+                      {isOwner && t.advisory && !t.forwarded_at && (
+                        <button
+                          className="btn sm primary"
+                          onClick={async () => {
+                            await api.forwardTicket(t.id)
+                            onMutated('Idea sent to AI agent inbox')
+                            load(true)
+                          }}
+                          title="Approve and send this friend's idea to your AI agents"
+                        >
+                          Send to Agent
+                        </button>
+                      )}
                     </div>
                   ))}
                 </div>
@@ -1737,7 +1755,7 @@ export function ReviewDetail({
             load(true)
           }}
           onCreateTicket={
-            isOwner && onCreateTicket
+            (isOwner || canComment) && onCreateTicket
               ? (mediaFilename, ts) =>
                   onCreateTicket({
                     mediaFilename,

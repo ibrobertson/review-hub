@@ -23,19 +23,24 @@ from auth import (
     Actor,
     SESSION_COOKIE,
     accessible_project_slugs,
+    build_user_actor,
+    can_create_project,
     check_login_rate_limit,
     clear_auth_cookies,
     clear_login_failures,
     create_api_key,
     create_session,
+    get_client_ip,
     has_any_users,
     hash_password,
     normalize_username,
+    owns_project,
+    permission_for_project,
     permission_for_review,
     record_login_failure,
     require_authenticated,
-    require_owner,
-    require_privileged,
+    require_project_owner,
+    require_site_admin,
     resolve_actor,
     serialize_actor,
     set_session_cookie,
@@ -46,40 +51,149 @@ from auth import (
 from db import (
     DATA_DIR,
     DEFAULT_DEPARTMENTS,
+    DEFAULT_QUOTA_MB,
+    MAX_DATA_URL_BYTES,
+    MAX_FILE_BYTES,
+    MAX_FILE_MB,
     REDLINES_DIR,
     TICKETS_DIR,
     UPLOADS_DIR,
     ensure_project,
     get_conn,
     init_db,
+    project_storage_bytes,
     utc_now,
 )
 from media_utils import classify_kind, composite_redline, inspect_media, save_data_url_image
 
-VERSION = os.environ.get("REVIEW_HUB_VERSION", "1.0.0")
+VERSION = os.environ.get("REVIEW_HUB_VERSION", "1.3.0")
 STATIC_DIR = Path(os.environ.get("REVIEW_HUB_STATIC", Path(__file__).resolve().parent.parent / "frontend" / "dist"))
 
 app = FastAPI(title="Review Hub", version=VERSION)
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
 
-# Lightweight SSE broadcast subscribers: (is_privileged, queue)
-_event_queues: set[tuple[bool, asyncio.Queue[dict[str, Any]]]] = set()
+_cors_raw = os.environ.get("REVIEW_HUB_CORS_ORIGINS", "").strip()
+if _cors_raw:
+    _cors_origins = [o.strip() for o in _cors_raw.split(",") if o.strip()]
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=_cors_origins,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
 
 
-def broadcast_event(event_type: str, payload: dict[str, Any]) -> None:
+@app.middleware("http")
+async def security_headers_middleware(request: Request, call_next):
+    resp = await call_next(request)
+    resp.headers.setdefault("X-Content-Type-Options", "nosniff")
+    resp.headers.setdefault("X-Frame-Options", "DENY")
+    resp.headers.setdefault("Referrer-Policy", "same-origin")
+    return resp
+
+
+# Per-subscriber SSE entry: (actor_kind, user_id, scoped_project_slug, accessible_slugs, queue)
+_SseSub = tuple[str, int | None, str, frozenset[str], asyncio.Queue[dict[str, Any]]]
+_event_queues: set[_SseSub] = set()
+
+
+def broadcast_event(
+    event_type: str,
+    payload: dict[str, Any],
+    owner_user_id: int | None = None,
+) -> None:
     msg = {"type": event_type, "at": utc_now(), **payload}
-    # Non-privileged subscribers only get a blind refresh signal (zero cross-project leakage)
-    blind = {"type": "refresh", "at": msg["at"]}
-    for is_priv, q in list(_event_queues):
+    proj = str(payload.get("project_slug") or "")
+    blind = {"type": "refresh", "project_slug": proj, "at": msg["at"]}
+    for kind, uid, scoped_slug, acc_slugs, q in list(_event_queues):
         try:
-            q.put_nowait(msg if is_priv else blind)
+            if kind == "setup_open":
+                q.put_nowait(msg)
+            elif owner_user_id is not None and uid is not None and uid == owner_user_id:
+                if not scoped_slug or not proj or scoped_slug == proj:
+                    q.put_nowait(msg)
+            elif kind != "agent" and proj and proj in acc_slugs:
+                q.put_nowait(blind)
         except asyncio.QueueFull:
             pass
+
+
+def _project_owner_id(conn: sqlite3.Connection, slug: str) -> int | None:
+    if not slug:
+        return None
+    row = conn.execute("SELECT owner_user_id FROM projects WHERE slug = ?", (slug,)).fetchone()
+    return row["owner_user_id"] if row else None
+
+
+def _default_quota_for_actor(actor: Actor) -> int:
+    return 0 if (actor.is_site_admin or actor.is_admin_agent) else DEFAULT_QUOTA_MB
+
+
+def _enforce_project_quota(conn: sqlite3.Connection, slug: str, incoming_bytes: int = 0) -> int | None:
+    """Return remaining quota bytes (or None if unlimited). Raises 413 if quota would be exceeded."""
+    row = conn.execute("SELECT storage_quota_mb FROM projects WHERE slug = ?", (slug,)).fetchone()
+    quota_mb = int(row["storage_quota_mb"]) if row and row["storage_quota_mb"] is not None else DEFAULT_QUOTA_MB
+    if quota_mb <= 0:
+        return None
+    quota_bytes = quota_mb * 1024 * 1024
+    used = project_storage_bytes(slug)
+    if used + incoming_bytes > quota_bytes:
+        used_mb = used / (1024 * 1024)
+        raise HTTPException(
+            413,
+            f"Storage quota exceeded for '{slug}' ({used_mb:.1f} MB used of {quota_mb} MB limit). "
+            "Delete older reviews or ask the server admin to increase this game's quota.",
+        )
+    return max(0, quota_bytes - used)
+
+
+def _check_data_url_quota(conn: sqlite3.Connection, slug: str, data_url: str | None) -> None:
+    if not data_url:
+        return
+    _, _, b64 = data_url.partition(",")
+    est_bytes = (len(b64) * 3) // 4
+    if est_bytes > MAX_DATA_URL_BYTES:
+        raise HTTPException(
+            413,
+            f"Image attachment exceeds maximum allowed size ({MAX_DATA_URL_BYTES // (1024 * 1024)} MB).",
+        )
+    _enforce_project_quota(conn, slug, est_bytes)
+
+
+async def _write_upload_limited(
+    up: UploadFile,
+    dest: Path,
+    max_file_bytes: int,
+    remaining_quota_bytes: int | None,
+    quota_mb: int,
+    slug: str,
+) -> int:
+    """Stream UploadFile to disk while enforcing per-file and per-project limits without buffering huge files in RAM."""
+    written = 0
+    chunk_size = 1024 * 1024
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        with dest.open("wb") as fh:
+            while True:
+                chunk = await up.read(chunk_size)
+                if not chunk:
+                    break
+                written += len(chunk)
+                if written > max_file_bytes:
+                    raise HTTPException(
+                        413,
+                        f"File '{up.filename or dest.name}' exceeds the {MAX_FILE_MB} MB single-file upload limit.",
+                    )
+                if remaining_quota_bytes is not None and written > remaining_quota_bytes:
+                    raise HTTPException(
+                        413,
+                        f"Storage quota exceeded for '{slug}' ({quota_mb} MB limit). "
+                        "Delete older reviews or ask the server admin to increase this game's quota.",
+                    )
+                fh.write(chunk)
+    except Exception:
+        dest.unlink(missing_ok=True)
+        raise
+    return written
 
 
 @app.on_event("startup")
@@ -319,6 +433,11 @@ def serialize_ticket(row: sqlite3.Row) -> dict[str, Any]:
     d = dict(row)
     att = d.get("attachment_path") or ""
     d["attachment_url"] = f"/api/tickets/{row['id']}/attachment" if att else ""
+    d["author_name"] = d.get("author_name") or ""
+    d["author_user_id"] = d.get("author_user_id")
+    d["author_role"] = d.get("author_role") or "owner"
+    d["advisory"] = bool(d.get("advisory", 0))
+    d["forwarded_at"] = d.get("forwarded_at")
     return d
 
 
@@ -431,6 +550,9 @@ def render_ticket_markdown(tk: sqlite3.Row) -> str:
     filed = tk["created_at"].replace("T", " ").replace("Z", "")[:16]
     d = dict(tk)
     att_line = f"attachment: /api/tickets/{tk['id']}/attachment\n" if d.get("attachment_path") else ""
+    author = d.get("author_name") or ""
+    advisory_tag = " (forwarded friend idea)" if d.get("advisory") else ""
+    author_line = f"author: {author}{advisory_tag}\n" if author else ""
     return (
         f"---\n"
         f"ticket: {tk['id']}\n"
@@ -441,6 +563,7 @@ def render_ticket_markdown(tk: sqlite3.Row) -> str:
         f"milestone: {tk['milestone']}\n"
         f"review: {tk['review_id']}\n"
         f"media: {tk['media_filename']}\n"
+        f"{author_line}"
         f"{att_line}"
         f"filed: {filed}\n"
         f"---\n\n"
@@ -470,6 +593,13 @@ class ProjectUpsert(BaseModel):
     name: str
     description: str = ""
     departments: list[dict[str, Any]] | None = None
+
+
+class ProjectPatchIn(BaseModel):
+    name: str | None = None
+    description: str | None = None
+    storage_quota_mb: int | None = None
+    owner_user_id: int | None = None
 
 
 class QuestionIn(BaseModel):
@@ -541,6 +671,7 @@ class TicketCreate(BaseModel):
     review_id: str = ""
     media_filename: str = ""
     attachment_data_url: str | None = None
+    author_name: str = ""
 
 
 class TicketUpdate(BaseModel):
@@ -601,6 +732,7 @@ class CreateUserIn(BaseModel):
     username: str
     display_name: str = ""
     password: str
+    can_create_projects: bool = False
     grants: list[GrantIn] = Field(default_factory=list)
 
 
@@ -608,6 +740,7 @@ class UpdateUserIn(BaseModel):
     display_name: str | None = None
     active: bool | None = None
     password: str | None = None
+    can_create_projects: bool | None = None
 
 
 class CreateShareIn(BaseModel):
@@ -621,6 +754,7 @@ class CreateShareIn(BaseModel):
 
 class CreateApiKeyIn(BaseModel):
     name: str = "Agent Key"
+    project_slug: str = ""
 
 
 # ---- Routes ----
@@ -634,7 +768,7 @@ AGENT_GUIDE_MD = """# Review Hub — Agent Entrypoint & API Guide
 
 **Base URL:** `{BASE_URL}`
 
-Authenticate agent requests with `-H "X-API-Key: $REVIEW_HUB_API_KEY"` (created in Admin → Agent API Keys).
+Authenticate agent requests with `-H "X-API-Key: $REVIEW_HUB_API_KEY"` (generated under **Access & Sharing → Agent API Keys**). Each API key is scoped strictly to the games owned by its creator (or a single locked game), and enforces per-game media storage quotas & single-file size limits (`413` if exceeded).
 
 Review Hub is the shared interface between AI agents (Claude, Gemini, OpenCode, scripts) and the human creative director. Any time you have visuals, clips, audio, docs, or decisions that need human judgement, upload a review here instead of dropping file paths in chat.
 
@@ -780,15 +914,18 @@ def auth_setup(body: SetupOwnerIn, request: Request, response: Response) -> dict
             raise HTTPException(409, "Owner account already exists. Please log in.")
         now = utc_now()
         cur = conn.execute(
-            """INSERT INTO users (username, display_name, password_hash, role, active, created_at)
-               VALUES (?, ?, ?, 'owner', 1, ?)""",
+            """INSERT INTO users (username, display_name, password_hash, role, can_create_projects, active, created_at)
+               VALUES (?, ?, ?, 'owner', 1, 1, ?)""",
             (username, display_name, hash_password(body.password), now),
         )
         uid = cur.lastrowid
+        # Assign any pre-existing unowned projects to the initial site owner with unlimited quota
+        conn.execute("UPDATE projects SET owner_user_id = ?, storage_quota_mb = 0 WHERE owner_user_id IS NULL", (uid,))
         sess = create_session(conn, uid)
         raw_key, key_row = create_api_key(conn, "Default Agent Key", created_by=uid)
         set_session_cookie(response, request, sess)
-        actor = Actor(kind="owner", user_id=uid, username=username, display_name=display_name)
+        urow = conn.execute("SELECT * FROM users WHERE id = ?", (uid,)).fetchone()
+        actor = build_user_actor(conn, urow)
         return {
             "actor": serialize_actor(actor, conn),
             "api_key": raw_key,
@@ -796,6 +933,7 @@ def auth_setup(body: SetupOwnerIn, request: Request, response: Response) -> dict
                 "id": key_row["id"],
                 "name": key_row["name"],
                 "key_prefix": key_row["key_prefix"],
+                "project_slug": key_row["project_slug"],
                 "created_at": key_row["created_at"],
             },
         }
@@ -803,7 +941,7 @@ def auth_setup(body: SetupOwnerIn, request: Request, response: Response) -> dict
 
 @app.post("/api/auth/login")
 def auth_login(body: LoginIn, request: Request, response: Response) -> dict[str, Any]:
-    client_ip = request.client.host if request.client else "unknown"
+    client_ip = get_client_ip(request)
     check_login_rate_limit(client_ip)
     username = body.username.strip().lower()
     with get_conn() as conn:
@@ -814,16 +952,7 @@ def auth_login(body: LoginIn, request: Request, response: Response) -> dict[str,
         clear_login_failures(client_ip)
         sess = create_session(conn, row["id"])
         set_session_cookie(response, request, sess)
-        # Re-resolve actor cleanly with grants
-        from auth import _load_user_grants
-        grants = [] if row["role"] == "owner" else _load_user_grants(conn, row["id"])
-        actor = Actor(
-            kind="owner" if row["role"] == "owner" else "friend",
-            user_id=row["id"],
-            username=row["username"],
-            display_name=row["display_name"],
-            grants=grants,
-        )
+        actor = build_user_actor(conn, row)
         return {"actor": serialize_actor(actor, conn)}
 
 
@@ -908,25 +1037,65 @@ def auth_share_session(body: ShareSessionIn, request: Request, response: Respons
         }
 
 
-# ---- Admin: Users, Grants, Share Links & Agent API Keys (Owner Only) ----
+# ---- Admin & Creator Access: Users, Directory, Grants, Share Links, API Keys & Quotas ----
+
+def _require_project_or_site_admin(actor: Actor, proj_slug: str) -> None:
+    require_authenticated(actor)
+    if actor.is_site_admin:
+        return
+    if not proj_slug or not owns_project(actor, proj_slug):
+        raise HTTPException(403, f"Project owner permission required for '{proj_slug}'")
+
+
+def _serialize_admin_user(conn: sqlite3.Connection, u: sqlite3.Row, by_user_grants: dict[int, list[dict[str, Any]]]) -> dict[str, Any]:
+    item = dict(u)
+    item["active"] = bool(item["active"])
+    item["can_create_projects"] = bool(item.get("can_create_projects", 0) or item["role"] == "owner")
+    owned = conn.execute("SELECT slug FROM projects WHERE owner_user_id = ?", (u["id"],)).fetchall()
+    item["owned_projects"] = [r["slug"] for r in owned]
+    item["storage_used_bytes"] = sum(project_storage_bytes(r["slug"]) for r in owned)
+    item["grants"] = by_user_grants.get(u["id"], [])
+    return item
+
+
+@app.get("/api/directory/users")
+def list_directory_users(request: Request) -> dict[str, Any]:
+    """Minimal list of active users so any game creator can grant access to friends."""
+    with get_conn() as conn:
+        actor = resolve_actor(request, conn)
+        require_authenticated(actor)
+        if not (actor.is_site_admin or actor.can_create_projects or actor.owned_projects):
+            raise HTTPException(403, "Project creator permission required")
+        rows = conn.execute(
+            "SELECT id, username, display_name, role FROM users WHERE active = 1 ORDER BY display_name ASC, username ASC"
+        ).fetchall()
+        return {
+            "users": [
+                {
+                    "id": r["id"],
+                    "username": r["username"],
+                    "display_name": r["display_name"],
+                    "role": r["role"],
+                }
+                for r in rows
+                if r["id"] != actor.user_id
+            ]
+        }
+
 
 @app.get("/api/admin/users")
 def admin_list_users(request: Request) -> dict[str, Any]:
     with get_conn() as conn:
         actor = resolve_actor(request, conn)
-        require_owner(actor)
-        users = conn.execute("SELECT id, username, display_name, role, active, created_at FROM users ORDER BY id ASC").fetchall()
+        require_site_admin(actor)
+        users = conn.execute(
+            "SELECT id, username, display_name, role, can_create_projects, active, created_at FROM users ORDER BY id ASC"
+        ).fetchall()
         grants = conn.execute("SELECT * FROM user_grants ORDER BY id DESC").fetchall()
         by_user: dict[int, list[dict[str, Any]]] = {}
         for g in grants:
             by_user.setdefault(g["user_id"], []).append(dict(g))
-        out = []
-        for u in users:
-            item = dict(u)
-            item["active"] = bool(item["active"])
-            item["grants"] = by_user.get(u["id"], [])
-            out.append(item)
-        return {"users": out}
+        return {"users": [_serialize_admin_user(conn, u, by_user) for u in users]}
 
 
 @app.post("/api/admin/users")
@@ -937,14 +1106,14 @@ def admin_create_user(body: CreateUserIn, request: Request) -> dict[str, Any]:
     display_name = body.display_name.strip() or username
     with get_conn() as conn:
         actor = resolve_actor(request, conn)
-        require_owner(actor)
+        require_site_admin(actor)
         if conn.execute("SELECT 1 FROM users WHERE username = ?", (username,)).fetchone():
             raise HTTPException(409, f"Username '{username}' already exists")
         now = utc_now()
         cur = conn.execute(
-            """INSERT INTO users (username, display_name, password_hash, role, active, created_at)
-               VALUES (?, ?, ?, 'friend', 1, ?)""",
-            (username, display_name, hash_password(body.password), now),
+            """INSERT INTO users (username, display_name, password_hash, role, can_create_projects, active, created_at)
+               VALUES (?, ?, ?, 'friend', ?, 1, ?)""",
+            (username, display_name, hash_password(body.password), 1 if body.can_create_projects else 0, now),
         )
         uid = cur.lastrowid
         for g in body.grants:
@@ -955,58 +1124,120 @@ def admin_create_user(body: CreateUserIn, request: Request) -> dict[str, Any]:
                 (uid, g.scope_type, g.project_slug.strip(), g.scope_value.strip(), g.permission, now),
             )
         user_row = conn.execute(
-            "SELECT id, username, display_name, role, active, created_at FROM users WHERE id = ?", (uid,)
+            "SELECT id, username, display_name, role, can_create_projects, active, created_at FROM users WHERE id = ?",
+            (uid,),
         ).fetchone()
         grants = [dict(r) for r in conn.execute("SELECT * FROM user_grants WHERE user_id = ?", (uid,)).fetchall()]
-        res = dict(user_row)
-        res["active"] = bool(res["active"])
-        res["grants"] = grants
-        return {"user": res}
+        return {"user": _serialize_admin_user(conn, user_row, {uid: grants})}
 
 
 @app.patch("/api/admin/users/{user_id}")
 def admin_update_user(user_id: int, body: UpdateUserIn, request: Request) -> dict[str, Any]:
     with get_conn() as conn:
         actor = resolve_actor(request, conn)
-        require_owner(actor)
+        require_site_admin(actor)
         row = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
         if not row:
             raise HTTPException(404, "User not found")
         if body.active is False and user_id == actor.user_id:
-            raise HTTPException(400, "You cannot deactivate your own owner account.")
+            raise HTTPException(400, "You cannot deactivate your own admin account.")
         if body.display_name is not None:
             conn.execute("UPDATE users SET display_name = ? WHERE id = ?", (body.display_name.strip() or row["username"], user_id))
         if body.active is not None:
             conn.execute("UPDATE users SET active = ? WHERE id = ?", (1 if body.active else 0, user_id))
             if not body.active:
                 conn.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,))
+        if body.can_create_projects is not None and row["role"] != "owner":
+            conn.execute(
+                "UPDATE users SET can_create_projects = ? WHERE id = ?",
+                (1 if body.can_create_projects else 0, user_id),
+            )
         if body.password is not None:
             if len(body.password) < 6:
                 raise HTTPException(400, "Password must be at least 6 characters.")
             conn.execute("UPDATE users SET password_hash = ? WHERE id = ?", (hash_password(body.password), user_id))
         updated = conn.execute(
-            "SELECT id, username, display_name, role, active, created_at FROM users WHERE id = ?", (user_id,)
+            "SELECT id, username, display_name, role, can_create_projects, active, created_at FROM users WHERE id = ?",
+            (user_id,),
         ).fetchone()
-        res = dict(updated)
-        res["active"] = bool(res["active"])
-        res["grants"] = [dict(r) for r in conn.execute("SELECT * FROM user_grants WHERE user_id = ?", (user_id,)).fetchall()]
-        return {"user": res}
+        grants = [dict(r) for r in conn.execute("SELECT * FROM user_grants WHERE user_id = ?", (user_id,)).fetchall()]
+        return {"user": _serialize_admin_user(conn, updated, {user_id: grants})}
 
 
 @app.delete("/api/admin/users/{user_id}")
 def admin_delete_user(user_id: int, request: Request) -> dict[str, Any]:
     with get_conn() as conn:
         actor = resolve_actor(request, conn)
-        require_owner(actor)
+        require_site_admin(actor)
         if user_id == actor.user_id:
-            raise HTTPException(400, "You cannot delete your own owner account.")
+            raise HTTPException(400, "You cannot delete your own admin account.")
         row = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
         if not row:
             raise HTTPException(404, "User not found")
         if row["role"] == "owner":
-            raise HTTPException(400, "Cannot delete an owner account.")
+            raise HTTPException(400, "Cannot delete an admin account.")
         conn.execute("DELETE FROM users WHERE id = ?", (user_id,))
         return {"deleted": user_id}
+
+
+@app.get("/api/admin/projects")
+def admin_list_all_projects(request: Request) -> dict[str, Any]:
+    """Site-admin inventory of all games and disk storage usage across the server."""
+    with get_conn() as conn:
+        actor = resolve_actor(request, conn)
+        require_site_admin(actor)
+        rows = conn.execute(
+            """SELECT p.*, u.username AS owner_username, u.display_name AS owner_display_name
+               FROM projects p
+               LEFT JOIN users u ON u.id = p.owner_user_id
+               ORDER BY p.created_at DESC"""
+        ).fetchall()
+        out = []
+        total_bytes = 0
+        for p in rows:
+            used = project_storage_bytes(p["slug"])
+            total_bytes += used
+            rev_count = conn.execute("SELECT COUNT(*) FROM reviews WHERE project_slug = ?", (p["slug"],)).fetchone()[0]
+            grant_count = conn.execute(
+                "SELECT COUNT(*) FROM user_grants WHERE project_slug = ? OR (scope_type = 'project' AND scope_value = ?)",
+                (p["slug"], p["slug"]),
+            ).fetchone()[0]
+            out.append({
+                "slug": p["slug"],
+                "name": p["name"],
+                "description": p["description"],
+                "owner_user_id": p["owner_user_id"],
+                "owner_username": p["owner_username"] or "",
+                "owner_display_name": p["owner_display_name"] or "Unassigned",
+                "storage_used_bytes": used,
+                "storage_quota_mb": int(p["storage_quota_mb"]) if p["storage_quota_mb"] is not None else DEFAULT_QUOTA_MB,
+                "review_count": rev_count,
+                "grant_count": grant_count,
+                "created_at": p["created_at"],
+            })
+        return {
+            "projects": out,
+            "total_storage_bytes": total_bytes,
+            "default_quota_mb": DEFAULT_QUOTA_MB,
+            "max_file_mb": MAX_FILE_MB,
+        }
+
+
+@app.get("/api/projects/{slug}/grants")
+def list_project_grants(slug: str, request: Request) -> dict[str, Any]:
+    """List user grants on a specific project (Project Owner or Site Admin)."""
+    with get_conn() as conn:
+        actor = resolve_actor(request, conn)
+        _require_project_or_site_admin(actor, slug)
+        rows = conn.execute(
+            """SELECT g.*, u.username, u.display_name
+               FROM user_grants g
+               JOIN users u ON u.id = g.user_id
+               WHERE g.project_slug = ? OR (g.scope_type = 'project' AND g.scope_value = ?)
+               ORDER BY g.id DESC""",
+            (slug, slug),
+        ).fetchall()
+        return {"grants": [dict(r) for r in rows]}
 
 
 @app.post("/api/admin/users/{user_id}/grants")
@@ -1014,8 +1245,11 @@ def admin_add_grant(user_id: int, body: GrantIn, request: Request) -> dict[str, 
     _validate_scope(body.scope_type, body.permission)
     with get_conn() as conn:
         actor = resolve_actor(request, conn)
-        require_owner(actor)
-        if not conn.execute("SELECT 1 FROM users WHERE id = ?", (user_id,)).fetchone():
+        require_authenticated(actor)
+        if actor.kind == "share" or actor.kind == "agent":
+            raise HTTPException(403, "Browser login required to manage grants")
+        target_user = conn.execute("SELECT id, username, display_name FROM users WHERE id = ?", (user_id,)).fetchone()
+        if not target_user:
             raise HTTPException(404, "User not found")
         proj = body.project_slug.strip()
         val = body.scope_value.strip()
@@ -1025,14 +1259,25 @@ def admin_add_grant(user_id: int, body: GrantIn, request: Request) -> dict[str, 
                 proj = r["project_slug"]
         elif body.scope_type == "project":
             proj = val
+        if not proj:
+            raise HTTPException(400, "project_slug is required")
+        if not actor.is_site_admin and not owns_project(actor, proj):
+            raise HTTPException(403, f"You can only grant access to games you own (not '{proj}')")
+        prow = conn.execute("SELECT owner_user_id FROM projects WHERE slug = ?", (proj,)).fetchone()
+        if not prow:
+            raise HTTPException(404, f"Project '{proj}' not found")
+        if prow["owner_user_id"] == user_id:
+            raise HTTPException(400, "That user already owns this game.")
         conn.execute(
             """INSERT OR REPLACE INTO user_grants (user_id, scope_type, project_slug, scope_value, permission, created_at)
                VALUES (?, ?, ?, ?, ?, ?)""",
             (user_id, body.scope_type, proj, val, body.permission, utc_now()),
         )
         grant = conn.execute(
-            """SELECT * FROM user_grants
-               WHERE user_id = ? AND scope_type = ? AND project_slug = ? AND scope_value = ?""",
+            """SELECT g.*, u.username, u.display_name
+               FROM user_grants g
+               JOIN users u ON u.id = g.user_id
+               WHERE g.user_id = ? AND g.scope_type = ? AND g.project_slug = ? AND g.scope_value = ?""",
             (user_id, body.scope_type, proj, val),
         ).fetchone()
         return {"grant": dict(grant)}
@@ -1042,7 +1287,12 @@ def admin_add_grant(user_id: int, body: GrantIn, request: Request) -> dict[str, 
 def admin_delete_grant(grant_id: int, request: Request) -> dict[str, Any]:
     with get_conn() as conn:
         actor = resolve_actor(request, conn)
-        require_owner(actor)
+        require_authenticated(actor)
+        row = conn.execute("SELECT * FROM user_grants WHERE id = ?", (grant_id,)).fetchone()
+        if not row:
+            raise HTTPException(404, "Grant not found")
+        proj = row["project_slug"] or (row["scope_value"] if row["scope_type"] == "project" else "")
+        _require_project_or_site_admin(actor, proj)
         conn.execute("DELETE FROM user_grants WHERE id = ?", (grant_id,))
         return {"deleted": grant_id}
 
@@ -1055,22 +1305,33 @@ def admin_list_shares(
 ) -> dict[str, Any]:
     with get_conn() as conn:
         actor = resolve_actor(request, conn)
-        require_owner(actor)
+        require_authenticated(actor)
+        if not (actor.is_site_admin or actor.owned_projects or actor.can_create_projects):
+            raise HTTPException(403, "Project owner permission required")
         clauses, params = ["revoked = 0"], []
         if review_id:
             r = conn.execute("SELECT project_slug, thread_key FROM reviews WHERE id = ?", (review_id,)).fetchone()
-            if r and r["thread_key"]:
+            if not r:
+                return {"shares": []}
+            _require_project_or_site_admin(actor, r["project_slug"])
+            if r["thread_key"]:
                 clauses.append("((scope_type = 'review' AND scope_value = ?) OR (scope_type = 'thread' AND project_slug = ? AND scope_value = ?) OR (scope_type = 'project' AND scope_value = ?))")
                 params.extend([review_id, r["project_slug"], r["thread_key"], r["project_slug"]])
-            elif r:
+            else:
                 clauses.append("((scope_type = 'review' AND scope_value = ?) OR (scope_type = 'project' AND scope_value = ?))")
                 params.extend([review_id, r["project_slug"]])
-            else:
-                clauses.append("(scope_type = 'review' AND scope_value = ?)")
-                params.append(review_id)
         elif project and project != "all":
+            _require_project_or_site_admin(actor, project)
             clauses.append("(project_slug = ? OR (scope_type = 'project' AND scope_value = ?))")
             params.extend([project, project])
+        elif not actor.is_site_admin:
+            owned = sorted(actor.owned_projects)
+            if not owned:
+                return {"shares": []}
+            ph = ",".join("?" for _ in owned)
+            clauses.append(f"(project_slug IN ({ph}) OR (scope_type = 'project' AND scope_value IN ({ph})))")
+            params.extend(owned)
+            params.extend(owned)
         rows = conn.execute(
             f"SELECT * FROM share_links WHERE {' AND '.join(clauses)} ORDER BY created_at DESC",
             params,
@@ -1083,7 +1344,9 @@ def admin_create_share(body: CreateShareIn, request: Request) -> dict[str, Any]:
     _validate_scope(body.scope_type, body.permission)
     with get_conn() as conn:
         actor = resolve_actor(request, conn)
-        require_owner(actor)
+        require_authenticated(actor)
+        if actor.kind in ("share", "agent"):
+            raise HTTPException(403, "Browser login required to create share links")
         token = secrets.token_urlsafe(24)
         proj = body.project_slug.strip()
         val = body.scope_value.strip()
@@ -1093,6 +1356,9 @@ def admin_create_share(body: CreateShareIn, request: Request) -> dict[str, Any]:
                 proj = r["project_slug"]
         elif body.scope_type == "project":
             proj = val
+        if not proj:
+            raise HTTPException(400, "project_slug is required")
+        _require_project_or_site_admin(actor, proj)
         expires_at = ""
         if body.expires_in_days and body.expires_in_days > 0:
             expires_at = (datetime.now(timezone.utc) + timedelta(days=body.expires_in_days)).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -1110,22 +1376,47 @@ def admin_create_share(body: CreateShareIn, request: Request) -> dict[str, Any]:
 def admin_revoke_share(share_id: int, request: Request) -> dict[str, Any]:
     with get_conn() as conn:
         actor = resolve_actor(request, conn)
-        require_owner(actor)
+        require_authenticated(actor)
+        row = conn.execute("SELECT * FROM share_links WHERE id = ?", (share_id,)).fetchone()
+        if not row:
+            raise HTTPException(404, "Share link not found")
+        proj = row["project_slug"] or (row["scope_value"] if row["scope_type"] == "project" else "")
+        if not actor.is_site_admin and row["created_by"] != actor.user_id and not owns_project(actor, proj):
+            raise HTTPException(403, "You can only revoke share links for your own games")
         conn.execute("UPDATE share_links SET revoked = 1 WHERE id = ?", (share_id,))
         return {"revoked": share_id}
 
 
 @app.get("/api/admin/api-keys")
-def admin_list_api_keys(request: Request) -> dict[str, Any]:
+def admin_list_api_keys(request: Request, all_keys: bool = Query(False)) -> dict[str, Any]:
     with get_conn() as conn:
         actor = resolve_actor(request, conn)
-        require_owner(actor)
-        rows = conn.execute(
-            "SELECT id, name, key_prefix, last_used_at, revoked, created_at FROM api_keys ORDER BY created_at DESC"
-        ).fetchall()
+        require_authenticated(actor)
+        if actor.kind in ("share", "agent"):
+            raise HTTPException(403, "Browser login required to manage API keys")
+        if not (actor.is_site_admin or actor.can_create_projects or actor.owned_projects):
+            raise HTTPException(403, "Game creator permission required to use Agent API keys")
+        if actor.is_site_admin and all_keys:
+            rows = conn.execute(
+                """SELECT k.id, k.name, k.key_prefix, k.project_slug, k.created_by, k.last_used_at, k.revoked, k.created_at,
+                          u.username AS owner_username, u.display_name AS owner_display_name
+                   FROM api_keys k
+                   LEFT JOIN users u ON u.id = k.created_by
+                   ORDER BY k.created_at DESC"""
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                """SELECT k.id, k.name, k.key_prefix, k.project_slug, k.created_by, k.last_used_at, k.revoked, k.created_at,
+                          u.username AS owner_username, u.display_name AS owner_display_name
+                   FROM api_keys k
+                   LEFT JOIN users u ON u.id = k.created_by
+                   WHERE k.created_by = ?
+                   ORDER BY k.created_at DESC""",
+                (actor.user_id,),
+            ).fetchall()
         return {
             "api_keys": [
-                {**dict(r), "revoked": bool(r["revoked"])}
+                {**dict(r), "revoked": bool(r["revoked"]), "project_slug": r["project_slug"] or ""}
                 for r in rows
             ]
         }
@@ -1135,14 +1426,22 @@ def admin_list_api_keys(request: Request) -> dict[str, Any]:
 def admin_create_api_key(body: CreateApiKeyIn, request: Request) -> dict[str, Any]:
     with get_conn() as conn:
         actor = resolve_actor(request, conn)
-        require_owner(actor)
-        raw, row = create_api_key(conn, body.name, created_by=actor.user_id)
+        require_authenticated(actor)
+        if actor.kind in ("share", "agent"):
+            raise HTTPException(403, "Browser login required to create API keys")
+        if not (actor.is_site_admin or actor.can_create_projects or actor.owned_projects):
+            raise HTTPException(403, "Game creator permission required to create Agent API keys")
+        scoped = slugify(body.project_slug) if body.project_slug.strip() else ""
+        if scoped and not owns_project(actor, scoped):
+            raise HTTPException(403, f"You can only scope an API key to a game you own ('{scoped}')")
+        raw, row = create_api_key(conn, body.name, created_by=actor.user_id, project_slug=scoped)
         return {
             "key": raw,
             "api_key": {
                 "id": row["id"],
                 "name": row["name"],
                 "key_prefix": row["key_prefix"],
+                "project_slug": row["project_slug"] or "",
                 "last_used_at": row["last_used_at"],
                 "revoked": bool(row["revoked"]),
                 "created_at": row["created_at"],
@@ -1154,7 +1453,12 @@ def admin_create_api_key(body: CreateApiKeyIn, request: Request) -> dict[str, An
 def admin_revoke_api_key(key_id: int, request: Request) -> dict[str, Any]:
     with get_conn() as conn:
         actor = resolve_actor(request, conn)
-        require_owner(actor)
+        require_authenticated(actor)
+        row = conn.execute("SELECT * FROM api_keys WHERE id = ?", (key_id,)).fetchone()
+        if not row:
+            raise HTTPException(404, "API key not found")
+        if not actor.is_site_admin and row["created_by"] != actor.user_id:
+            raise HTTPException(403, "You can only revoke your own API keys")
         conn.execute("UPDATE api_keys SET revoked = 1 WHERE id = ?", (key_id,))
         return {"revoked": key_id}
 
@@ -1163,7 +1467,12 @@ def admin_revoke_api_key(key_id: int, request: Request) -> dict[str, Any]:
 @app.get("/agent-guide.md", response_class=PlainTextResponse)
 def agent_guide(request: Request) -> str:
     with get_conn() as conn:
-        require_privileged(resolve_actor(request, conn))
+        actor = resolve_actor(request, conn)
+        require_authenticated(actor)
+        if actor.kind == "share" or not (
+            actor.is_site_admin or actor.can_create_projects or actor.owned_projects or actor.kind == "agent"
+        ):
+            raise HTTPException(403, "Game creator or agent API key required")
     base_url = os.environ.get("REVIEW_HUB_PUBLIC_URL", "").strip().rstrip("/") or str(request.base_url).rstrip("/")
     return AGENT_GUIDE_MD.replace("{BASE_URL}", base_url)
 
@@ -1173,9 +1482,12 @@ async def sse_events(request: Request) -> StreamingResponse:
     with get_conn() as conn:
         actor = resolve_actor(request, conn)
         require_authenticated(actor)
-        is_priv = actor.is_privileged
+        acc = frozenset(accessible_project_slugs(actor, conn))
+        sub_kind = actor.kind
+        sub_uid = actor.user_id
+        sub_scoped = actor.scoped_project_slug
     q: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=64)
-    sub = (is_priv, q)
+    sub: _SseSub = (sub_kind, sub_uid, sub_scoped, acc, q)
     _event_queues.add(sub)
 
     async def gen():
@@ -1201,13 +1513,20 @@ def list_projects(request: Request) -> dict[str, Any]:
         actor = resolve_actor(request, conn)
         require_authenticated(actor)
         allowed_slugs = accessible_project_slugs(actor, conn)
-        rows = conn.execute("SELECT * FROM projects ORDER BY created_at DESC").fetchall()
+        rows = conn.execute(
+            """SELECT p.*, u.username AS owner_username, u.display_name AS owner_display_name
+               FROM projects p
+               LEFT JOIN users u ON u.id = p.owner_user_id
+               ORDER BY p.created_at DESC"""
+        ).fetchall()
         out = []
         for p in rows:
             slug = p["slug"]
-            if not actor.is_privileged and slug not in allowed_slugs:
+            if slug not in allowed_slugs:
                 continue
-            if actor.is_privileged:
+            is_proj_owner = owns_project(actor, slug)
+            proj_perm = permission_for_project(actor, slug) or "viewer"
+            if is_proj_owner:
                 total_reviews = conn.execute(
                     "SELECT COUNT(*) FROM reviews WHERE project_slug = ?", (slug,)
                 ).fetchone()[0]
@@ -1234,34 +1553,128 @@ def list_projects(request: Request) -> dict[str, Any]:
                 pow_reviews = 0
                 pending_decisions = 0
                 latest = max((r["created_at"] for r in vis), default=p["created_at"])
-            board = json.loads(p["board_json"] or "{}") if actor.is_privileged else {}
+            board = json.loads(p["board_json"] or "{}") if is_proj_owner else {}
+            storage_used = project_storage_bytes(slug) if is_proj_owner else 0
+            quota_mb = int(p["storage_quota_mb"]) if p["storage_quota_mb"] is not None else DEFAULT_QUOTA_MB
             out.append({
                 "slug": slug,
                 "name": p["name"],
                 "description": p["description"],
                 "departments": json.loads(p["departments_json"] or "[]"),
                 "milestone": board.get("milestone", ""),
-                "board_updated_at": p["board_updated_at"] if actor.is_privileged else "",
+                "board_updated_at": p["board_updated_at"] if is_proj_owner else "",
                 "review_count": total_reviews,
                 "needs_review_count": needs_reviews,
                 "pow_wow_count": pow_reviews,
                 "pending_decisions_count": pending_decisions,
                 "needs_you_count": needs_reviews + pow_reviews + pending_decisions,
                 "latest_activity": latest,
+                "my_permission": "owner" if is_proj_owner else proj_perm,
+                "owner_user_id": p["owner_user_id"],
+                "owner_username": p["owner_username"] or "",
+                "owner_display_name": p["owner_display_name"] or "",
+                "storage_used_bytes": storage_used,
+                "storage_quota_mb": quota_mb if is_proj_owner else 0,
             })
-        out.sort(key=lambda x: x["latest_activity"], reverse=True)
-        return {"projects": out}
+        out.sort(key=lambda x: (0 if x["my_permission"] == "owner" else 1, x["latest_activity"]), reverse=False)
+        # Keep newest-first within owned and shared groups
+        owned_list = sorted([x for x in out if x["my_permission"] == "owner"], key=lambda x: x["latest_activity"], reverse=True)
+        shared_list = sorted([x for x in out if x["my_permission"] != "owner"], key=lambda x: x["latest_activity"], reverse=True)
+        return {"projects": owned_list + shared_list}
 
 
 @app.post("/api/projects")
 def upsert_project(body: ProjectUpsert, request: Request) -> dict[str, Any]:
-    slug = slugify(body.slug)
+    slug = slugify(body.slug or body.name)
+    if slug in ("all", "admin", "api", "default"):
+        if slug == "all":
+            raise HTTPException(400, "'all' is a reserved project slug.")
     with get_conn() as conn:
-        require_privileged(resolve_actor(request, conn))
-        row = ensure_project(conn, slug, body.name, body.departments)
-        if body.description:
+        actor = resolve_actor(request, conn)
+        require_authenticated(actor)
+        existing = conn.execute("SELECT * FROM projects WHERE slug = ?", (slug,)).fetchone()
+        if existing:
+            if not owns_project(actor, slug):
+                raise HTTPException(403, f"A game with slug '{slug}' already exists and is owned by another user.")
+            row = ensure_project(conn, slug, body.name, body.departments)
+        else:
+            if not can_create_project(actor, slug):
+                raise HTTPException(403, "Your account does not have permission to create games. Ask the server admin to enable creator access.")
+            row = ensure_project(
+                conn,
+                slug,
+                body.name,
+                body.departments,
+                owner_user_id=actor.user_id,
+                storage_quota_mb=_default_quota_for_actor(actor),
+            )
+        if body.description is not None and body.description != "":
             conn.execute("UPDATE projects SET description = ? WHERE slug = ?", (body.description, slug))
-        return {"slug": row["slug"], "name": body.name or row["name"]}
+        updated = conn.execute("SELECT * FROM projects WHERE slug = ?", (slug,)).fetchone()
+        return {
+            "slug": updated["slug"],
+            "name": updated["name"],
+            "description": updated["description"],
+            "owner_user_id": updated["owner_user_id"],
+            "storage_quota_mb": int(updated["storage_quota_mb"]) if updated["storage_quota_mb"] is not None else DEFAULT_QUOTA_MB,
+        }
+
+
+@app.patch("/api/projects/{slug}")
+def patch_project(slug: str, body: ProjectPatchIn, request: Request) -> dict[str, Any]:
+    with get_conn() as conn:
+        actor = resolve_actor(request, conn)
+        _require_project_or_site_admin(actor, slug)
+        row = conn.execute("SELECT * FROM projects WHERE slug = ?", (slug,)).fetchone()
+        if not row:
+            raise HTTPException(404, f"Project '{slug}' not found")
+        if body.name is not None and body.name.strip():
+            conn.execute("UPDATE projects SET name = ? WHERE slug = ?", (body.name.strip(), slug))
+        if body.description is not None:
+            conn.execute("UPDATE projects SET description = ? WHERE slug = ?", (body.description.strip(), slug))
+        if body.storage_quota_mb is not None:
+            if not actor.is_site_admin:
+                raise HTTPException(403, "Only the server admin can change storage quotas.")
+            conn.execute("UPDATE projects SET storage_quota_mb = ? WHERE slug = ?", (max(0, int(body.storage_quota_mb)), slug))
+        if body.owner_user_id is not None:
+            if not actor.is_site_admin:
+                raise HTTPException(403, "Only the server admin can transfer game ownership.")
+            if not conn.execute("SELECT 1 FROM users WHERE id = ?", (body.owner_user_id,)).fetchone():
+                raise HTTPException(404, "Target owner user not found")
+            conn.execute("UPDATE projects SET owner_user_id = ? WHERE slug = ?", (body.owner_user_id, slug))
+        updated = conn.execute("SELECT * FROM projects WHERE slug = ?", (slug,)).fetchone()
+        return {
+            "slug": updated["slug"],
+            "name": updated["name"],
+            "description": updated["description"],
+            "owner_user_id": updated["owner_user_id"],
+            "storage_quota_mb": int(updated["storage_quota_mb"]) if updated["storage_quota_mb"] is not None else DEFAULT_QUOTA_MB,
+            "storage_used_bytes": project_storage_bytes(slug),
+        }
+
+
+@app.delete("/api/projects/{slug}")
+def delete_project(slug: str, request: Request) -> dict[str, Any]:
+    with get_conn() as conn:
+        actor = resolve_actor(request, conn)
+        _require_project_or_site_admin(actor, slug)
+        row = conn.execute("SELECT * FROM projects WHERE slug = ?", (slug,)).fetchone()
+        if not row:
+            raise HTTPException(404, f"Project '{slug}' not found")
+        conn.execute(
+            "DELETE FROM user_grants WHERE project_slug = ? OR (scope_type = 'project' AND scope_value = ?)",
+            (slug, slug),
+        )
+        conn.execute(
+            "DELETE FROM share_links WHERE project_slug = ? OR (scope_type = 'project' AND scope_value = ?)",
+            (slug, slug),
+        )
+        conn.execute("DELETE FROM projects WHERE slug = ?", (slug,))
+        for base in (UPLOADS_DIR, REDLINES_DIR, TICKETS_DIR):
+            d = base / slug
+            if d.exists():
+                shutil.rmtree(d, ignore_errors=True)
+        return {"deleted": slug}
 
 
 @app.get("/api/projects/{slug}/overview")
@@ -1269,46 +1682,86 @@ def project_overview(slug: str, request: Request) -> dict[str, Any]:
     with get_conn() as conn:
         actor = resolve_actor(request, conn)
         require_authenticated(actor)
+        owned_slugs = sorted(actor.owned_projects) if actor.kind != "setup_open" else [
+            r["slug"] for r in conn.execute("SELECT slug FROM projects").fetchall()
+        ]
         if slug == "all":
-            review_rows = conn.execute("SELECT * FROM reviews ORDER BY created_at DESC").fetchall()
-            decision_rows = conn.execute("SELECT * FROM decisions ORDER BY created_at DESC").fetchall() if actor.is_privileged else []
+            is_proj_owner = bool(owned_slugs) or actor.kind == "setup_open"
+            my_perm = "owner" if is_proj_owner else "viewer"
+            if is_proj_owner and owned_slugs:
+                ph = ",".join("?" for _ in owned_slugs)
+                review_rows = conn.execute(
+                    f"SELECT * FROM reviews WHERE project_slug IN ({ph}) ORDER BY created_at DESC",
+                    owned_slugs,
+                ).fetchall()
+                decision_rows = conn.execute(
+                    f"SELECT * FROM decisions WHERE project_slug IN ({ph}) ORDER BY created_at DESC",
+                    owned_slugs,
+                ).fetchall()
+            elif is_proj_owner:
+                review_rows = []
+                decision_rows = []
+            else:
+                review_rows = conn.execute("SELECT * FROM reviews ORDER BY created_at DESC").fetchall()
+                decision_rows = []
             depts = DEFAULT_DEPARTMENTS
             board: dict[str, Any] = {}
-            project_meta = {"slug": "all", "name": "All Projects", "milestone": "", "board_updated_at": ""}
+            project_meta = {
+                "slug": "all",
+                "name": "My Projects" if is_proj_owner else "All Shared Projects",
+                "milestone": "",
+                "board_updated_at": "",
+                "my_permission": my_perm,
+                "storage_used_bytes": sum(project_storage_bytes(s) for s in owned_slugs) if is_proj_owner else 0,
+                "storage_quota_mb": 0,
+                "owner_display_name": "",
+            }
         else:
-            p = conn.execute("SELECT * FROM projects WHERE slug = ?", (slug,)).fetchone()
+            p = conn.execute(
+                """SELECT p.*, u.username AS owner_username, u.display_name AS owner_display_name
+                   FROM projects p LEFT JOIN users u ON u.id = p.owner_user_id
+                   WHERE p.slug = ?""",
+                (slug,),
+            ).fetchone()
             if not p:
                 raise HTTPException(404, f"Project '{slug}' not found")
-            if not actor.is_privileged and slug not in accessible_project_slugs(actor, conn):
+            if slug not in accessible_project_slugs(actor, conn):
                 raise HTTPException(403, "You do not have access to this project")
+            is_proj_owner = owns_project(actor, slug)
+            my_perm = "owner" if is_proj_owner else (permission_for_project(actor, slug) or "viewer")
             review_rows = conn.execute(
                 "SELECT * FROM reviews WHERE project_slug = ? ORDER BY created_at DESC", (slug,)
             ).fetchall()
             decision_rows = (
                 conn.execute("SELECT * FROM decisions WHERE project_slug = ? ORDER BY created_at DESC", (slug,)).fetchall()
-                if actor.is_privileged
+                if is_proj_owner
                 else []
             )
             depts = json.loads(p["departments_json"] or "[]")
             board = (
                 reconcile_board_with_live_hub(conn, slug, json.loads(p["board_json"] or "{}"))
-                if actor.is_privileged
+                if is_proj_owner
                 else {}
             )
+            quota_mb = int(p["storage_quota_mb"]) if p["storage_quota_mb"] is not None else DEFAULT_QUOTA_MB
             project_meta = {
                 "slug": p["slug"],
                 "name": p["name"],
                 "milestone": board.get("milestone", ""),
-                "board_updated_at": p["board_updated_at"] if actor.is_privileged else "",
+                "board_updated_at": p["board_updated_at"] if is_proj_owner else "",
+                "my_permission": my_perm,
+                "storage_used_bytes": project_storage_bytes(slug) if is_proj_owner else 0,
+                "storage_quota_mb": quota_mb if is_proj_owner else 0,
+                "owner_display_name": p["owner_display_name"] or p["owner_username"] or "",
             }
 
-        if not actor.is_privileged:
+        if not is_proj_owner:
             review_rows = [r for r in review_rows if permission_for_review(actor, r) is not None]
 
         summaries = [serialize_review_summary(conn, r) for r in review_rows]
         decisions = [serialize_decision(d) for d in decision_rows]
 
-        if not actor.is_privileged:
+        if not is_proj_owner:
             # Scoped friend/guest overview: no internal studio queue, decisions, or recent_submissions
             dept_cards = []
             seen_ids = set()
@@ -1347,7 +1800,7 @@ def project_overview(slug: str, request: Request) -> dict[str, Any]:
                 "departments": dept_cards,
             }
 
-        # Build Needs-You sections cleanly (Owner / Agent)
+        # Build Needs-You sections cleanly (Project Owner)
         reviews_waiting = [r for r in summaries if r["status"] == "needs_review"]
         pow_wow_reviews = [r for r in summaries if r["status"] == "pow_wow"]
         pow_wow_decisions = [d for d in decisions if d["status"] == "pow_wow" or (d["kind"] == "pow_wow" and d["status"] == "pending")]
@@ -1356,16 +1809,36 @@ def project_overview(slug: str, request: Request) -> dict[str, Any]:
             if d["status"] == "pending" and d["kind"] != "pow_wow"
         ]
 
-        # Recently submitted feedback, decisions, redlines, and tickets
-        recent_fb_rows = conn.execute(
-            """SELECT f.*, r.title AS review_title, r.dept AS review_dept, r.work_order, r.project_slug
-               FROM feedback_entries f
-               JOIN reviews r ON r.id = f.review_id
-               WHERE (? = 'all' OR r.project_slug = ?)
-                 AND COALESCE(f.collected_by, '') != 'superseded'
-               ORDER BY f.created_at DESC LIMIT 20""",
-            (slug, slug),
-        ).fetchall()
+        # Scope recent submissions strictly to the project or the actor's owned projects
+        target_slugs = owned_slugs if slug == "all" else [slug]
+        if target_slugs:
+            ph = ",".join("?" for _ in target_slugs)
+            recent_fb_rows = conn.execute(
+                f"""SELECT f.*, r.title AS review_title, r.dept AS review_dept, r.work_order, r.project_slug
+                    FROM feedback_entries f
+                    JOIN reviews r ON r.id = f.review_id
+                    WHERE r.project_slug IN ({ph})
+                      AND COALESCE(f.collected_by, '') != 'superseded'
+                    ORDER BY f.created_at DESC LIMIT 20""",
+                target_slugs,
+            ).fetchall()
+            recent_rl_rows = conn.execute(
+                f"""SELECT rl.*, r.title AS review_title, r.dept AS review_dept, r.work_order, r.project_slug
+                    FROM redlines rl
+                    JOIN reviews r ON r.id = rl.review_id
+                    WHERE r.project_slug IN ({ph})
+                    ORDER BY rl.created_at DESC LIMIT 15""",
+                target_slugs,
+            ).fetchall()
+            recent_tk_rows = conn.execute(
+                f"""SELECT * FROM tickets
+                    WHERE project_slug IN ({ph})
+                    ORDER BY created_at DESC LIMIT 15""",
+                target_slugs,
+            ).fetchall()
+        else:
+            recent_fb_rows, recent_rl_rows, recent_tk_rows = [], [], []
+
         recent_submissions = [
             {
                 "kind": "review_feedback",
@@ -1385,14 +1858,6 @@ def project_overview(slug: str, request: Request) -> dict[str, Any]:
             }
             for f in recent_fb_rows
         ]
-        recent_rl_rows = conn.execute(
-            """SELECT rl.*, r.title AS review_title, r.dept AS review_dept, r.work_order, r.project_slug
-               FROM redlines rl
-               JOIN reviews r ON r.id = rl.review_id
-               WHERE (? = 'all' OR r.project_slug = ?)
-               ORDER BY rl.created_at DESC LIMIT 15""",
-            (slug, slug),
-        ).fetchall()
         for rl in recent_rl_rows:
             drl = dict(rl)
             recent_submissions.append({
@@ -1411,13 +1876,8 @@ def project_overview(slug: str, request: Request) -> dict[str, Any]:
                 "collected_by": rl["collected_by"],
                 "created_at": rl["created_at"],
             })
-        recent_tk_rows = conn.execute(
-            """SELECT * FROM tickets
-               WHERE (? = 'all' OR project_slug = ?)
-               ORDER BY created_at DESC LIMIT 10""",
-            (slug, slug),
-        ).fetchall()
         for tk in recent_tk_rows:
+            dtk = dict(tk)
             recent_submissions.append({
                 "kind": "ticket",
                 "id": tk["id"],
@@ -1427,6 +1887,9 @@ def project_overview(slug: str, request: Request) -> dict[str, Any]:
                 "dept": tk["area"],
                 "work_order": tk["filed_as"],
                 "decision": tk["status"],
+                "author_name": dtk.get("author_name") or "",
+                "advisory": bool(dtk.get("advisory", 0)),
+                "forwarded_at": dtk.get("forwarded_at"),
                 "collected_at": tk["collected_at"],
                 "collected_by": tk["collected_by"],
                 "created_at": tk["created_at"],
@@ -1537,8 +2000,7 @@ def list_reviews(
         rows = conn.execute(
             f"SELECT * FROM reviews {where} ORDER BY created_at DESC, id DESC", params
         ).fetchall()
-        if not actor.is_privileged:
-            rows = [r for r in rows if permission_for_review(actor, r) is not None]
+        rows = [r for r in rows if permission_for_review(actor, r) is not None]
         items = [serialize_review_summary(conn, r) for r in rows]
         if q.strip():
             needle = q.strip().lower()
@@ -1557,8 +2019,6 @@ async def create_review(
     attachments: list[UploadFile] = File(default=[]),
 ) -> dict[str, Any]:
     """Create a review request (multipart: JSON metadata + primary files + extra attachments)."""
-    with get_conn() as conn:
-        require_privileged(resolve_actor(request, conn))
     try:
         meta = json.loads(metadata)
     except ValueError as exc:
@@ -1588,85 +2048,129 @@ async def create_review(
         stamp = datetime.now().strftime("%Y-%m-%d-%H%M")
         review_id = f"{stamp}-{slugify(title)[:64]}"
 
-    with get_conn() as conn:
-        ensure_project(conn, proj_slug, proj_name, meta.get("departments"))
-        # Avoid ID collision on rapid submissions in the same minute
-        base_id = review_id
-        n = 2
-        while conn.execute("SELECT 1 FROM reviews WHERE id = ?", (review_id,)).fetchone():
-            review_id = f"{base_id}-{n}"
-            n += 1
+    review_dir: Path | None = None
+    proj_owner_uid: int | None = None
+    try:
+        with get_conn() as conn:
+            actor = resolve_actor(request, conn)
+            require_authenticated(actor)
+            if actor.kind == "share":
+                raise HTTPException(403, "Share links cannot upload reviews")
+            existing_proj = conn.execute("SELECT * FROM projects WHERE slug = ?", (proj_slug,)).fetchone()
+            if existing_proj:
+                require_project_owner(actor, proj_slug)
+                prow = ensure_project(conn, proj_slug, proj_name, meta.get("departments"))
+            else:
+                if not can_create_project(actor, proj_slug):
+                    raise HTTPException(
+                        403,
+                        f"You do not have permission to create game '{proj_slug}'. Ask the server admin to enable creator access.",
+                    )
+                prow = ensure_project(
+                    conn,
+                    proj_slug,
+                    proj_name,
+                    meta.get("departments"),
+                    owner_user_id=actor.user_id,
+                    storage_quota_mb=_default_quota_for_actor(actor),
+                )
+            proj_owner_uid = prow["owner_user_id"]
+            quota_mb = int(prow["storage_quota_mb"]) if prow["storage_quota_mb"] is not None else DEFAULT_QUOTA_MB
+            remaining_quota = _enforce_project_quota(conn, proj_slug, 0)
 
-        if supersede_previous and thread_key:
+            # Avoid ID collision on rapid submissions in the same minute
+            base_id = review_id
+            n = 2
+            while conn.execute("SELECT 1 FROM reviews WHERE id = ?", (review_id,)).fetchone():
+                review_id = f"{base_id}-{n}"
+                n += 1
+
+            if supersede_previous and thread_key:
+                conn.execute(
+                    """UPDATE reviews SET status = 'superseded', updated_at = ?
+                       WHERE project_slug = ? AND thread_key = ? AND status IN ('needs_review', 'changes_requested')""",
+                    (utc_now(), proj_slug, thread_key),
+                )
+
             conn.execute(
-                """UPDATE reviews SET status = 'superseded', updated_at = ?
-                   WHERE project_slug = ? AND thread_key = ? AND status IN ('needs_review', 'changes_requested')""",
-                (utc_now(), proj_slug, thread_key),
+                """INSERT INTO reviews
+                   (id, project_slug, thread_key, round_label, title, dept, agent, work_order, note, status, questions_json, created_at, updated_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    review_id,
+                    proj_slug,
+                    thread_key,
+                    round_label,
+                    title,
+                    dept,
+                    agent,
+                    work_order,
+                    note,
+                    status,
+                    json.dumps(questions),
+                    created_at,
+                    created_at,
+                ),
             )
 
-        conn.execute(
-            """INSERT INTO reviews
-               (id, project_slug, thread_key, round_label, title, dept, agent, work_order, note, status, questions_json, created_at, updated_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-            (
-                review_id,
-                proj_slug,
-                thread_key,
-                round_label,
-                title,
-                dept,
-                agent,
-                work_order,
-                note,
-                status,
-                json.dumps(questions),
-                created_at,
-                created_at,
-            ),
-        )
+            review_dir = UPLOADS_DIR / proj_slug / review_id
+            review_dir.mkdir(parents=True, exist_ok=True)
+            thumbs_dir = review_dir / "_thumbs"
 
-        review_dir = UPLOADS_DIR / proj_slug / review_id
-        review_dir.mkdir(parents=True, exist_ok=True)
-        thumbs_dir = review_dir / "_thumbs"
+            sort_idx = 0
+            for is_att, upload_list in ((0, files), (1, attachments)):
+                sub = "files" if is_att else ""
+                for up in upload_list:
+                    orig_name = up.filename or f"file_{sort_idx}"
+                    fname = safe_filename(orig_name)
+                    dest_dir = (review_dir / sub) if sub else review_dir
+                    dest_dir.mkdir(parents=True, exist_ok=True)
+                    dest = dest_dir / fname
+                    # Avoid duplicate names inside same folder
+                    k = 2
+                    while dest.exists():
+                        dest = dest_dir / f"{Path(fname).stem}_{k}{Path(fname).suffix}"
+                        k += 1
+                    file_bytes = await _write_upload_limited(
+                        up, dest, MAX_FILE_BYTES, remaining_quota, quota_mb, proj_slug
+                    )
+                    if remaining_quota is not None:
+                        remaining_quota = max(0, remaining_quota - file_bytes)
 
-        sort_idx = 0
-        for is_att, upload_list in ((0, files), (1, attachments)):
-            sub = "files" if is_att else ""
-            for up in upload_list:
-                orig_name = up.filename or f"file_{sort_idx}"
-                fname = safe_filename(orig_name)
-                dest_dir = (review_dir / sub) if sub else review_dir
-                dest_dir.mkdir(parents=True, exist_ok=True)
-                dest = dest_dir / fname
-                # Avoid duplicate names inside same folder
-                k = 2
-                while dest.exists():
-                    dest = dest_dir / f"{Path(fname).stem}_{k}{Path(fname).suffix}"
-                    k += 1
-                data = await up.read()
-                dest.write_bytes(data)
+                    rel_path = str(dest.relative_to(DATA_DIR))
+                    kind = classify_kind(dest.name)
+                    thumb_rel = ""
+                    thumb_candidate = thumbs_dir / f"{dest.stem}.jpg"
+                    w, h, tpath = inspect_media(dest, kind, thumb_candidate if kind in ("image", "video") else None)
+                    if tpath:
+                        thumb_rel = str(Path(tpath).relative_to(DATA_DIR))
+                        if remaining_quota is not None:
+                            try:
+                                remaining_quota = max(0, remaining_quota - Path(tpath).stat().st_size)
+                            except OSError:
+                                pass
 
-                rel_path = str(dest.relative_to(DATA_DIR))
-                kind = classify_kind(dest.name)
-                thumb_rel = ""
-                thumb_candidate = thumbs_dir / f"{dest.stem}.jpg"
-                w, h, tpath = inspect_media(dest, kind, thumb_candidate if kind in ("image", "video") else None)
-                if tpath:
-                    thumb_rel = str(Path(tpath).relative_to(DATA_DIR))
+                    cap = captions.get(orig_name) or captions.get(dest.name) or ("Attached file" if is_att else dest.name)
+                    conn.execute(
+                        """INSERT INTO media_items
+                           (review_id, filename, rel_path, kind, caption, sort_order, width, height, thumb_path, is_attachment, size_bytes)
+                           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                        (review_id, dest.name, rel_path, kind, cap, sort_idx, w, h, thumb_rel, is_att, file_bytes),
+                    )
+                    sort_idx += 1
 
-                cap = captions.get(orig_name) or captions.get(dest.name) or ("Attached file" if is_att else dest.name)
-                conn.execute(
-                    """INSERT INTO media_items
-                       (review_id, filename, rel_path, kind, caption, sort_order, width, height, thumb_path, is_attachment)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                    (review_id, dest.name, rel_path, kind, cap, sort_idx, w, h, thumb_rel, is_att),
-                )
-                sort_idx += 1
+            row = conn.execute("SELECT * FROM reviews WHERE id = ?", (review_id,)).fetchone()
+            summary = serialize_review_summary(conn, row)
+    except Exception:
+        if review_dir and review_dir.exists():
+            shutil.rmtree(review_dir, ignore_errors=True)
+        raise
 
-        row = conn.execute("SELECT * FROM reviews WHERE id = ?", (review_id,)).fetchone()
-        summary = serialize_review_summary(conn, row)
-
-    broadcast_event("review_created", {"project_slug": proj_slug, "review_id": review_id, "title": title})
+    broadcast_event(
+        "review_created",
+        {"project_slug": proj_slug, "review_id": review_id, "title": title},
+        owner_user_id=proj_owner_uid,
+    )
     return {"review": summary, "url": f"/?project={proj_slug}&review={review_id}"}
 
 
@@ -1694,11 +2198,17 @@ def get_review(review_id: str, request: Request) -> dict[str, Any]:
             "SELECT * FROM redlines WHERE review_id = ? ORDER BY created_at DESC, id DESC",
             (review_id,),
         ).fetchall()
-        ticket_rows = (
-            conn.execute("SELECT * FROM tickets WHERE review_id = ? ORDER BY created_at DESC", (review_id,)).fetchall()
-            if actor.is_privileged
-            else []
-        )
+        if perm == "owner":
+            ticket_rows = conn.execute(
+                "SELECT * FROM tickets WHERE review_id = ? ORDER BY created_at DESC", (review_id,)
+            ).fetchall()
+        elif actor.user_id is not None:
+            ticket_rows = conn.execute(
+                "SELECT * FROM tickets WHERE review_id = ? AND author_user_id = ? ORDER BY created_at DESC",
+                (review_id, actor.user_id),
+            ).fetchall()
+        else:
+            ticket_rows = []
 
         # Sibling rounds in the same thread (filtered by actor permissions!)
         siblings = []
@@ -1767,10 +2277,12 @@ def get_review(review_id: str, request: Request) -> dict[str, Any]:
 @app.patch("/api/reviews/{review_id}")
 def update_review(review_id: str, body: ReviewUpdate, request: Request) -> dict[str, Any]:
     with get_conn() as conn:
-        require_privileged(resolve_actor(request, conn))
+        actor = resolve_actor(request, conn)
+        require_authenticated(actor)
         row = conn.execute("SELECT * FROM reviews WHERE id = ?", (review_id,)).fetchone()
         if not row:
             raise HTTPException(404, "Review not found")
+        require_project_owner(actor, row["project_slug"])
         updates = body.model_dump(exclude_none=True)
         if updates:
             updates["updated_at"] = utc_now()
@@ -1778,17 +2290,20 @@ def update_review(review_id: str, body: ReviewUpdate, request: Request) -> dict[
             conn.execute(f"UPDATE reviews SET {cols} WHERE id = ?", (*updates.values(), review_id))
         updated = conn.execute("SELECT * FROM reviews WHERE id = ?", (review_id,)).fetchone()
         summary = serialize_review_summary(conn, updated)
-    broadcast_event("review_updated", {"project_slug": row["project_slug"], "review_id": review_id})
+        owner_uid = _project_owner_id(conn, row["project_slug"])
+    broadcast_event("review_updated", {"project_slug": row["project_slug"], "review_id": review_id}, owner_user_id=owner_uid)
     return {"review": summary}
 
 
 @app.delete("/api/reviews/{review_id}")
 def delete_review(review_id: str, request: Request) -> dict[str, Any]:
     with get_conn() as conn:
-        require_privileged(resolve_actor(request, conn))
+        actor = resolve_actor(request, conn)
+        require_authenticated(actor)
         row = conn.execute("SELECT * FROM reviews WHERE id = ?", (review_id,)).fetchone()
         if not row:
             raise HTTPException(404, "Review not found")
+        _require_project_or_site_admin(actor, row["project_slug"])
         conn.execute("DELETE FROM reviews WHERE id = ?", (review_id,))
         up_dir = UPLOADS_DIR / row["project_slug"] / review_id
         if up_dir.exists():
@@ -1813,15 +2328,16 @@ def submit_feedback(review_id: str, body: FeedbackIn, request: Request) -> dict[
 
         now = utc_now()
         answers_dicts = [a.model_dump() for a in body.answers]
-        is_advisory = not actor.is_privileged
+        is_advisory = perm != "owner"
+        owner_uid = _project_owner_id(conn, row["project_slug"])
 
         if is_advisory:
             author_name = (
-                actor.display_name
-                if actor.kind == "friend"
+                f"{actor.display_name} (@{actor.username})"
+                if actor.kind in ("friend", "owner") and actor.username
                 else (body.author_name.strip() or actor.share_label or "Guest")
             )
-            author_role = "friend" if actor.kind == "friend" else "guest"
+            author_role = "friend" if actor.kind in ("friend", "owner") else "guest"
             decision = "advisory"
             cur = conn.execute(
                 """INSERT INTO feedback_entries
@@ -1875,28 +2391,36 @@ def submit_feedback(review_id: str, body: FeedbackIn, request: Request) -> dict[
     broadcast_event(
         "feedback_submitted",
         {"project_slug": row["project_slug"], "review_id": review_id, "decision": fb_row["decision"], "advisory": is_advisory},
+        owner_user_id=owner_uid,
     )
     return {"feedback": serialize_feedback(fb_row), "review_status": new_status}
 
 
 @app.post("/api/reviews/{review_id}/feedback/{feedback_id}/forward")
 def forward_feedback_to_agent(review_id: str, feedback_id: int, request: Request) -> dict[str, Any]:
-    """Owner approves forwarding a friend's advisory feedback into /api/inbox for AI agents."""
+    """Project owner approves forwarding a friend's advisory feedback into /api/inbox for AI agents."""
     with get_conn() as conn:
-        require_owner(resolve_actor(request, conn))
+        actor = resolve_actor(request, conn)
+        require_authenticated(actor)
         rev = conn.execute("SELECT project_slug FROM reviews WHERE id = ?", (review_id,)).fetchone()
         fb = conn.execute(
             "SELECT * FROM feedback_entries WHERE id = ? AND review_id = ?", (feedback_id, review_id)
         ).fetchone()
         if not rev or not fb:
             raise HTTPException(404, "Feedback entry not found")
+        require_project_owner(actor, rev["project_slug"])
         now = utc_now()
         conn.execute(
             "UPDATE feedback_entries SET forwarded_at = ?, collected_at = NULL, collected_by = '' WHERE id = ?",
             (now, feedback_id),
         )
         updated = conn.execute("SELECT * FROM feedback_entries WHERE id = ?", (feedback_id,)).fetchone()
-    broadcast_event("feedback_submitted", {"project_slug": rev["project_slug"], "review_id": review_id, "decision": updated["decision"]})
+        owner_uid = _project_owner_id(conn, rev["project_slug"])
+    broadcast_event(
+        "feedback_submitted",
+        {"project_slug": rev["project_slug"], "review_id": review_id, "decision": updated["decision"]},
+        owner_user_id=owner_uid,
+    )
     return {"feedback": serialize_feedback(updated)}
 
 
@@ -1912,6 +2436,10 @@ def create_redline(review_id: str, body: RedlineIn, request: Request) -> dict[st
         if perm not in ("owner", "commenter"):
             raise HTTPException(403, "Commenter permission required to create redlines")
 
+        if body.kind in ("image_redline", "video_frame_redline", "model3d_redline"):
+            _check_data_url_quota(conn, row["project_slug"], body.frame_data_url)
+            _enforce_project_quota(conn, row["project_slug"], 512 * 1024)
+
         media_row = None
         if body.media_id is not None:
             media_row = conn.execute(
@@ -1921,13 +2449,17 @@ def create_redline(review_id: str, body: RedlineIn, request: Request) -> dict[st
         media_filename = body.media_filename or (media_row["filename"] if media_row else "image")
         base_path = (DATA_DIR / media_row["rel_path"]) if media_row else None
 
-        is_advisory = not actor.is_privileged
+        is_advisory = perm != "owner"
         author_name = (
             (actor.display_name or "Owner")
-            if actor.is_privileged
-            else (actor.display_name if actor.kind == "friend" else (body.author_name.strip() or actor.share_label or "Guest"))
+            if not is_advisory
+            else (
+                f"{actor.display_name} (@{actor.username})"
+                if actor.kind in ("friend", "owner") and actor.username
+                else (body.author_name.strip() or actor.share_label or "Guest")
+            )
         )
-        author_role = "owner" if actor.is_privileged else ("friend" if actor.kind == "friend" else "guest")
+        author_role = "owner" if not is_advisory else ("friend" if actor.kind in ("friend", "owner") else "guest")
 
         now = utc_now()
         cur = conn.execute(
@@ -1980,32 +2512,41 @@ def create_redline(review_id: str, body: RedlineIn, request: Request) -> dict[st
             )
 
         rl_row = conn.execute("SELECT * FROM redlines WHERE id = ?", (rl_id,)).fetchone()
+        owner_uid = _project_owner_id(conn, row["project_slug"])
 
     broadcast_event(
         "redline_created",
         {"project_slug": row["project_slug"], "review_id": review_id, "redline_id": rl_id, "advisory": is_advisory},
+        owner_user_id=owner_uid,
     )
     return {"redline": serialize_redline(rl_row)}
 
 
 @app.post("/api/reviews/{review_id}/redlines/{redline_id}/forward")
 def forward_redline_to_agent(review_id: str, redline_id: int, request: Request) -> dict[str, Any]:
-    """Owner approves forwarding a friend's advisory redline into /api/inbox for AI agents."""
+    """Project owner approves forwarding a friend's advisory redline into /api/inbox for AI agents."""
     with get_conn() as conn:
-        require_owner(resolve_actor(request, conn))
+        actor = resolve_actor(request, conn)
+        require_authenticated(actor)
         rev = conn.execute("SELECT project_slug FROM reviews WHERE id = ?", (review_id,)).fetchone()
         rl = conn.execute(
             "SELECT * FROM redlines WHERE id = ? AND review_id = ?", (redline_id, review_id)
         ).fetchone()
         if not rev or not rl:
             raise HTTPException(404, "Redline not found")
+        require_project_owner(actor, rev["project_slug"])
         now = utc_now()
         conn.execute(
             "UPDATE redlines SET forwarded_at = ?, collected_at = NULL, collected_by = '' WHERE id = ?",
             (now, redline_id),
         )
         updated = conn.execute("SELECT * FROM redlines WHERE id = ?", (redline_id,)).fetchone()
-    broadcast_event("redline_updated", {"project_slug": rev["project_slug"], "review_id": review_id, "redline_id": redline_id})
+        owner_uid = _project_owner_id(conn, rev["project_slug"])
+    broadcast_event(
+        "redline_updated",
+        {"project_slug": rev["project_slug"], "review_id": review_id, "redline_id": redline_id},
+        owner_user_id=owner_uid,
+    )
     return {"redline": serialize_redline(updated)}
 
 
@@ -2023,8 +2564,8 @@ def update_redline(review_id: str, redline_id: int, body: RedlineUpdateIn, reque
         if not rl:
             raise HTTPException(404, "Redline not found")
         d_rl = dict(rl)
-        if not actor.is_privileged:
-            if actor.kind != "friend" or d_rl.get("author_user_id") != actor.user_id or not d_rl.get("advisory"):
+        if not owns_project(actor, rev["project_slug"]):
+            if actor.user_id is None or d_rl.get("author_user_id") != actor.user_id or not d_rl.get("advisory"):
                 raise HTTPException(403, "You can only edit your own advisory redlines")
 
         media_row = None
@@ -2059,7 +2600,12 @@ def update_redline(review_id: str, redline_id: int, body: RedlineUpdateIn, reque
             conn.execute("UPDATE redlines SET rendered_path = ? WHERE id = ?", (rendered_rel, redline_id))
 
         updated = conn.execute("SELECT * FROM redlines WHERE id = ?", (redline_id,)).fetchone()
-    broadcast_event("redline_updated", {"project_slug": rev["project_slug"], "review_id": review_id, "redline_id": redline_id})
+        owner_uid = _project_owner_id(conn, rev["project_slug"])
+    broadcast_event(
+        "redline_updated",
+        {"project_slug": rev["project_slug"], "review_id": review_id, "redline_id": redline_id},
+        owner_user_id=owner_uid,
+    )
     return {"redline": serialize_redline(updated)}
 
 
@@ -2075,23 +2621,26 @@ def delete_redline(review_id: str, redline_id: int, request: Request) -> dict[st
         if not row:
             raise HTTPException(404, "Redline not found")
         d_row = dict(row)
-        if not actor.is_privileged:
-            if actor.kind != "friend" or d_row.get("author_user_id") != actor.user_id or not d_row.get("advisory"):
+        if not rev or not owns_project(actor, rev["project_slug"]):
+            if actor.user_id is None or d_row.get("author_user_id") != actor.user_id or not d_row.get("advisory"):
                 raise HTTPException(403, "You can only delete your own advisory redlines")
         if row["rendered_path"]:
             (DATA_DIR / row["rendered_path"]).unlink(missing_ok=True)
         if d_row.get("base_frame_path"):
             (DATA_DIR / d_row["base_frame_path"]).unlink(missing_ok=True)
         conn.execute("DELETE FROM redlines WHERE id = ?", (redline_id,))
+        owner_uid = _project_owner_id(conn, rev["project_slug"]) if rev else None
     if rev:
-        broadcast_event("redline_deleted", {"project_slug": rev["project_slug"], "review_id": review_id, "redline_id": redline_id})
+        broadcast_event(
+            "redline_deleted",
+            {"project_slug": rev["project_slug"], "review_id": review_id, "redline_id": redline_id},
+            owner_user_id=owner_uid,
+        )
     return {"deleted": redline_id}
 
 
 def _check_review_access_for_id(conn: sqlite3.Connection, actor: Actor, review_id: str) -> None:
     require_authenticated(actor)
-    if actor.is_privileged:
-        return
     rev = conn.execute("SELECT * FROM reviews WHERE id = ?", (review_id,)).fetchone()
     if not rev or permission_for_review(actor, rev) is None:
         raise HTTPException(403, "Access denied")
@@ -2176,10 +2725,12 @@ def serve_redline_frame(redline_id: int, request: Request) -> FileResponse:
 @app.post("/api/decisions/{decision_id}/answer")
 def answer_decision(decision_id: int, body: DecisionAnswerIn, request: Request) -> dict[str, Any]:
     with get_conn() as conn:
-        require_privileged(resolve_actor(request, conn))
+        actor = resolve_actor(request, conn)
+        require_authenticated(actor)
         row = conn.execute("SELECT * FROM decisions WHERE id = ?", (decision_id,)).fetchone()
         if not row:
             raise HTTPException(404, "Decision not found")
+        require_project_owner(actor, row["project_slug"])
         now = utc_now()
         if body.resolve:
             new_status = "resolved"
@@ -2197,19 +2748,34 @@ def answer_decision(decision_id: int, body: DecisionAnswerIn, request: Request) 
             (new_status, ans, body.comment.strip(), now, decision_id),
         )
         updated = conn.execute("SELECT * FROM decisions WHERE id = ?", (decision_id,)).fetchone()
-    broadcast_event("decision_answered", {"project_slug": row["project_slug"], "decision_id": decision_id})
+        owner_uid = _project_owner_id(conn, row["project_slug"])
+    broadcast_event(
+        "decision_answered",
+        {"project_slug": row["project_slug"], "decision_id": decision_id},
+        owner_user_id=owner_uid,
+    )
     return {"decision": serialize_decision(updated)}
 
 
 @app.get("/api/projects/{slug}/board")
 def get_board(slug: str, request: Request) -> dict[str, Any]:
     with get_conn() as conn:
-        require_privileged(resolve_actor(request, conn))
+        actor = resolve_actor(request, conn)
+        require_authenticated(actor)
         if slug == "all":
-            p = conn.execute("SELECT * FROM projects ORDER BY created_at DESC LIMIT 1").fetchone()
+            owned = sorted(actor.owned_projects) if actor.kind != "setup_open" else [
+                r["slug"] for r in conn.execute("SELECT slug FROM projects ORDER BY created_at DESC").fetchall()
+            ]
+            if not owned:
+                return {"board": {}, "roadmap_html": "", "departments": DEFAULT_DEPARTMENTS, "tickets": []}
+            ph = ",".join("?" for _ in owned)
+            p = conn.execute(
+                f"SELECT * FROM projects WHERE slug IN ({ph}) ORDER BY created_at DESC LIMIT 1", owned
+            ).fetchone()
             if not p:
                 return {"board": {}, "roadmap_html": "", "departments": DEFAULT_DEPARTMENTS, "tickets": []}
             slug = p["slug"]
+        require_project_owner(actor, slug)
         p = conn.execute("SELECT * FROM projects WHERE slug = ?", (slug,)).fetchone()
         if not p:
             raise HTTPException(404, f"Project '{slug}' not found")
@@ -2232,8 +2798,26 @@ def publish_board(slug: str, body: BoardPublishIn, request: Request) -> dict[str
     slug = slugify(slug)
     now = utc_now()
     with get_conn() as conn:
-        require_privileged(resolve_actor(request, conn))
-        ensure_project(conn, slug, body.name, body.departments)
+        actor = resolve_actor(request, conn)
+        require_authenticated(actor)
+        if actor.kind == "share":
+            raise HTTPException(403, "Share links cannot publish studio boards")
+        existing = conn.execute("SELECT * FROM projects WHERE slug = ?", (slug,)).fetchone()
+        if existing:
+            require_project_owner(actor, slug)
+            prow = ensure_project(conn, slug, body.name, body.departments)
+        else:
+            if not can_create_project(actor, slug):
+                raise HTTPException(403, f"You do not have permission to create game '{slug}'.")
+            prow = ensure_project(
+                conn,
+                slug,
+                body.name,
+                body.departments,
+                owner_user_id=actor.user_id,
+                storage_quota_mb=_default_quota_for_actor(actor),
+            )
+        owner_uid = prow["owner_user_id"]
         conn.execute(
             "UPDATE projects SET board_json = ?, roadmap_html = ?, board_updated_at = ? WHERE slug = ?",
             (json.dumps(body.board), body.roadmap_html, now, slug),
@@ -2384,18 +2968,46 @@ def publish_board(slug: str, body: BoardPublishIn, request: Request) -> dict[str
                     ),
                 )
 
-    broadcast_event("board_updated", {"project_slug": slug})
+    broadcast_event("board_updated", {"project_slug": slug}, owner_user_id=owner_uid)
     return {"ok": True, "project_slug": slug, "updated_at": now}
 
 
 @app.get("/api/tickets")
 def list_tickets(request: Request, project: str = Query("all"), status: str = Query("")) -> dict[str, Any]:
     with get_conn() as conn:
-        require_privileged(resolve_actor(request, conn))
-        clauses, params = [], []
+        actor = resolve_actor(request, conn)
+        require_authenticated(actor)
+        owned_slugs = sorted(actor.owned_projects) if actor.kind != "setup_open" else [
+            r["slug"] for r in conn.execute("SELECT slug FROM projects").fetchall()
+        ]
+        clauses: list[str] = []
+        params: list[Any] = []
         if project and project != "all":
-            clauses.append("project_slug = ?")
-            params.append(project)
+            if owns_project(actor, project):
+                clauses.append("project_slug = ?")
+                params.append(project)
+            elif project in accessible_project_slugs(actor, conn):
+                if actor.user_id is None:
+                    return {"tickets": []}
+                clauses.append("project_slug = ? AND author_user_id = ?")
+                params.extend([project, actor.user_id])
+            else:
+                raise HTTPException(403, "You do not have access to this project")
+        else:
+            if owned_slugs and actor.user_id is not None:
+                ph = ",".join("?" for _ in owned_slugs)
+                clauses.append(f"(project_slug IN ({ph}) OR author_user_id = ?)")
+                params.extend(owned_slugs)
+                params.append(actor.user_id)
+            elif owned_slugs:
+                ph = ",".join("?" for _ in owned_slugs)
+                clauses.append(f"project_slug IN ({ph})")
+                params.extend(owned_slugs)
+            elif actor.user_id is not None:
+                clauses.append("author_user_id = ?")
+                params.append(actor.user_id)
+            else:
+                return {"tickets": []}
         if status:
             clauses.append("status = ?")
             params.append(status)
@@ -2411,8 +3023,48 @@ def create_ticket(body: TicketCreate, request: Request) -> dict[str, Any]:
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     tid = f"T-{stamp}"
     with get_conn() as conn:
-        require_privileged(resolve_actor(request, conn))
-        ensure_project(conn, slug)
+        actor = resolve_actor(request, conn)
+        require_authenticated(actor)
+        existing_proj = conn.execute("SELECT * FROM projects WHERE slug = ?", (slug,)).fetchone()
+        if not existing_proj:
+            if not can_create_project(actor, slug):
+                raise HTTPException(404, f"Project '{slug}' not found")
+            existing_proj = ensure_project(
+                conn,
+                slug,
+                owner_user_id=actor.user_id,
+                storage_quota_mb=_default_quota_for_actor(actor),
+            )
+        # Determine permission: project owner, or commenter on project / linked review
+        perm = permission_for_project(actor, slug)
+        if perm is None and body.review_id:
+            rev = conn.execute(
+                "SELECT * FROM reviews WHERE id = ? AND project_slug = ?",
+                (body.review_id, slug),
+            ).fetchone()
+            if rev:
+                perm = permission_for_review(actor, rev)
+        if perm not in ("owner", "commenter"):
+            raise HTTPException(403, "Commenter or owner permission required to submit ideas/tickets")
+
+        is_advisory = perm != "owner"
+        if is_advisory:
+            author_name = (
+                f"{actor.display_name} (@{actor.username})"
+                if actor.kind in ("friend", "owner") and actor.username
+                else (body.author_name.strip() or actor.share_label or "Guest")
+            )
+            author_role = "friend" if actor.kind in ("friend", "owner") else "guest"
+        else:
+            author_name = (
+                f"{actor.display_name} (@{actor.username})"
+                if actor.username
+                else (actor.display_name or "Owner")
+            )
+            author_role = "owner"
+
+        _check_data_url_quota(conn, slug, body.attachment_data_url)
+
         k = 2
         while conn.execute("SELECT 1 FROM tickets WHERE id = ?", (tid,)).fetchone():
             tid = f"T-{stamp}-{k}"
@@ -2424,8 +3076,9 @@ def create_ticket(body: TicketCreate, request: Request) -> dict[str, Any]:
             att_rel = str(att_path.relative_to(DATA_DIR))
         conn.execute(
             """INSERT INTO tickets
-               (id, project_slug, title, type, area, priority, milestone, details, review_id, media_filename, attachment_path, status, created_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'inbox', ?)""",
+               (id, project_slug, title, type, area, priority, milestone, details, review_id, media_filename, attachment_path,
+                status, author_name, author_user_id, author_role, advisory, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'inbox', ?, ?, ?, ?, ?)""",
             (
                 tid,
                 slug,
@@ -2438,22 +3091,59 @@ def create_ticket(body: TicketCreate, request: Request) -> dict[str, Any]:
                 body.review_id,
                 body.media_filename,
                 att_rel,
+                author_name,
+                actor.user_id,
+                author_role,
+                1 if is_advisory else 0,
                 now,
             ),
         )
         row = conn.execute("SELECT * FROM tickets WHERE id = ?", (tid,)).fetchone()
-    broadcast_event("ticket_created", {"project_slug": slug, "ticket_id": tid})
+        owner_uid = existing_proj["owner_user_id"]
+    broadcast_event(
+        "ticket_created",
+        {"project_slug": slug, "ticket_id": tid, "advisory": is_advisory},
+        owner_user_id=owner_uid,
+    )
     return {"ticket": serialize_ticket(row)}
+
+
+@app.post("/api/tickets/{ticket_id}/forward")
+def forward_ticket_to_agent(ticket_id: str, request: Request) -> dict[str, Any]:
+    """Project owner approves forwarding a friend-submitted idea/ticket into /api/inbox for AI agents."""
+    with get_conn() as conn:
+        actor = resolve_actor(request, conn)
+        require_authenticated(actor)
+        row = conn.execute("SELECT * FROM tickets WHERE id = ?", (ticket_id,)).fetchone()
+        if not row:
+            raise HTTPException(404, "Ticket not found")
+        require_project_owner(actor, row["project_slug"])
+        now = utc_now()
+        conn.execute(
+            "UPDATE tickets SET forwarded_at = ?, collected_at = NULL, collected_by = '', status = 'inbox' WHERE id = ?",
+            (now, ticket_id),
+        )
+        updated = conn.execute("SELECT * FROM tickets WHERE id = ?", (ticket_id,)).fetchone()
+        owner_uid = _project_owner_id(conn, row["project_slug"])
+    broadcast_event(
+        "ticket_updated",
+        {"project_slug": row["project_slug"], "ticket_id": ticket_id},
+        owner_user_id=owner_uid,
+    )
+    return {"ticket": serialize_ticket(updated)}
 
 
 @app.get("/api/tickets/{ticket_id}/attachment")
 def serve_ticket_attachment(ticket_id: str, request: Request) -> FileResponse:
     with get_conn() as conn:
-        require_privileged(resolve_actor(request, conn))
+        actor = resolve_actor(request, conn)
+        require_authenticated(actor)
         row = conn.execute("SELECT * FROM tickets WHERE id = ?", (ticket_id,)).fetchone()
         d = dict(row) if row else {}
         if not row or not d.get("attachment_path"):
             raise HTTPException(404, "Ticket attachment not found")
+        if not owns_project(actor, row["project_slug"]) and d.get("author_user_id") != actor.user_id:
+            raise HTTPException(403, "Access denied")
         path = DATA_DIR / d["attachment_path"]
         if not path.exists():
             raise HTTPException(404, "Ticket attachment file missing")
@@ -2463,32 +3153,68 @@ def serve_ticket_attachment(ticket_id: str, request: Request) -> FileResponse:
 @app.patch("/api/tickets/{ticket_id}")
 def update_ticket(ticket_id: str, body: TicketUpdate, request: Request) -> dict[str, Any]:
     with get_conn() as conn:
-        require_privileged(resolve_actor(request, conn))
+        actor = resolve_actor(request, conn)
+        require_authenticated(actor)
         row = conn.execute("SELECT * FROM tickets WHERE id = ?", (ticket_id,)).fetchone()
         if not row:
             raise HTTPException(404, "Ticket not found")
+        d_row = dict(row)
+        is_proj_owner = owns_project(actor, row["project_slug"])
+        if not is_proj_owner:
+            if (
+                actor.user_id is None
+                or d_row.get("author_user_id") != actor.user_id
+                or not d_row.get("advisory")
+                or d_row.get("forwarded_at")
+                or d_row.get("collected_at")
+            ):
+                raise HTTPException(403, "You can only edit your own pending idea suggestions")
         updates = body.model_dump(exclude_none=True)
+        if not is_proj_owner:
+            # Friends cannot change workflow status or filed_as
+            updates.pop("status", None)
+            updates.pop("filed_as", None)
         if updates:
             cols = ", ".join(f"{k} = ?" for k in updates)
             conn.execute(f"UPDATE tickets SET {cols} WHERE id = ?", (*updates.values(), ticket_id))
         updated = conn.execute("SELECT * FROM tickets WHERE id = ?", (ticket_id,)).fetchone()
         res = serialize_ticket(updated)
-    broadcast_event("ticket_updated", {"project_slug": row["project_slug"], "ticket_id": ticket_id})
+        owner_uid = _project_owner_id(conn, row["project_slug"])
+    broadcast_event(
+        "ticket_updated",
+        {"project_slug": row["project_slug"], "ticket_id": ticket_id},
+        owner_user_id=owner_uid,
+    )
     return {"ticket": res}
 
 
 @app.delete("/api/tickets/{ticket_id}")
 def delete_ticket(ticket_id: str, request: Request) -> dict[str, Any]:
     with get_conn() as conn:
-        require_privileged(resolve_actor(request, conn))
+        actor = resolve_actor(request, conn)
+        require_authenticated(actor)
         row = conn.execute("SELECT * FROM tickets WHERE id = ?", (ticket_id,)).fetchone()
         if not row:
             raise HTTPException(404, "Ticket not found")
         d = dict(row)
+        if not owns_project(actor, row["project_slug"]):
+            if (
+                actor.user_id is None
+                or d.get("author_user_id") != actor.user_id
+                or not d.get("advisory")
+                or d.get("forwarded_at")
+                or d.get("collected_at")
+            ):
+                raise HTTPException(403, "You can only delete your own pending idea suggestions")
         if d.get("attachment_path"):
             (DATA_DIR / d["attachment_path"]).unlink(missing_ok=True)
         conn.execute("DELETE FROM tickets WHERE id = ?", (ticket_id,))
-    broadcast_event("ticket_deleted", {"project_slug": row["project_slug"], "ticket_id": ticket_id})
+        owner_uid = _project_owner_id(conn, row["project_slug"])
+    broadcast_event(
+        "ticket_deleted",
+        {"project_slug": row["project_slug"], "ticket_id": ticket_id},
+        owner_user_id=owner_uid,
+    )
     return {"deleted": ticket_id}
 
 
@@ -2500,17 +3226,38 @@ def get_inbox(
 ) -> dict[str, Any]:
     """Structured inbox for agents/producers: all uncollected official (or owner-forwarded) feedback, redlines, decisions, tickets."""
     with get_conn() as conn:
-        require_privileged(resolve_actor(request, conn))
+        actor = resolve_actor(request, conn)
+        require_authenticated(actor)
+        if actor.kind == "share":
+            raise HTTPException(403, "Share links cannot access agent inbox")
+        if project and project != "all":
+            require_project_owner(actor, project)
+            target_slugs = [project]
+        else:
+            target_slugs = sorted(actor.owned_projects) if actor.kind != "setup_open" else [
+                r["slug"] for r in conn.execute("SELECT slug FROM projects").fetchall()
+            ]
+        if not target_slugs:
+            return {
+                "project": project,
+                "counts": {"feedback": 0, "redlines": 0, "decisions": 0, "tickets": 0, "total": 0},
+                "feedback": [],
+                "redlines": [],
+                "decisions": [],
+                "tickets": [],
+            }
+        ph = ",".join("?" for _ in target_slugs)
+
         col_clause = "" if include_collected else "AND f.collected_at IS NULL"
         fb_rows = conn.execute(
             f"""SELECT f.*, r.project_slug, r.title AS review_title, r.dept, r.work_order
                 FROM feedback_entries f
                 JOIN reviews r ON r.id = f.review_id
-                WHERE (? = 'all' OR r.project_slug = ?)
+                WHERE r.project_slug IN ({ph})
                   AND (COALESCE(f.advisory, 0) = 0 OR f.forwarded_at IS NOT NULL)
                   {col_clause}
                 ORDER BY f.created_at ASC""",
-            (project, project),
+            target_slugs,
         ).fetchall()
         feedback_items = []
         for f in fb_rows:
@@ -2533,11 +3280,11 @@ def get_inbox(
             f"""SELECT rl.*, r.project_slug, r.title AS review_title
                 FROM redlines rl
                 JOIN reviews r ON r.id = rl.review_id
-                WHERE (? = 'all' OR r.project_slug = ?)
+                WHERE r.project_slug IN ({ph})
                   AND (COALESCE(rl.advisory, 0) = 0 OR rl.forwarded_at IS NOT NULL)
                   {rl_clause}
                 ORDER BY rl.created_at ASC""",
-            (project, project),
+            target_slugs,
         ).fetchall()
         redline_items = []
         for rl in rl_rows:
@@ -2556,21 +3303,23 @@ def get_inbox(
         dec_clause = "" if include_collected else "AND collected_at IS NULL"
         dec_rows = conn.execute(
             f"""SELECT * FROM decisions
-                WHERE (? = 'all' OR project_slug = ?)
+                WHERE project_slug IN ({ph})
                   AND status IN ('answered', 'pow_wow', 'resolved')
                   AND (answer != '' OR comment != '')
                   {dec_clause}
                 ORDER BY updated_at ASC""",
-            (project, project),
+            target_slugs,
         ).fetchall()
         decision_items = [serialize_decision(d) for d in dec_rows]
 
         tk_clause = "" if include_collected else "AND collected_at IS NULL AND status = 'inbox'"
         tk_rows = conn.execute(
             f"""SELECT * FROM tickets
-                WHERE (? = 'all' OR project_slug = ?) {tk_clause}
+                WHERE project_slug IN ({ph})
+                  AND (COALESCE(advisory, 0) = 0 OR forwarded_at IS NOT NULL)
+                  {tk_clause}
                 ORDER BY created_at ASC""",
-            (project, project),
+            target_slugs,
         ).fetchall()
         ticket_items = []
         for t in tk_rows:
@@ -2599,28 +3348,43 @@ def get_inbox(
 def ack_inbox(body: InboxAckIn, request: Request) -> dict[str, Any]:
     now = utc_now()
     with get_conn() as conn:
-        require_privileged(resolve_actor(request, conn))
+        actor = resolve_actor(request, conn)
+        require_authenticated(actor)
+        if actor.kind == "share":
+            raise HTTPException(403, "Share links cannot acknowledge inbox items")
+        owned_slugs = sorted(actor.owned_projects) if actor.kind != "setup_open" else [
+            r["slug"] for r in conn.execute("SELECT slug FROM projects").fetchall()
+        ]
+        if not owned_slugs:
+            return {"ok": True, "collected_at": now}
+        ph = ",".join("?" for _ in owned_slugs)
         for fid in body.feedback_ids:
             conn.execute(
-                "UPDATE feedback_entries SET collected_at = ?, collected_by = ? WHERE id = ?",
-                (now, body.collected_by, fid),
+                f"""UPDATE feedback_entries SET collected_at = ?, collected_by = ?
+                    WHERE id = ? AND review_id IN (SELECT id FROM reviews WHERE project_slug IN ({ph}))""",
+                (now, body.collected_by, fid, *owned_slugs),
             )
         for rid in body.redline_ids:
             conn.execute(
-                "UPDATE redlines SET collected_at = ?, collected_by = ? WHERE id = ?",
-                (now, body.collected_by, rid),
+                f"""UPDATE redlines SET collected_at = ?, collected_by = ?
+                    WHERE id = ? AND review_id IN (SELECT id FROM reviews WHERE project_slug IN ({ph}))""",
+                (now, body.collected_by, rid, *owned_slugs),
             )
         for did in body.decision_ids:
             conn.execute(
-                "UPDATE decisions SET collected_at = ?, collected_by = ? WHERE id = ?",
-                (now, body.collected_by, did),
+                f"""UPDATE decisions SET collected_at = ?, collected_by = ?
+                    WHERE id = ? AND project_slug IN ({ph})""",
+                (now, body.collected_by, did, *owned_slugs),
             )
         for tid in body.ticket_ids:
             conn.execute(
-                "UPDATE tickets SET collected_at = ?, collected_by = ?, status = CASE WHEN status = 'inbox' THEN 'collected' ELSE status END WHERE id = ?",
-                (now, body.collected_by, tid),
+                f"""UPDATE tickets SET collected_at = ?, collected_by = ?,
+                    status = CASE WHEN status = 'inbox' THEN 'collected' ELSE status END
+                    WHERE id = ? AND project_slug IN ({ph})""",
+                (now, body.collected_by, tid, *owned_slugs),
             )
-    broadcast_event("inbox_acked", {"collected_by": body.collected_by})
+        ack_uid = actor.user_id
+    broadcast_event("inbox_acked", {"collected_by": body.collected_by}, owner_user_id=ack_uid)
     return {"ok": True, "collected_at": now}
 
 

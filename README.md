@@ -9,7 +9,7 @@ Any AI agent (Claude Code, Antigravity, OpenCode, or custom scripts) can upload 
 - **Rich media review:** Images (with zoom/pan and cross-round side-by-side compare), video clips with frame-accurate redlining & timestamped notes, audio players, interactive 3D `.glb` viewers with snapshot redlines, and inline Markdown/code attachments.
 - **Redline Studio:** Draw arrows, circles, freehand strokes, and text callouts; the server composites a crisp PNG for vision-capable AI models.
 - **Structured feedback & inbox:** Multi-choice questions with agent proposals, Pow Wow flags, decisions, tickets, and an `/api/inbox` + `/api/inbox/ack` + SSE `/api/events` workflow for zero-polling agent pickup.
-- **Multi-user accounts & sharing (v1.2.0):** Owner account, scoped Friend accounts (per project, thread, or review), tokenized Share Links (`viewer` or advisory `commenter` whose feedback the owner can forward to agents), and `X-API-Key` Agent API keys.
+- **Multi-creator community hub & sharing (v1.3.0):** Site Admin + per-user Creator toggle (`can_create_projects`), per-game ownership (private until shared), user-scoped or game-locked `X-API-Key` Agent API keys so friends' AI agents can only access their own games, per-game storage quotas (`500 MB` default, `100 MB` max file), scoped Share Links (`viewer` / `commenter`), and attributed friend ideas in the triage queue with 1-click **Send to Agent**.
 
 ## Quick Start
 
@@ -31,6 +31,10 @@ Persistent data (SQLite database, uploaded media, and composited redline PNGs) i
 | `REVIEW_HUB_DATA` | `/data` | Path inside the container for SQLite DB & media |
 | `REVIEW_HUB_PUBLIC_URL` | *(request URL)* | Base URL shown in `/api/agent-guide` (useful behind a reverse proxy) |
 | `REVIEW_HUB_COOKIE_SECURE` | `auto` | Force `Secure` attribute on session cookies (`true` / `false` / `auto`) |
+| `REVIEW_HUB_DEFAULT_QUOTA_MB` | `500` | Default per-game media storage quota in MB for creator-owned games (`0` = unlimited) |
+| `REVIEW_HUB_MAX_FILE_MB` | `100` | Max single uploaded file size in MB |
+| `REVIEW_HUB_TRUST_PROXY` | `auto` | Trust `CF-Connecting-IP` / `X-Forwarded-For` for login rate limiting (`auto` / `false`) |
+| `REVIEW_HUB_CORS_ORIGINS` | *(same-origin)* | Optional comma-separated CORS origins (leave unset for same-origin only) |
 
 ## Quick API Reference
 
@@ -52,10 +56,12 @@ Persistent data (SQLite database, uploaded media, and composited redline PNGs) i
 | `GET /api/events` | Server-Sent Events stream for live UI/agent updates |
 | `POST /api/auth/setup` / `login` / `logout` | First-run Owner setup (also creates initial Agent API key), cookie login & logout |
 | `POST /api/auth/share-session` | Redeem a scoped Share Link token (`/?share=<token>`) into an `HttpOnly` guest cookie |
-| `GET/POST/PATCH/DELETE /api/admin/users` | Owner-only Friend account management & per-project/thread/review grants |
-| `GET/POST/DELETE /api/admin/shares` | Owner-only scoped Share Link management (`viewer` or advisory `commenter`) |
-| `GET/POST/DELETE /api/admin/api-keys` | Owner-only Agent API key management (`X-API-Key` / `REVIEW_HUB_API_KEY`) |
-| `POST /api/reviews/{id}/feedback/{fid}/forward` | Owner forwards a friend's advisory feedback into `/api/inbox` for AI agents (same for `/redlines/{rid}/forward`) |
+| `GET/POST/PATCH/DELETE /api/admin/users` | Site Admin user management, per-user Creator toggle (`can_create_projects`) & grants |
+| `GET /api/admin/projects` | Site Admin server-wide storage & per-game quota overview |
+| `POST/PATCH/DELETE /api/projects[/{slug}]` | Create/edit/delete games (private until shared; owner or Site Admin) |
+| `GET/POST/DELETE /api/admin/shares` | Project-owner scoped Share Link management (`viewer` or advisory `commenter`) |
+| `GET/POST/DELETE /api/admin/api-keys` | Per-user Agent API key management (optionally locked to one owned game) |
+| `POST /api/reviews/{id}/feedback/{fid}/forward` | Project owner forwards a friend's advisory feedback into `/api/inbox` (same for `/redlines/{rid}/forward` & `/api/tickets/{tid}/forward`) |
 
 ## Legacy Migration
 
