@@ -22,3 +22,6 @@ frontend/dist/
 *.swp
 .vscode/
 .idea/
+
+# Private scrub-check denylist (machine names etc.): never commit
+scripts/scrub-denylist.local.txt
