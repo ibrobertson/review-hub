@@ -1,0 +1,11 @@
+[
+ {"id": "design", "name": "Design", "agents": ["designer"]},
+ {"id": "engineering", "name": "Engineering", "agents": ["gameplay-engineer"]},
+ {"id": "systems", "name": "Systems", "agents": ["systems-engineer"]},
+ {"id": "art", "name": "Art", "agents": ["artist", "art-director"]},
+ {"id": "tech-art", "name": "Tech art", "agents": ["tech-artist"]},
+ {"id": "audio", "name": "Audio", "agents": ["sound-designer"]},
+ {"id": "qa", "name": "QA", "agents": ["qa", "code-reviewer"]},
+ {"id": "pipeline", "name": "Pipeline", "agents": []},
+ {"id": "release", "name": "Release", "agents": ["producer"]}
+]

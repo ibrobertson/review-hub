@@ -1,0 +1,6 @@
+* text=auto eol=lf
+*.ps1 text eol=crlf
+*.png binary
+*.sh text eol=lf
+*.py text eol=lf
+*.gd text eol=lf
