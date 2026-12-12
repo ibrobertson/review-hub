@@ -73,6 +73,16 @@ function uploadWithProgress<T>(url: string, form: FormData, onProgress?: (pct: n
   })
 }
 
+export interface DeviceSession {
+  id: string
+  user_agent: string
+  ip: string
+  created_at: string
+  last_seen_at: string
+  expires_at: string
+  current: boolean
+}
+
 export const api = {
   // Community Hub
   listCommunity: (params: { kind?: string; author?: string; before?: string } = {}) => {
@@ -133,6 +143,13 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
+  listSessions: () => req<{ sessions: DeviceSession[] }>('/api/auth/sessions'),
+  revokeSession: (id: string) =>
+    req<{ ok: boolean; signed_out_current: boolean }>(`/api/auth/sessions/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+  revokeOtherSessions: () =>
+    req<{ ok: boolean; signed_out: number }>('/api/auth/sessions/sign-out-others', { method: 'POST' }),
   redeemShare: (token: string) =>
     req<{
       actor: AuthState

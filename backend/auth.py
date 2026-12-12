@@ -156,15 +156,40 @@ def clear_auth_cookies(response: Response) -> None:
     response.delete_cookie(SHARE_COOKIE, path="/")
 
 
-def create_session(conn: sqlite3.Connection, user_id: int) -> str:
+# How often a session's "last active" time and address are refreshed (avoids a write on every request).
+SESSION_TOUCH_SECONDS = 300
+
+
+def create_session(conn: sqlite3.Connection, user_id: int, request: Request | None = None) -> str:
     raw = secrets.token_urlsafe(32)
     now = datetime.now(timezone.utc)
+    stamp = now.strftime("%Y-%m-%dT%H:%M:%SZ")
     exp = (now + timedelta(days=SESSION_DAYS)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    user_agent = request.headers.get("user-agent", "")[:400] if request else ""
+    ip = get_client_ip(request)[:64] if request else ""
     conn.execute(
-        "INSERT INTO sessions (token_hash, user_id, expires_at, created_at) VALUES (?, ?, ?, ?)",
-        (sha256_hex(raw), user_id, exp, now.strftime("%Y-%m-%dT%H:%M:%SZ")),
+        """INSERT INTO sessions (token_hash, user_id, expires_at, created_at, public_id, user_agent, ip, last_seen_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+        (sha256_hex(raw), user_id, exp, stamp, secrets.token_urlsafe(9), user_agent, ip, stamp),
     )
     return raw
+
+
+def touch_session(conn: sqlite3.Connection, token_hash: str, last_seen_at: str | None, request: Request) -> None:
+    """Record that a session was just used, at most every SESSION_TOUCH_SECONDS."""
+    now = datetime.now(timezone.utc)
+    threshold = (now - timedelta(seconds=SESSION_TOUCH_SECONDS)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    if last_seen_at and last_seen_at > threshold:
+        return
+    conn.execute(
+        "UPDATE sessions SET last_seen_at = ?, ip = ?, user_agent = ? WHERE token_hash = ?",
+        (
+            now.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            get_client_ip(request)[:64],
+            request.headers.get("user-agent", "")[:400],
+            token_hash,
+        ),
+    )
 
 
 def create_api_key(
@@ -300,14 +325,16 @@ def resolve_actor(request: Request, conn: sqlite3.Connection) -> Actor:
     # 2. Browser user session cookie
     sess_token = request.cookies.get(SESSION_COOKIE, "").strip()
     if sess_token:
+        token_hash = sha256_hex(sess_token)
         row = conn.execute(
-            """SELECT u.*, s.expires_at
+            """SELECT u.*, s.expires_at, s.last_seen_at AS session_last_seen_at
                FROM sessions s
                JOIN users u ON u.id = s.user_id
                WHERE s.token_hash = ? AND u.active = 1""",
-            (sha256_hex(sess_token),),
+            (token_hash,),
         ).fetchone()
         if row and row["expires_at"] > utc_now():
+            touch_session(conn, token_hash, row["session_last_seen_at"], request)
             return build_user_actor(conn, row)
 
     # 3. Scoped share link (header, query param, or cookie)

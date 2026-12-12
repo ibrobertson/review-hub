@@ -1045,7 +1045,7 @@ def auth_setup(body: SetupOwnerIn, request: Request, response: Response) -> dict
         uid = cur.lastrowid
         # Assign any pre-existing unowned projects to the initial site owner with unlimited quota
         conn.execute("UPDATE projects SET owner_user_id = ?, storage_quota_mb = 0 WHERE owner_user_id IS NULL", (uid,))
-        sess = create_session(conn, uid)
+        sess = create_session(conn, uid, request)
         raw_key, key_row = create_api_key(conn, "Default Agent Key", created_by=uid)
         set_session_cookie(response, request, sess)
         urow = conn.execute("SELECT * FROM users WHERE id = ?", (uid,)).fetchone()
@@ -1081,7 +1081,7 @@ def auth_login(body: LoginIn, request: Request, response: Response) -> dict[str,
         if password_problem(body.password, row["username"], row["display_name"]):
             conn.execute("UPDATE users SET must_change_password = 1 WHERE id = ?", (row["id"],))
         row = conn.execute("SELECT * FROM users WHERE id = ?", (row["id"],)).fetchone()
-        sess = create_session(conn, row["id"])
+        sess = create_session(conn, row["id"], request)
         set_session_cookie(response, request, sess)
         actor = build_user_actor(conn, row)
         return {"actor": serialize_actor(actor, conn)}
@@ -1129,6 +1129,73 @@ def auth_change_password(body: PasswordChangeIn, request: Request) -> dict[str, 
             (actor.user_id, sha256_hex(current) if current else ""),
         )
     return {"ok": True}
+
+
+def _session_user(request: Request, conn: sqlite3.Connection) -> tuple[Actor, str]:
+    """The signed-in browser user and their session's token hash; agents and guests are refused."""
+    actor = resolve_actor(request, conn)
+    current = request.cookies.get(SESSION_COOKIE, "").strip()
+    if not actor.user_id or actor.kind not in ("owner", "friend") or not current:
+        raise HTTPException(401, "Sign in to manage your devices.")
+    return actor, sha256_hex(current)
+
+
+@app.get("/api/auth/sessions")
+def auth_list_sessions(request: Request) -> dict[str, Any]:
+    """The browsers signed in to your account, most recently active first."""
+    with get_conn() as conn:
+        actor, current_hash = _session_user(request, conn)
+        conn.execute("DELETE FROM sessions WHERE user_id = ? AND expires_at <= ?", (actor.user_id, utc_now()))
+        rows = conn.execute(
+            """SELECT token_hash, public_id, user_agent, ip, created_at, last_seen_at, expires_at
+               FROM sessions WHERE user_id = ?
+               ORDER BY COALESCE(last_seen_at, created_at) DESC""",
+            (actor.user_id,),
+        ).fetchall()
+    return {
+        "sessions": [
+            {
+                "id": r["public_id"],
+                "user_agent": r["user_agent"],
+                "ip": r["ip"],
+                "created_at": r["created_at"],
+                "last_seen_at": r["last_seen_at"] or r["created_at"],
+                "expires_at": r["expires_at"],
+                "current": r["token_hash"] == current_hash,
+            }
+            for r in rows
+        ]
+    }
+
+
+@app.delete("/api/auth/sessions/{session_id}")
+def auth_revoke_session(session_id: str, request: Request, response: Response) -> dict[str, Any]:
+    """Sign out one of your own devices. Signing out the current one also clears its cookie."""
+    with get_conn() as conn:
+        actor, current_hash = _session_user(request, conn)
+        row = conn.execute(
+            "SELECT token_hash FROM sessions WHERE public_id = ? AND user_id = ?",
+            (session_id, actor.user_id),
+        ).fetchone()
+        if not row:
+            raise HTTPException(404, "That device is already signed out.")
+        conn.execute("DELETE FROM sessions WHERE token_hash = ?", (row["token_hash"],))
+    was_current = row["token_hash"] == current_hash
+    if was_current:
+        clear_auth_cookies(response)
+    return {"ok": True, "signed_out_current": was_current}
+
+
+@app.post("/api/auth/sessions/sign-out-others")
+def auth_revoke_other_sessions(request: Request) -> dict[str, Any]:
+    """Sign out every browser on your account except this one."""
+    with get_conn() as conn:
+        actor, current_hash = _session_user(request, conn)
+        cur = conn.execute(
+            "DELETE FROM sessions WHERE user_id = ? AND token_hash != ?",
+            (actor.user_id, current_hash),
+        )
+    return {"ok": True, "signed_out": cur.rowcount}
 
 
 @app.post("/api/auth/share-session")

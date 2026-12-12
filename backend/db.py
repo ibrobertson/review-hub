@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import secrets
 import sqlite3
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -249,6 +250,17 @@ def init_db() -> None:
         _ensure_column(conn, "api_keys", "project_slug", "TEXT NOT NULL DEFAULT ''")
         # v1.5.0: ask the user to pick a new password at next sign-in
         _ensure_column(conn, "users", "must_change_password", "INTEGER NOT NULL DEFAULT 0")
+        # v1.8.0: signed-in devices list (which browser, from where, last active)
+        _ensure_column(conn, "sessions", "public_id", "TEXT NOT NULL DEFAULT ''")
+        _ensure_column(conn, "sessions", "user_agent", "TEXT NOT NULL DEFAULT ''")
+        _ensure_column(conn, "sessions", "ip", "TEXT NOT NULL DEFAULT ''")
+        _ensure_column(conn, "sessions", "last_seen_at", "TEXT")
+        for r in conn.execute("SELECT token_hash FROM sessions WHERE public_id = ''").fetchall():
+            conn.execute(
+                "UPDATE sessions SET public_id = ? WHERE token_hash = ?",
+                (secrets.token_urlsafe(9), r["token_hash"]),
+            )
+        conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_sessions_public_id ON sessions(public_id)")
         # Auth / author / advisory columns on feedback_entries, redlines & tickets
         for tbl in ("feedback_entries", "redlines", "tickets"):
             _ensure_column(conn, tbl, "author_name", "TEXT NOT NULL DEFAULT ''")

@@ -21,6 +21,7 @@ import {
   LayoutDashboard,
   List,
   LogOut,
+  MonitorSmartphone,
   Menu,
   MessageCircle,
   Music,
@@ -54,6 +55,7 @@ import { CommandPalette } from './components/CommandPalette'
 import { AuthScreen } from './components/AuthScreen'
 import { AdminView } from './components/AdminView'
 import { PasswordModal } from './components/PasswordModal'
+import { DevicesModal } from './components/DevicesModal'
 
 type ViewId = 'needs' | 'reviews' | 'board' | 'tickets' | 'admin' | 'community'
 type SortId = 'newest' | 'attention' | 'updated' | 'work_order' | 'redlines'
@@ -317,6 +319,7 @@ export default function App() {
   // Modals & drawers
   const [passwordOpen, setPasswordOpen] = useState(false)
   const [passwordLater, setPasswordLater] = useState(false)
+  const [devicesOpen, setDevicesOpen] = useState(false)
   const [communityRefreshKey, setCommunityRefreshKey] = useState(0)
   const [composer, setComposer] = useState<{
     open: boolean
@@ -992,6 +995,16 @@ export default function App() {
               aria-label="Change password"
             >
               <KeyRound size={13} />
+            </button>
+          )}
+          {auth.user && (auth.kind === 'owner' || auth.kind === 'friend') && (
+            <button
+              className="btn ghost sm"
+              onClick={() => setDevicesOpen(true)}
+              title="Signed-in devices"
+              aria-label="Signed-in devices"
+            >
+              <MonitorSmartphone size={13} />
             </button>
           )}
           <button className="btn ghost sm" onClick={handleLogout} title="Sign out">
@@ -1941,6 +1954,15 @@ export default function App() {
             setSelectedReviewId(null)
             setView('community')
           })
+        }}
+      />
+
+      <DevicesModal
+        open={devicesOpen}
+        onClose={() => setDevicesOpen(false)}
+        onSignedOutHere={() => {
+          setDevicesOpen(false)
+          handleLogout()
         }}
       />
 
