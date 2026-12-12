@@ -398,6 +398,11 @@ export interface ApiKeyRecord {
   last_used_at: string
   revoked: boolean
   created_at: string
+  /** '' = never expires */
+  expires_at?: string
+  expired?: boolean
+  /** Not used (or never used) for 60+ days */
+  unused?: boolean
 }
 
 export interface BackupStatus {

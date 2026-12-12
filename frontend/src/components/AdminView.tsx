@@ -87,6 +87,7 @@ export function AdminView({ auth, projects, reviews, onFlash, onProjectsChanged 
   // New API Key state
   const [newKeyName, setNewKeyName] = useState('')
   const [newKeyProject, setNewKeyProject] = useState('')
+  const [newKeyExpiry, setNewKeyExpiry] = useState('')
   const [justCreatedKey, setJustCreatedKey] = useState('')
   const [copiedId, setCopiedId] = useState<string>('')
 
@@ -227,10 +228,15 @@ export function AdminView({ auth, projects, reviews, onFlash, onProjectsChanged 
     e.preventDefault()
     setErr('')
     try {
-      const res = await api.createApiKey(newKeyName.trim() || 'Agent Key', newKeyProject)
+      const res = await api.createApiKey(
+        newKeyName.trim() || 'Agent Key',
+        newKeyProject,
+        newKeyExpiry ? Number(newKeyExpiry) : null,
+      )
       setJustCreatedKey(res.key)
       setNewKeyName('')
       setNewKeyProject('')
+      setNewKeyExpiry('')
       onFlash('Agent API key created')
       loadAll()
     } catch (ex) {
@@ -515,6 +521,17 @@ export function AdminView({ auth, projects, reviews, onFlash, onProjectsChanged 
                   ))}
                 </select>
               )}
+              <select
+                value={newKeyExpiry}
+                onChange={(e) => setNewKeyExpiry(e.target.value)}
+                style={{ height: 34, fontSize: 12 }}
+                aria-label="Key expiry"
+              >
+                <option value="">Never expires</option>
+                <option value="30">Expires in 30 days</option>
+                <option value="90">Expires in 90 days</option>
+                <option value="365">Expires in 1 year</option>
+              </select>
               <button type="submit" className="btn primary sm">
                 <KeyRound size={13} /> Generate Key
               </button>
@@ -565,6 +582,22 @@ export function AdminView({ auth, projects, reviews, onFlash, onProjectsChanged 
             </div>
           )}
 
+          {keys.some((k) => k.unused) && (
+            <div
+              className="history-card"
+              role="status"
+              style={{ borderColor: '#554629', background: '#2a2519', marginBottom: 10, fontSize: 12.5 }}
+            >
+              {(() => {
+                const n = keys.filter((k) => k.unused).length
+                return n === 1
+                  ? '1 key hasn’t been used in over 60 days.'
+                  : `${n} keys haven’t been used in over 60 days.`
+              })()}{' '}
+              If no agent needs them any more, revoke them: an unused key is only a risk.
+            </div>
+          )}
+
           <div className="panel" style={{ overflowX: 'auto' }}>
             {keys.length === 0 ? (
               <div style={{ padding: 28, textAlign: 'center' }} className="muted">
@@ -579,6 +612,7 @@ export function AdminView({ auth, projects, reviews, onFlash, onProjectsChanged 
                     <th>Scope</th>
                     <th>Prefix</th>
                     <th>Last Used</th>
+                    <th>Expires</th>
                     <th>Status</th>
                     <th></th>
                   </tr>
@@ -595,13 +629,30 @@ export function AdminView({ auth, projects, reviews, onFlash, onProjectsChanged 
                       </td>
                       <td className="mono">{k.key_prefix}…</td>
                       <td className="muted">{k.last_used_at ? formatRelativeTime(k.last_used_at) : 'Never'}</td>
+                      <td className="muted">
+                        {k.expires_at
+                          ? new Date(k.expires_at).toLocaleDateString(undefined, {
+                              year: 'numeric',
+                              month: 'short',
+                              day: 'numeric',
+                            })
+                          : 'Never'}
+                      </td>
                       <td>
-                        <span className={`pill ${k.revoked ? 'red' : 'green'}`}>
-                          {k.revoked ? 'Revoked' : 'Active'}
-                        </span>
+                        {k.revoked ? (
+                          <span className="pill red">Revoked</span>
+                        ) : k.expired ? (
+                          <span className="pill red">Expired</span>
+                        ) : k.unused ? (
+                          <span className="pill amber" title="Not used in over 60 days. Revoke it if no agent needs it.">
+                            Unused 60+ days
+                          </span>
+                        ) : (
+                          <span className="pill green">Active</span>
+                        )}
                       </td>
                       <td style={{ textAlign: 'right' }}>
-                        {!k.revoked && (
+                        {!k.revoked && !k.expired && (
                           <button
                             className="btn ghost sm"
                             onClick={async () => {

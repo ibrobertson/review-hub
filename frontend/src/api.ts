@@ -216,11 +216,11 @@ export const api = {
   getBackups: () => req<BackupOverview>('/api/admin/backups'),
   runBackup: () => req<BackupOverview>('/api/admin/backups', { method: 'POST' }),
   listApiKeys: (allKeys = false) =>
-    req<{ api_keys: ApiKeyRecord[] }>(`/api/admin/api-keys${allKeys ? '?all_keys=true' : ''}`),
-  createApiKey: (name: string, projectSlug = '') =>
+    req<{ api_keys: ApiKeyRecord[]; unused_after_days?: number }>(`/api/admin/api-keys${allKeys ? '?all_keys=true' : ''}`),
+  createApiKey: (name: string, projectSlug = '', expiresInDays: number | null = null) =>
     req<{ key: string; api_key: ApiKeyRecord }>('/api/admin/api-keys', {
       method: 'POST',
-      body: JSON.stringify({ name, project_slug: projectSlug }),
+      body: JSON.stringify({ name, project_slug: projectSlug, expires_in_days: expiresInDays }),
     }),
   revokeApiKey: (keyId: number) =>
     req<{ revoked: number }>(`/api/admin/api-keys/${keyId}`, { method: 'DELETE' }),

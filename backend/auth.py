@@ -197,13 +197,17 @@ def create_api_key(
     name: str,
     created_by: int | None = None,
     project_slug: str = "",
+    expires_in_days: int | None = None,
 ) -> tuple[str, sqlite3.Row]:
     raw = f"rhk_{secrets.token_urlsafe(28)}"
     prefix = raw[:12]
+    expires_at = ""
+    if expires_in_days:
+        expires_at = (datetime.now(timezone.utc) + timedelta(days=expires_in_days)).strftime("%Y-%m-%dT%H:%M:%SZ")
     cur = conn.execute(
-        """INSERT INTO api_keys (name, key_prefix, key_hash, created_by, project_slug, created_at)
-           VALUES (?, ?, ?, ?, ?, ?)""",
-        (name.strip() or "Agent Key", prefix, sha256_hex(raw), created_by, project_slug.strip(), utc_now()),
+        """INSERT INTO api_keys (name, key_prefix, key_hash, created_by, project_slug, created_at, expires_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?)""",
+        (name.strip() or "Agent Key", prefix, sha256_hex(raw), created_by, project_slug.strip(), utc_now(), expires_at),
     )
     row = conn.execute("SELECT * FROM api_keys WHERE id = ?", (cur.lastrowid,)).fetchone()
     return raw, row
@@ -292,6 +296,8 @@ def resolve_actor(request: Request, conn: sqlite3.Connection) -> Actor:
         ).fetchone()
         if not row:
             raise HTTPException(401, "Invalid or revoked API key")
+        if row["expires_at"] and row["expires_at"] <= utc_now():
+            raise HTTPException(401, f"This API key expired on {row['expires_at'][:10]}. Ask its owner for a new one.")
         drow = dict(row)
         created_by = drow.get("created_by")
         scoped_slug = (drow.get("project_slug") or "").strip()

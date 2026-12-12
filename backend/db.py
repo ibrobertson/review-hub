@@ -261,6 +261,8 @@ def init_db() -> None:
                 (secrets.token_urlsafe(9), r["token_hash"]),
             )
         conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_sessions_public_id ON sessions(public_id)")
+        # v1.8.0: optional expiry for agent API keys ('' = never expires)
+        _ensure_column(conn, "api_keys", "expires_at", "TEXT NOT NULL DEFAULT ''")
         # Auth / author / advisory columns on feedback_entries, redlines & tickets
         for tbl in ("feedback_entries", "redlines", "tickets"):
             _ensure_column(conn, tbl, "author_name", "TEXT NOT NULL DEFAULT ''")

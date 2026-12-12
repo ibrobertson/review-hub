@@ -781,6 +781,32 @@ class CreateShareIn(BaseModel):
 class CreateApiKeyIn(BaseModel):
     name: str = "Agent Key"
     project_slug: str = ""
+    # None = never expires
+    expires_in_days: int | None = Field(default=None, ge=1, le=3650)
+
+
+# Agent keys not used for this long are flagged in the key list as worth revoking.
+API_KEY_UNUSED_DAYS = 60
+
+
+def serialize_api_key(r: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
+    d = dict(r)
+    now = datetime.now(timezone.utc)
+    now_s = now.strftime("%Y-%m-%dT%H:%M:%SZ")
+    unused_since = (now - timedelta(days=API_KEY_UNUSED_DAYS)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    revoked = bool(d.get("revoked"))
+    expires_at = d.get("expires_at") or ""
+    expired = bool(expires_at) and expires_at <= now_s
+    last_activity = d.get("last_used_at") or d.get("created_at") or ""
+    d.pop("key_hash", None)
+    return {
+        **d,
+        "project_slug": d.get("project_slug") or "",
+        "revoked": revoked,
+        "expires_at": expires_at,
+        "expired": expired,
+        "unused": not revoked and not expired and last_activity < unused_since,
+    }
 
 
 # ---- Routes ----
@@ -1623,7 +1649,7 @@ def admin_list_api_keys(request: Request, all_keys: bool = Query(False)) -> dict
             raise HTTPException(403, "Game creator permission required to use Agent API keys")
         if actor.is_site_admin and all_keys:
             rows = conn.execute(
-                """SELECT k.id, k.name, k.key_prefix, k.project_slug, k.created_by, k.last_used_at, k.revoked, k.created_at,
+                """SELECT k.id, k.name, k.key_prefix, k.project_slug, k.created_by, k.last_used_at, k.revoked, k.created_at, k.expires_at,
                           u.username AS owner_username, u.display_name AS owner_display_name
                    FROM api_keys k
                    LEFT JOIN users u ON u.id = k.created_by
@@ -1631,7 +1657,7 @@ def admin_list_api_keys(request: Request, all_keys: bool = Query(False)) -> dict
             ).fetchall()
         else:
             rows = conn.execute(
-                """SELECT k.id, k.name, k.key_prefix, k.project_slug, k.created_by, k.last_used_at, k.revoked, k.created_at,
+                """SELECT k.id, k.name, k.key_prefix, k.project_slug, k.created_by, k.last_used_at, k.revoked, k.created_at, k.expires_at,
                           u.username AS owner_username, u.display_name AS owner_display_name
                    FROM api_keys k
                    LEFT JOIN users u ON u.id = k.created_by
@@ -1640,10 +1666,8 @@ def admin_list_api_keys(request: Request, all_keys: bool = Query(False)) -> dict
                 (actor.user_id,),
             ).fetchall()
         return {
-            "api_keys": [
-                {**dict(r), "revoked": bool(r["revoked"]), "project_slug": r["project_slug"] or ""}
-                for r in rows
-            ]
+            "api_keys": [serialize_api_key(r) for r in rows],
+            "unused_after_days": API_KEY_UNUSED_DAYS,
         }
 
 
@@ -1659,19 +1683,10 @@ def admin_create_api_key(body: CreateApiKeyIn, request: Request) -> dict[str, An
         scoped = slugify(body.project_slug) if body.project_slug.strip() else ""
         if scoped and not owns_project(actor, scoped):
             raise HTTPException(403, f"You can only scope an API key to a game you own ('{scoped}')")
-        raw, row = create_api_key(conn, body.name, created_by=actor.user_id, project_slug=scoped)
-        return {
-            "key": raw,
-            "api_key": {
-                "id": row["id"],
-                "name": row["name"],
-                "key_prefix": row["key_prefix"],
-                "project_slug": row["project_slug"] or "",
-                "last_used_at": row["last_used_at"],
-                "revoked": bool(row["revoked"]),
-                "created_at": row["created_at"],
-            },
-        }
+        raw, row = create_api_key(
+            conn, body.name, created_by=actor.user_id, project_slug=scoped, expires_in_days=body.expires_in_days
+        )
+        return {"key": raw, "api_key": serialize_api_key(row)}
 
 
 @app.delete("/api/admin/api-keys/{key_id}")
