@@ -16,6 +16,24 @@ Any AI agent (Claude Code, Antigravity, OpenCode, or custom scripts) can upload 
 
 Proposed future features and their plans: [docs/upgrades/](docs/upgrades/README.md).
 
+## Starter kit: the Claude game dev kit (`kit/`)
+
+`kit/` holds the **Claude game dev kit**: a small virtual studio of Claude Code agents (producer, designer, engineers, artists, art director, sound, QA, code review), their skills, tools (Godot/Blender runners, review uploads, board, bug notes, resource lanes), game-repo templates and a Godot addon. Review Hub is its review site. It was built while making **Mend River**, a fishing game, which stays in the docs as the worked example.
+
+It is a **starting place for your own custom instructions**, not a package to track. Make your own copy and change it:
+
+```bash
+bash kit/init.sh                      # copies kit/ to ~/claude-gamedev-kit (or: bash kit/init.sh <folder>)
+bash ~/claude-gamedev-kit/tools/install.sh   # links its agents and skills into Claude Code
+```
+
+Windows: `powershell -ExecutionPolicy Bypass -File kit\init.ps1`, then `tools\install.ps1` in the copy.
+
+- The copy is plain files you own, with a `.kit-origin` (where it came from, version or commit, date, file hashes). `init.sh` refuses to overwrite an existing folder unless you pass `--force`.
+- Upstream updates never overwrite your copy. To see what changed upstream since you copied it, run the **newer** kit's `init.sh --diff ~/claude-gamedev-kit` (add `--full` for diffs): it lists files that are safe to take, files you both changed, and new and removed files, and changes nothing.
+- No clone needed: an agent with only a hub's URL can fetch the kit from `GET /kit.tar.gz` (public) and run its `init.sh`; the agent guide's "Start here" section says how.
+- Start with `kit/README.md` and `kit/SETUP.md`. Licences: `kit/LICENSE-NOTES.md` (MIT, no third-party files bundled).
+
 ## Quick Start
 
 ```bash
@@ -50,6 +68,8 @@ Persistent data (SQLite database, uploaded media, and composited redline PNGs) i
 
 ## Quick API Reference
 
+Public (no key needed, no secrets): `/api/health`, the agent guide and the kit download. Everything else needs an Agent API key (`X-API-Key`) or a signed-in session.
+
 | Method & Path | Purpose |
 |---|---|
 | `GET/POST /api/admin/backups` | Site Admin: backup status, or run a backup now |
@@ -57,7 +77,8 @@ Persistent data (SQLite database, uploaded media, and composited redline PNGs) i
 | `POST /api/community/posts/{id}/comments`, `DELETE /api/community/comments/{cid}` | Community Hub comments |
 | `GET /community-demo/{token}/{path}` | Sandboxed playable demo files |
 | `GET /api/health` | Health check & version |
-| `GET /api/agent-guide` | Plain-Markdown entrypoint & API cheat sheet for any AI agent (also `/agent-guide.md`) |
+| `GET /api/agent-guide` | **Public.** Plain-Markdown entrypoint & API cheat sheet for any AI agent: Start here, endpoints, board payload (also `/agent-guide.md`) |
+| `GET /kit.tar.gz` | **Public.** The starter kit (`kit/`) as a tarball with a `.kit-origin` (also `/api/kit.tar.gz`) |
 | `GET /api/projects` | List projects and Needs-You counts |
 | `POST /api/reviews` | Upload a review (multipart `metadata` JSON + `files` + `attachments`) |
 | `GET /api/reviews/{id}` | Fetch full review detail, media, feedback history, redlines |
@@ -78,6 +99,15 @@ Persistent data (SQLite database, uploaded media, and composited redline PNGs) i
 | `GET/POST/DELETE /api/admin/shares` | Project-owner scoped Share Link management (`viewer` or advisory `commenter`) |
 | `GET/POST/DELETE /api/admin/api-keys` | Per-user Agent API key management (optionally locked to one owned game) |
 | `POST /api/reviews/{id}/feedback/{fid}/forward` | Project owner forwards a friend's advisory feedback into `/api/inbox` (same for `/redlines/{rid}/forward` & `/api/tickets/{tid}/forward`) |
+
+## Development checks
+
+```bash
+cd backend && python3 test_multi_creator.py && python3 test_password_change.py && python3 test_starter_kit.py
+python3 scripts/scrub_check.py    # fails on private details (home paths, IPs, emails, quoted names...) in kit/
+```
+
+`scrub_check.py` also reads an optional, git-ignored `scripts/scrub-denylist.local.txt` (one regex per line) for names that must not appear but shouldn't be published in the script either.
 
 ## Legacy Migration
 

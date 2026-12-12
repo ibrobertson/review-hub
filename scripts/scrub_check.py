@@ -41,6 +41,9 @@ GENERIC = [
 ]
 # Allowed exact matches (tests use obvious fakes).
 ALLOW = {"rhk_secret_test_key"}
+# Lines allowed OUTSIDE kit/ only: this repo's own public clone URL, and
+# Tailscale named as one of several generic reverse proxies.
+ALLOW_LINES_OUTSIDE_KIT = [re.compile(r"github\.com/[A-Za-z0-9-]+/review-hub\b"), re.compile(r"Tailscale Funnel")]
 
 TEXT_EXT = {".md", ".py", ".sh", ".ps1", ".js", ".css", ".json", ".gd", ".cfg", ".txt", ".html", ".toml", ".yaml", ".yml", ""}
 
@@ -69,7 +72,10 @@ def scan(files: list[Path], patterns: list[tuple[str, str]]) -> list[str]:
             text = f.read_text(encoding="utf-8")
         except (UnicodeDecodeError, OSError):
             continue
+        in_kit = (ROOT / "kit") in f.parents
         for n, line in enumerate(text.splitlines(), 1):
+            if not in_kit and any(rx.search(line) for rx in ALLOW_LINES_OUTSIDE_KIT):
+                continue
             for rx, why in comp:
                 for m in rx.finditer(line):
                     if m.group(0) in ALLOW:
