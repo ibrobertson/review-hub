@@ -236,6 +236,7 @@ export function RedlineStudio({
 
   const [backdrop, setBackdrop] = useState<'dark' | 'gray' | 'light'>('dark')
   const [zoom, setZoom] = useState(1)
+  const swipeStart = useRef<{ x: number; y: number } | null>(null)
   const [pan, setPan] = useState({ x: 0, y: 0 })
   const [panning, setPanning] = useState<{ sx: number; sy: number; ox: number; oy: number } | null>(null)
   const [overallComment, setOverallComment] = useState(editingRedline?.overall_comment || '')
@@ -820,7 +821,7 @@ export function RedlineStudio({
       <div className="studio">
         {/* Top bar */}
         <div className="studio-bar">
-          <strong style={{ marginRight: 8, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', maxWidth: 420 }}>
+          <strong className="studio-title" style={{ marginRight: 8, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', maxWidth: 420 }}>
             {headerTitle}
           </strong>
           {mediaList.length > 0 && (
@@ -849,7 +850,7 @@ export function RedlineStudio({
               </button>
             </>
           )}
-          <div style={{ marginLeft: 'auto', display: 'flex', gap: 6, alignItems: 'center' }}>
+          <div className="studio-actions" style={{ marginLeft: 'auto', display: 'flex', gap: 6, alignItems: 'center' }}>
             {onShare && item && (
               <button
                 className="btn sm share-btn"
@@ -906,7 +907,7 @@ export function RedlineStudio({
                 </select>
               </>
             )}
-            <button className="btn ghost sm" onClick={tryClose} title="Close (Esc)">
+            <button className="btn ghost sm studio-close" onClick={tryClose} title="Close (Esc)">
               <X size={16} />
             </button>
           </div>
@@ -914,25 +915,25 @@ export function RedlineStudio({
 
         {/* Tools bar (hidden in read-only image viewer mode; video playback bar still shown!) */}
         {(!readOnly || !activeCanvasMode) && (
-        <div className="studio-bar" style={{ background: '#191b1e' }}>
+        <div className="studio-bar studio-tools" style={{ background: '#191b1e' }}>
           {activeCanvasMode ? (
             <>
               {([
-                ['inspect', 'Pan (V)', MousePointer],
-                ['pen', 'Pen (D)', Pen],
-                ['highlight', 'HL (H)', Highlighter],
-                ['arrow', 'Arrow (A)', MoveUpRight],
-                ['box', 'Box (R)', Square],
-                ['circle', 'Circle (O)', Circle],
-                ['text', 'Text (T)', Type],
-                ['pin', 'Pin (C)', MapPin],
-              ] as const).map(([id, label, Icon]) => (
+                ['inspect', 'Pan', 'V', MousePointer],
+                ['pen', 'Pen', 'D', Pen],
+                ['highlight', 'HL', 'H', Highlighter],
+                ['arrow', 'Arrow', 'A', MoveUpRight],
+                ['box', 'Box', 'R', Square],
+                ['circle', 'Circle', 'O', Circle],
+                ['text', 'Text', 'T', Type],
+                ['pin', 'Pin', 'C', MapPin],
+              ] as const).map(([id, label, key, Icon]) => (
                 <button
                   key={id}
                   className={`btn sm ${tool === id ? 'primary' : ''}`}
                   onClick={() => setTool(id)}
                 >
-                  <Icon size={13} /> {label}
+                  <Icon size={13} /> {label}<span className="key-hint"> ({key})</span>
                 </button>
               ))}
 
@@ -1119,6 +1120,21 @@ export function RedlineStudio({
             ref={stageRef}
             className="studio-stage"
             style={{ background: stageBg, flexDirection: 'column' }}
+            onTouchStart={(e) => {
+              const t = e.touches[0]
+              swipeStart.current = e.touches.length === 1 ? { x: t.clientX, y: t.clientY } : null
+            }}
+            onTouchEnd={(e) => {
+              // Swipe left/right for the next/previous picture, only while nothing is being drawn
+              const start = swipeStart.current
+              swipeStart.current = null
+              if (!start || mediaList.length < 2 || capturedFrame) return
+              if (activeCanvasMode && (tool !== 'inspect' || zoom > 1.01)) return
+              const t = e.changedTouches[0]
+              const dx = t.clientX - start.x
+              const dy = t.clientY - start.y
+              if (Math.abs(dx) > 60 && Math.abs(dx) > Math.abs(dy) * 1.5) trySwitch(dx < 0 ? index + 1 : index - 1)
+            }}
             onWheel={(e) => {
               if (!activeCanvasMode) return
               e.preventDefault()
@@ -1281,7 +1297,8 @@ export function RedlineStudio({
                 </div>
                 {pinEntries.length === 0 ? (
                   <p className="muted" style={{ fontSize: 11.5 }}>
-                    Press <strong>C</strong> and click the image to drop numbered callouts. Drag any pin to reposition; hold <strong>Space</strong> to pan.
+                    <span className="desktop-hint">Press <strong>C</strong> and click the image to drop numbered callouts. Drag any pin to reposition; hold <strong>Space</strong> to pan.</span>
+                    <span className="touch-hint">Pick Pin, then tap the image to drop numbered callouts. Drag a pin to move it. With Pan picked, swipe left or right for the next picture.</span>
                   </p>
                 ) : (
                   pinEntries.map(({ mark, markIndex }, idx) => (

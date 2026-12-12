@@ -1085,12 +1085,13 @@ export default function App() {
             )}
             {isActiveProjectOwner && waitingReviews.length > 0 && (
               <button className="btn" onClick={() => openReview(waitingReviews[0].id, true)}>
-                <Sparkles size={13} color="var(--orange)" /> Start Triage <span className="mono">{waitingReviews.length}</span>
+                <Sparkles size={13} color="var(--orange)" /> <span className="btn-label">Start Triage</span>{' '}
+                <span className="mono">{waitingReviews.length}</span>
               </button>
             )}
             {canSubmitTicketOnActiveProject && (
               <button className="btn primary" onClick={() => setTicketModalCtx({ open: true })}>
-                <Plus size={14} /> {isActiveProjectOwner ? 'Ticket' : 'Suggest Idea'}
+                <Plus size={14} /> <span className="btn-label">{isActiveProjectOwner ? 'Ticket' : 'Suggest Idea'}</span>
               </button>
             )}
           </div>

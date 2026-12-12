@@ -1538,3 +1538,90 @@ h1 { font-size: 24px; font-weight: 650; letter-spacing: -.035em; margin: 4px 0 6
 .notif-toggle.master { padding-bottom: 10px; border-bottom: 1px solid var(--line-soft); }
 .notif-toggle.disabled { opacity: .5; cursor: default; }
 .link-btn { all: unset; cursor: pointer; color: var(--orange); text-decoration: underline; }
+
+/* ---- Mobile-friendly (roadmap item 7): phones up to 760px wide ---- */
+@media (max-width: 760px) {
+  /* Top bar: the page name gets the room; busy buttons show just their icon */
+  .topbar { gap: 6px; }
+  .crumb { flex: 1; min-width: 0; font-size: 12px; }
+  .top-actions { gap: 6px; flex: none; }
+  .top-actions .btn-label, .top-actions .search-trigger span, .top-actions .search-trigger kbd { display: none; }
+  .top-actions .btn { padding: 0 10px; min-height: 36px; }
+  .top-actions .search-trigger { min-height: 36px; }
+
+  /* Bigger touch targets */
+  .btn { min-height: 36px; }
+  .btn.sm { min-height: 32px; padding: 0 10px; }
+
+  /* Hero card (e.g. "3 reviews waiting"): button under the text */
+  .hero { flex-wrap: wrap; padding: 14px; }
+  .hero > div:not(.hero-icon) { flex: 1 1 200px; min-width: 0; }
+  .hero .btn { margin-left: 0; flex: 1 1 100%; justify-content: center; }
+
+  /* Review and queue rows: picture and text side by side, buttons on their own line */
+  .review-row, .queue-row { flex-wrap: wrap; align-items: flex-start; gap: 10px; padding: 12px; }
+  .review-row .thumb, .review-row .thumb-placeholder { width: 84px; height: 50px; }
+  .review-info { flex: 1 1 160px; }
+  .review-info .row-title { white-space: normal; }
+  .row-actions { flex: 1 1 100%; margin-left: 0; justify-content: flex-end; flex-wrap: wrap; }
+  .queue-row > div:not(.queue-icon):not(.row-actions) { flex: 1 1 160px !important; min-width: 0; }
+
+  /* Department overview: two small cards per line */
+  .overview { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+  .dept-card { padding: 10px 11px; }
+  .dept-top { margin-bottom: 6px; font-size: 12.5px; }
+
+  /* Panels and section headings wrap instead of squeezing */
+  .panel-heading { flex-wrap: wrap; gap: 6px; }
+  .section-head { flex-wrap: wrap; gap: 6px; }
+
+  /* Redlines: one per line, buttons wrap */
+  .redline-thumbs { grid-template-columns: 1fr; }
+  .redline-thumb-meta { flex-wrap: wrap; }
+
+  /* Notification panel: full width under the top bar */
+  .notif-panel { position: fixed; left: 8px; right: 8px; top: 60px; width: auto; max-height: calc(100vh - 76px); }
+
+  /* Tables become stacked cards; each cell shows its column name (mobileTables.ts) */
+  .table, .table tbody, .table tr, .table td { display: block; width: 100%; }
+  .table thead { display: none; }
+  .table tr { border-bottom: 1px solid var(--line); padding: 8px 0; }
+  .table tr:last-child { border-bottom: 0; }
+  .table td { border-bottom: 0; padding: 4px 13px; text-align: left !important; }
+  .table td[data-label]:not([data-label=""])::before {
+    content: attr(data-label);
+    display: block;
+    font-size: 10px;
+    letter-spacing: .06em;
+    text-transform: uppercase;
+    color: var(--dim);
+    margin-bottom: 2px;
+  }
+  .table td:empty { display: none; }
+}
+
+/* Redline studio on phones: full screen, toolbars scroll sideways, drawing area gets the room */
+.touch-hint { display: none; }
+@media (max-width: 760px), (pointer: coarse) {
+  .desktop-hint { display: none; }
+  .touch-hint { display: inline; }
+}
+@media (max-width: 760px) {
+  .modal-backdrop:has(> .studio) { padding: 0; }
+  .studio { width: 100vw; height: 100vh; height: 100dvh; border: 0; border-radius: 0; }
+  .studio-bar { padding: 6px 8px; gap: 5px; }
+  /* the filmstrip already shows which picture this is; 1:1 pixels and backdrop colour are desk tools */
+  .studio-bar > .pill.mono, .studio-actions button[title^="Native 1:1"], .studio-actions select { display: none; }
+  .studio { position: relative; }
+  .studio-title { flex: 1 1 100%; min-width: 0; max-width: none !important; padding-right: 44px; line-height: 32px; }
+  .studio-close { position: absolute; top: 6px; right: 8px; }
+  .studio-actions { flex-wrap: wrap; margin-left: 0 !important; }
+  .studio-tools { flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; }
+  .studio-tools > * { flex: none; }
+  .studio-side textarea { min-height: 64px; }
+  .studio-bar .key-hint { display: none; }
+  .studio-stage { min-height: 45vh; }
+  .canvas-wrap img { max-width: 96vw; max-height: 52vh; }
+  .studio-video { max-height: 52vh; }
+  .studio-side { max-height: 30vh; }
+}
