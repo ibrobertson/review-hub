@@ -37,6 +37,7 @@ import { api, formatRelativeTime, formatStatusLabel, statusPillClass } from '../
 import { extractMarkdownHeadings, MarkdownView } from './MarkdownView'
 import { RedlineStudio, type CapturedFrameInput } from './RedlineStudio'
 import { ModelViewerCard } from './ModelViewerCard'
+import { ReplyThread } from './ReplyThread'
 import { AudioPlayerCard } from './AudioPlayerCard'
 import { ShareModal } from './ShareModal'
 import { communitySeedFor, shareablesFor } from '../communityShare'
@@ -600,6 +601,16 @@ export function ReviewDetail({
   const myPerm = data.my_permission || (auth?.is_privileged ? 'owner' : 'viewer')
   const isOwner = myPerm === 'owner'
   const canComment = myPerm === 'owner' || myPerm === 'commenter' || myPerm === 'trusted'
+  const canReply = data.can_reply ?? canComment
+  const replyProps = {
+    isOwner,
+    currentUserId: auth?.user?.id ?? null,
+    guestName: auth?.kind === 'share' ? guestName.trim() : '',
+    onChanged: (msg: string) => {
+      onMutated(msg)
+      load(true)
+    },
+  }
   const officialFeedback = feedback_history.filter((f) => !f.advisory)
   const advisoryFeedback = feedback_history.filter((f) => f.advisory)
   const visualMedia = media.filter((m) => m.kind === 'image' || m.kind === 'video')
@@ -1405,6 +1416,15 @@ export function ReviewDetail({
                           )}
                         </div>
                       </div>
+                      <div style={{ padding: '0 8px 6px' }}>
+                        <ReplyThread
+                          targetType="redline"
+                          targetId={rl.id}
+                          replies={rl.replies ?? []}
+                          canReply={canReply}
+                          {...replyProps}
+                        />
+                      </div>
                     </div>
                   ))}
                 </div>
@@ -1451,6 +1471,14 @@ export function ReviewDetail({
                           {t.media_filename && <span className="mono">{t.media_filename}</span>}
                           {t.filed_as && <span className="mono">→ {t.filed_as}</span>}
                         </div>
+                        {/* Ideas are listed only to their author and the game's owner, who can both reply. */}
+                        <ReplyThread
+                          targetType="ticket"
+                          targetId={t.id}
+                          replies={t.replies ?? []}
+                          canReply={auth?.kind !== 'share'}
+                          {...replyProps}
+                        />
                       </div>
                       {isOwner && t.advisory && !t.forwarded_at && (
                         <button
@@ -1588,6 +1616,13 @@ export function ReviewDetail({
                         <Send size={11} /> Send to Agent
                       </button>
                     )}
+                    <ReplyThread
+                      targetType="feedback"
+                      targetId={fb.id}
+                      replies={fb.replies ?? []}
+                      canReply={canReply}
+                      {...replyProps}
+                    />
                   </div>
                 ))}
               </div>

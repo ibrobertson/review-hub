@@ -173,6 +173,27 @@ CREATE TABLE IF NOT EXISTS sessions (
 );
 CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);
 
+-- Replies under feedback, redlines and ideas (v1.10.0, see replies.py)
+CREATE TABLE IF NOT EXISTS replies (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    target_type TEXT NOT NULL,
+    target_id TEXT NOT NULL,
+    project_slug TEXT NOT NULL,
+    review_id TEXT NOT NULL DEFAULT '',
+    body TEXT NOT NULL,
+    mentions_json TEXT NOT NULL DEFAULT '[]',
+    author_name TEXT NOT NULL DEFAULT '',
+    author_username TEXT NOT NULL DEFAULT '',
+    author_user_id INTEGER,
+    author_role TEXT NOT NULL DEFAULT 'friend',
+    forwarded_at TEXT,
+    collected_at TEXT,
+    collected_by TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_replies_target ON replies(target_type, target_id);
+CREATE INDEX IF NOT EXISTS idx_replies_project ON replies(project_slug);
+
 CREATE TABLE IF NOT EXISTS api_keys (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     name TEXT NOT NULL,

@@ -1479,3 +1479,24 @@ h1 { font-size: 24px; font-weight: 650; letter-spacing: -.035em; margin: 4px 0 6
 .btn.share-btn { background: rgba(240, 90, 40, .14); color: #ffb08f; border-color: rgba(240, 90, 40, .55); }
 .btn.share-btn:hover { background: var(--orange); color: #fff; border-color: var(--orange); }
 .modal-backdrop.above-studio { z-index: 45; }
+
+/* Replies under feedback, redlines and ideas */
+.reply-toggle { margin-top: 6px; padding-left: 0; color: var(--muted); }
+.reply-toggle:hover:not(:disabled) { color: var(--text); }
+.reply-thread {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--line-soft);
+  display: grid;
+  gap: 7px;
+  font-size: 12px;
+}
+.reply { padding: 6px 8px; border-radius: 6px; background: #1a1c1f; border: 1px solid var(--line-soft); }
+.reply.owner { border-color: #2f5543; }
+.reply.agent { border-color: #324f6b; }
+.reply-head { display: flex; align-items: center; gap: 6px; font-size: 11px; margin-bottom: 3px; flex-wrap: wrap; }
+.reply-head .btn.sm { min-height: 20px; padding: 0 4px; }
+.reply-tag { font-size: 9.5px; padding: 0 5px; }
+.mention { color: var(--orange); font-weight: 600; }
+.reply-compose { display: grid; gap: 6px; }
+.reply-compose textarea { width: 100%; resize: vertical; padding: 6px 8px; font-size: 12px; font-family: inherit; }

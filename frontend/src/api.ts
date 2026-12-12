@@ -1,4 +1,6 @@
 import type {
+  ReplyItem,
+  ReplyTargetType,
   AdminProjectRecord,
   AnswerItem,
   ApiKeyRecord,
@@ -265,6 +267,10 @@ export const api = {
       `/api/reviews/${encodeURIComponent(reviewId)}/feedback`,
       { method: 'POST', body: JSON.stringify(payload) },
     ),
+  createReply: (payload: { target_type: ReplyTargetType; target_id: string; body: string; author_name?: string }) =>
+    req<{ reply: ReplyItem }>('/api/replies', { method: 'POST', body: JSON.stringify(payload) }),
+  deleteReply: (replyId: number) => req<{ deleted: number }>(`/api/replies/${replyId}`, { method: 'DELETE' }),
+  forwardReply: (replyId: number) => req<{ reply: ReplyItem }>(`/api/replies/${replyId}/forward`, { method: 'POST' }),
   forwardFeedback: (reviewId: string, feedbackId: number) =>
     req<{ feedback: FeedbackEntry }>(
       `/api/reviews/${encodeURIComponent(reviewId)}/feedback/${feedbackId}/forward`,

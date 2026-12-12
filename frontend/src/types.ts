@@ -40,7 +40,28 @@ export interface AnswerItem {
   comment: string
 }
 
+export type ReplyTargetType = 'feedback' | 'redline' | 'ticket'
+
+export interface ReplyItem {
+  id: number
+  target_type: ReplyTargetType
+  target_id: string
+  project_slug: string
+  review_id: string
+  body: string
+  mentions: string[]
+  author_name: string
+  author_username: string
+  author_user_id: number | null
+  author_role: 'owner' | 'friend' | 'agent' | 'guest'
+  forwarded_at: string | null
+  collected_at: string | null
+  collected_by: string
+  created_at: string
+}
+
 export interface FeedbackEntry {
+  replies?: ReplyItem[]
   id: number
   review_id: string
   answers: AnswerItem[]
@@ -110,6 +131,7 @@ export interface VectorMark {
 }
 
 export interface RedlineEntry {
+  replies?: ReplyItem[]
   id: number
   review_id: string
   media_id: number | null
@@ -151,6 +173,7 @@ export interface DecisionItem {
 }
 
 export interface TicketItem {
+  replies?: ReplyItem[]
   id: string
   project_slug: string
   title: string
@@ -204,6 +227,8 @@ export interface ReviewDetailPayload {
   feedback_history: FeedbackEntry[]
   redlines: RedlineEntry[]
   tickets: TicketItem[]
+  /** Whether this viewer may reply under feedback and redlines (owner, commenter, trusted). */
+  can_reply?: boolean
   thread_rounds: ThreadRound[]
   nav: {
     older_id: string | null

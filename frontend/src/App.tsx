@@ -56,6 +56,7 @@ import { AuthScreen } from './components/AuthScreen'
 import { AdminView } from './components/AdminView'
 import { PasswordModal } from './components/PasswordModal'
 import { DevicesModal } from './components/DevicesModal'
+import { ReplyThread } from './components/ReplyThread'
 
 type ViewId = 'needs' | 'reviews' | 'board' | 'tickets' | 'admin' | 'community'
 type SortId = 'newest' | 'attention' | 'updated' | 'work_order' | 'redlines'
@@ -1803,6 +1804,15 @@ export default function App() {
                                   )}
                                   <span className="muted">{formatRelativeTime(t.created_at)}</span>
                                 </div>
+                                <ReplyThread
+                                  targetType="ticket"
+                                  targetId={t.id}
+                                  replies={t.replies ?? []}
+                                  canReply={auth.kind === 'owner' || auth.kind === 'friend'}
+                                  isOwner={isActiveProjectOwner}
+                                  currentUserId={auth.user?.id ?? null}
+                                  onChanged={(msg) => refreshAll(msg)}
+                                />
                               </td>
                               <td>
                                 {t.advisory ? (

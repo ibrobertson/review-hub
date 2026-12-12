@@ -71,6 +71,7 @@ from db import (
     utc_now,
 )
 import community
+import replies
 from backup import backup_dir, backup_overview, nightly_loop, run_backup
 from security import password_needs_rehash, password_problem, require_good_password, require_protected_channel
 from media_utils import classify_kind, composite_redline, inspect_media, save_data_url_image
@@ -197,6 +198,7 @@ def broadcast_to_members(msg: dict[str, Any]) -> None:
 
 
 community.set_broadcaster(broadcast_to_members)
+replies.set_broadcaster(lambda event_type, payload, owner_uid: broadcast_event(event_type, payload, owner_user_id=owner_uid))
 
 
 def _project_owner_id(conn: sqlite3.Connection, slug: str) -> int | None:
@@ -783,6 +785,7 @@ class InboxAckIn(BaseModel):
     redline_ids: list[int] = Field(default_factory=list)
     decision_ids: list[int] = Field(default_factory=list)
     ticket_ids: list[str] = Field(default_factory=list)
+    reply_ids: list[int] = Field(default_factory=list)
     collected_by: str = "producer"
 
 
@@ -924,7 +927,7 @@ Review Hub is the shared interface between AI agents (Claude, Gemini, OpenCode, 
    curl -s -X POST {BASE_URL}/api/inbox/ack \\
      -H "X-API-Key: $REVIEW_HUB_API_KEY" \\
      -H "Content-Type: application/json" \\
-     -d '{"feedback_ids":[1],"redline_ids":[],"decision_ids":[],"ticket_ids":[],"collected_by":"gemini"}'
+     -d '{"feedback_ids":[1],"redline_ids":[],"decision_ids":[],"ticket_ids":[],"reply_ids":[],"collected_by":"gemini"}'
    ```
 
 ---
@@ -985,6 +988,17 @@ curl -s -X POST {BASE_URL}/api/reviews \\
   `GET {BASE_URL}/api/redlines/<redline_id>/image`
 - **Stream live human feedback events (SSE, zero polling):**
   `GET {BASE_URL}/api/events` (or `send_review.py --game "<Game>" --watch`)
+- **Replies (conversations under feedback, redlines and ideas):** each feedback entry, redline and ticket in
+  `GET /api/reviews/<review_id>` (and tickets in `GET /api/tickets`) has a `replies` list, oldest first. Replies
+  reach `/api/inbox` (under `replies`, acknowledged with `reply_ids`) only when the game's owner forwards one.
+  Answer a friend so they know their note was heard, for example after fixing it:
+  ```bash
+  curl -s -X POST {BASE_URL}/api/replies \\
+    -H "X-API-Key: $REVIEW_HUB_API_KEY" -H "Content-Type: application/json" \\
+    -d '{"target_type":"redline","target_id":"12","body":"Fixed in Round 4: the bank lip is lower now."}'
+  ```
+  `target_type` is `feedback`, `redline` or `ticket` (`target_id` is the item's `id`, e.g. `T-20261212-101500` for a ticket).
+  `@username` mentions someone who can see the item.
 - **Publish studio board & roadmap snapshot:**
   `POST {BASE_URL}/api/projects/<slug>/board` (or `send_review.py --game "<Game>" --board`; details in section 5)
 
@@ -2065,6 +2079,7 @@ def delete_project(slug: str, request: Request) -> dict[str, Any]:
             "DELETE FROM share_links WHERE project_slug = ? OR (scope_type = 'project' AND scope_value = ?)",
             (slug, slug),
         )
+        conn.execute("DELETE FROM replies WHERE project_slug = ?", (slug,))
         conn.execute("DELETE FROM projects WHERE slug = ?", (slug,))
         for base in (UPLOADS_DIR, REDLINES_DIR, TICKETS_DIR):
             d = base / slug
@@ -2643,6 +2658,10 @@ def get_review(review_id: str, request: Request) -> dict[str, Any]:
         older_id = dept_ids[idx + 1] if 0 <= idx < len(dept_ids) - 1 else None
 
         media_list = [serialize_media(m) for m in media_rows]
+        fb_replies = replies.replies_for(conn, "feedback", [f["id"] for f in feedback_rows])
+        rl_replies = replies.replies_for(conn, "redline", [r["id"] for r in redline_rows])
+        tk_replies = replies.replies_for(conn, "ticket", [t["id"] for t in ticket_rows])
+        can_reply = perm in ("owner", "commenter", "trusted")
         return {
             "my_permission": perm,
             "review": {
@@ -2662,9 +2681,15 @@ def get_review(review_id: str, request: Request) -> dict[str, Any]:
             },
             "media": [m for m in media_list if not m["is_attachment"]],
             "attachments": [m for m in media_list if m["is_attachment"]],
-            "feedback_history": [serialize_feedback(f) for f in feedback_rows],
-            "redlines": [serialize_redline(rl) for rl in redline_rows],
-            "tickets": [serialize_ticket(t) for t in ticket_rows],
+            "feedback_history": [
+                {**serialize_feedback(f), "replies": fb_replies.get(str(f["id"]), [])} for f in feedback_rows
+            ],
+            "redlines": [
+                {**serialize_redline(rl), "replies": rl_replies.get(str(rl["id"]), [])} for rl in redline_rows
+            ],
+            # Ideas are only listed to their author and the owner, who can both reply.
+            "tickets": [{**serialize_ticket(t), "replies": tk_replies.get(str(t["id"]), [])} for t in ticket_rows],
+            "can_reply": can_reply,
             "thread_rounds": siblings,
             "nav": {
                 "older_id": older_id,
@@ -2705,6 +2730,7 @@ def delete_review(review_id: str, request: Request) -> dict[str, Any]:
         if not row:
             raise HTTPException(404, "Review not found")
         _require_project_or_site_admin(actor, row["project_slug"])
+        conn.execute("DELETE FROM replies WHERE review_id = ? AND target_type != 'ticket'", (review_id,))
         conn.execute("DELETE FROM reviews WHERE id = ?", (review_id,))
         up_dir = UPLOADS_DIR / row["project_slug"] / review_id
         if up_dir.exists():
@@ -3034,6 +3060,7 @@ def delete_redline(review_id: str, redline_id: int, request: Request) -> dict[st
             (DATA_DIR / row["rendered_path"]).unlink(missing_ok=True)
         if d_row.get("base_frame_path"):
             (DATA_DIR / d_row["base_frame_path"]).unlink(missing_ok=True)
+        conn.execute("DELETE FROM replies WHERE target_type = 'redline' AND target_id = ?", (str(redline_id),))
         conn.execute("DELETE FROM redlines WHERE id = ?", (redline_id,))
         owner_uid = _project_owner_id(conn, rev["project_slug"]) if rev else None
     if rev:
@@ -3426,7 +3453,8 @@ def list_tickets(request: Request, project: str = Query("all"), status: str = Qu
             params.append(status)
         where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
         rows = conn.execute(f"SELECT * FROM tickets {where} ORDER BY created_at DESC", params).fetchall()
-        return {"tickets": [serialize_ticket(r) for r in rows]}
+        tk_replies = replies.replies_for(conn, "ticket", [r["id"] for r in rows])
+        return {"tickets": [{**serialize_ticket(r), "replies": tk_replies.get(str(r["id"]), [])} for r in rows]}
 
 
 @app.post("/api/tickets")
@@ -3623,6 +3651,7 @@ def delete_ticket(ticket_id: str, request: Request) -> dict[str, Any]:
                 raise HTTPException(403, "You can only delete your own pending idea suggestions")
         if d.get("attachment_path"):
             (DATA_DIR / d["attachment_path"]).unlink(missing_ok=True)
+        conn.execute("DELETE FROM replies WHERE target_type = 'ticket' AND target_id = ?", (ticket_id,))
         conn.execute("DELETE FROM tickets WHERE id = ?", (ticket_id,))
         owner_uid = _project_owner_id(conn, row["project_slug"])
     broadcast_event(
@@ -3655,11 +3684,12 @@ def get_inbox(
         if not target_slugs:
             return {
                 "project": project,
-                "counts": {"feedback": 0, "redlines": 0, "decisions": 0, "tickets": 0, "total": 0},
+                "counts": {"feedback": 0, "redlines": 0, "decisions": 0, "tickets": 0, "replies": 0, "total": 0},
                 "feedback": [],
                 "redlines": [],
                 "decisions": [],
                 "tickets": [],
+                "replies": [],
             }
         ph = ",".join("?" for _ in target_slugs)
 
@@ -3743,6 +3773,8 @@ def get_inbox(
             item["suggested_filename"] = f"ticket_{t['id'].replace('T-', '')}_{slugify(t['title'])[:40]}.md"
             ticket_items.append(item)
 
+        reply_items = replies.inbox_replies(conn, target_slugs, include_collected)
+
         return {
             "project": project,
             "counts": {
@@ -3750,12 +3782,18 @@ def get_inbox(
                 "redlines": len(redline_items),
                 "decisions": len(decision_items),
                 "tickets": len(ticket_items),
-                "total": len(feedback_items) + len(redline_items) + len(decision_items) + len(ticket_items),
+                "replies": len(reply_items),
+                "total": len(feedback_items)
+                + len(redline_items)
+                + len(decision_items)
+                + len(ticket_items)
+                + len(reply_items),
             },
             "feedback": feedback_items,
             "redlines": redline_items,
             "decisions": decision_items,
             "tickets": ticket_items,
+            "replies": reply_items,
         }
 
 
@@ -3798,12 +3836,14 @@ def ack_inbox(body: InboxAckIn, request: Request) -> dict[str, Any]:
                     WHERE id = ? AND project_slug IN ({ph})""",
                 (now, body.collected_by, tid, *owned_slugs),
             )
+        replies.ack_replies(conn, owned_slugs, body.reply_ids, body.collected_by, now)
         ack_uid = actor.user_id
     broadcast_event("inbox_acked", {"collected_by": body.collected_by}, owner_user_id=ack_uid)
     return {"ok": True, "collected_at": now}
 
 
 app.include_router(community.router)
+app.include_router(replies.router)
 
 
 # ---- Serve built React SPA ----
