@@ -33,7 +33,7 @@ Persistent data (SQLite database, uploaded media, and composited redline PNGs) i
 | `REVIEW_HUB_COOKIE_SECURE` | `auto` | Force `Secure` attribute on session cookies (`true` / `false` / `auto`) |
 | `REVIEW_HUB_DEFAULT_QUOTA_MB` | `500` | Default per-game media storage quota in MB for creator-owned games (`0` = unlimited) |
 | `REVIEW_HUB_MAX_FILE_MB` | `100` | Max single uploaded file size in MB |
-| `REVIEW_HUB_TRUST_PROXY` | `auto` | Trust `CF-Connecting-IP` / `X-Forwarded-For` for login rate limiting (`auto` / `false`) |
+| `REVIEW_HUB_TRUST_PROXY` | `auto` | Client IP for login rate limiting: `auto` uses the last `X-Forwarded-For` entry (set by Tailscale Funnel, Caddy, Nginx), `cloudflare` also trusts `CF-Connecting-IP`, `false` ignores proxy headers |
 | `REVIEW_HUB_CORS_ORIGINS` | *(same-origin)* | Optional comma-separated CORS origins (leave unset for same-origin only) |
 
 ## Quick API Reference

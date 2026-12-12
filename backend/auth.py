@@ -112,20 +112,24 @@ def normalize_username(raw: str) -> str:
 
 
 def get_client_ip(request: Request) -> str:
-    """Proxy-aware client IP extraction for rate limiting behind Cloudflare/Caddy/Nginx."""
+    """Proxy-aware client IP for login rate limiting.
+
+    Clients can send any X-Forwarded-For they like, so only the entry the
+    nearest proxy appended (the last one) is used. Tailscale Funnel/Serve,
+    Caddy and Nginx all set it. CF-Connecting-IP is trusted only with
+    REVIEW_HUB_TRUST_PROXY=cloudflare, since anyone can send that header too.
+    """
     trust_proxy = os.environ.get("REVIEW_HUB_TRUST_PROXY", "auto").strip().lower()
     if trust_proxy != "false":
-        cf_ip = request.headers.get("cf-connecting-ip", "").strip()
-        if cf_ip:
-            return cf_ip
+        if trust_proxy == "cloudflare":
+            cf_ip = request.headers.get("cf-connecting-ip", "").strip()
+            if cf_ip:
+                return cf_ip
         xff = request.headers.get("x-forwarded-for", "").strip()
         if xff:
-            first = xff.split(",")[0].strip()
-            if first:
-                return first
-        xri = request.headers.get("x-real-ip", "").strip()
-        if xri:
-            return xri
+            last = xff.split(",")[-1].strip()
+            if last:
+                return last
     return request.client.host if request.client else "unknown"
 
 

@@ -66,7 +66,7 @@ from db import (
 )
 from media_utils import classify_kind, composite_redline, inspect_media, save_data_url_image
 
-VERSION = os.environ.get("REVIEW_HUB_VERSION", "1.3.0")
+VERSION = os.environ.get("REVIEW_HUB_VERSION", "1.3.1")
 STATIC_DIR = Path(os.environ.get("REVIEW_HUB_STATIC", Path(__file__).resolve().parent.parent / "frontend" / "dist"))
 
 app = FastAPI(title="Review Hub", version=VERSION)
