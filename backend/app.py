@@ -66,7 +66,7 @@ from db import (
 )
 from media_utils import classify_kind, composite_redline, inspect_media, save_data_url_image
 
-VERSION = os.environ.get("REVIEW_HUB_VERSION", "1.3.1")
+VERSION = os.environ.get("REVIEW_HUB_VERSION", "1.3.2")
 STATIC_DIR = Path(os.environ.get("REVIEW_HUB_STATIC", Path(__file__).resolve().parent.parent / "frontend" / "dist"))
 
 app = FastAPI(title="Review Hub", version=VERSION)
@@ -968,16 +968,32 @@ def auth_logout(request: Request, response: Response) -> dict[str, Any]:
 
 @app.post("/api/auth/password")
 def auth_change_password(body: PasswordChangeIn, request: Request) -> dict[str, Any]:
+    """Signed-in users change their own password from the browser.
+
+    Agent API keys and share links can't. Wrong current passwords count toward
+    the login rate limit, and every other browser session of the account is
+    signed out (the one making the change stays signed in).
+    """
     if len(body.new_password) < 6:
         raise HTTPException(400, "New password must be at least 6 characters.")
+    client_ip = get_client_ip(request)
     with get_conn() as conn:
         actor = resolve_actor(request, conn)
-        if not actor.user_id:
-            raise HTTPException(401, "Login required")
+        if not actor.user_id or actor.kind not in ("owner", "friend"):
+            raise HTTPException(401, "Sign in to change your password.")
+        check_login_rate_limit(client_ip)
         row = conn.execute("SELECT * FROM users WHERE id = ?", (actor.user_id,)).fetchone()
         if not row or not verify_password(body.current_password, row["password_hash"]):
+            record_login_failure(client_ip)
             raise HTTPException(400, "Current password is incorrect")
+        if body.new_password == body.current_password:
+            raise HTTPException(400, "The new password is the same as the current one.")
         conn.execute("UPDATE users SET password_hash = ? WHERE id = ?", (hash_password(body.new_password), actor.user_id))
+        current = request.cookies.get(SESSION_COOKIE, "").strip()
+        conn.execute(
+            "DELETE FROM sessions WHERE user_id = ? AND token_hash != ?",
+            (actor.user_id, sha256_hex(current) if current else ""),
+        )
     return {"ok": True}
 
 

@@ -16,6 +16,7 @@ import {
   Grid2X2,
   Image as ImageIcon,
   Inbox,
+  KeyRound,
   Layers,
   LayoutDashboard,
   List,
@@ -48,6 +49,7 @@ import { TicketModal } from './components/TicketModal'
 import { CommandPalette } from './components/CommandPalette'
 import { AuthScreen } from './components/AuthScreen'
 import { AdminView } from './components/AdminView'
+import { PasswordModal } from './components/PasswordModal'
 
 type ViewId = 'needs' | 'reviews' | 'board' | 'tickets' | 'admin'
 type SortId = 'newest' | 'attention' | 'updated' | 'work_order' | 'redlines'
@@ -280,6 +282,7 @@ export default function App() {
   const [detailRefreshKey, setDetailRefreshKey] = useState(0)
 
   // Modals & drawers
+  const [passwordOpen, setPasswordOpen] = useState(false)
   const [ticketModalCtx, setTicketModalCtx] = useState<{
     open: boolean
     mediaFilename?: string
@@ -903,6 +906,16 @@ export default function App() {
                   : `Guest · ${auth.share?.permission || 'viewer'}`}
             </span>
           </div>
+          {auth.user && (auth.kind === 'owner' || auth.kind === 'friend') && (
+            <button
+              className="btn ghost sm"
+              onClick={() => setPasswordOpen(true)}
+              title="Change password"
+              aria-label="Change password"
+            >
+              <KeyRound size={13} />
+            </button>
+          )}
           <button className="btn ghost sm" onClick={handleLogout} title="Sign out">
             <LogOut size={13} />
           </button>
@@ -1800,6 +1813,11 @@ export default function App() {
       )}
 
       {canSubmitTicketOnActiveProject && (
+        <PasswordModal
+          open={passwordOpen}
+          username={auth.user?.username || ''}
+          onClose={() => setPasswordOpen(false)}
+        />
         <TicketModal
           open={ticketModalCtx.open}
           projectSlug={projectSlug}
