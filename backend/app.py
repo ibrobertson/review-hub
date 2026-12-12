@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import io
 import json
 import mimetypes
 import os
@@ -9,6 +11,8 @@ import re
 import secrets
 import shutil
 import sqlite3
+import subprocess
+import tarfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -71,6 +75,8 @@ from media_utils import classify_kind, composite_redline, inspect_media, save_da
 
 VERSION = os.environ.get("REVIEW_HUB_VERSION", "1.6.0")
 STATIC_DIR = Path(os.environ.get("REVIEW_HUB_STATIC", Path(__file__).resolve().parent.parent / "frontend" / "dist"))
+# The public starter kit (kit/ in the repo), served as /kit.tar.gz.
+KIT_DIR = Path(os.environ.get("REVIEW_HUB_KIT", Path(__file__).resolve().parent.parent / "kit"))
 
 app = FastAPI(title="Review Hub", version=VERSION)
 
@@ -788,6 +794,23 @@ AGENT_GUIDE_MD = """# Review Hub — Agent Entrypoint & API Guide
 
 **Base URL:** `{BASE_URL}`
 
+This guide (`/agent-guide.md`, `/api/agent-guide`) and the starter kit (`/kit.tar.gz`, `/api/kit.tar.gz`) are public. Every other endpoint needs a key or a signed-in session.
+
+## Start here (new agent or new studio)
+
+1. **Get a key.** Ask the hub's owner for an Agent API key (they make one under **Access & Sharing → Agent API Keys**). Keep it out of repos and chat logs: put it in `~/.config/claude-gamedev-kit/hosts.env` as `REVIEW_HUB_API_KEY=...` (with `REVIEW_HUB_URL={BASE_URL}`), or in the environment.
+2. **Get the starter kit if you have no local copy.** The Claude game dev kit (agents, skills, tools, templates, Godot addon) is a *starting place* for your own custom instructions. Download it and make your own copy; never work inside the download:
+   ```bash
+   mkdir -p /tmp/kit-download && curl -fsS {BASE_URL}/kit.tar.gz | tar -xz -C /tmp/kit-download
+   bash /tmp/kit-download/claude-gamedev-kit/init.sh          # copies to ~/claude-gamedev-kit; refuses to overwrite
+   bash ~/claude-gamedev-kit/tools/install.sh                 # links its agents and skills into Claude Code
+   ```
+   (Windows: unpack the same tarball with `tar -xzf`, then `powershell -ExecutionPolicy Bypass -File claude-gamedev-kit\\init.ps1` and `~\\claude-gamedev-kit\\tools\\install.ps1`.) If you cloned the Review Hub repo, `bash review-hub/kit/init.sh` does the same.
+3. **Customise your copy.** It's plain files you own (`~/claude-gamedev-kit`, with a `.kit-origin` saying where it came from). Edit its agents, skills, `STUDIO.md` and `WORKFLOW.md` to fit your studio; Mend River in the docs is a worked example. Upstream updates never overwrite it. Later, to see what changed upstream: download a fresh tarball the same way and run `bash /tmp/kit-download/claude-gamedev-kit/init.sh --diff ~/claude-gamedev-kit` (lists safe updates, files to merge by hand, new and removed files; changes nothing).
+4. Then follow the checklist below in every session.
+
+---
+
 Authenticate agent requests with `-H "X-API-Key: $REVIEW_HUB_API_KEY"` (generated under **Access & Sharing → Agent API Keys**). Each API key is scoped strictly to the games owned by its creator (or a single locked game), and enforces per-game media storage quotas & single-file size limits (`413` if exceeded).
 
 Review Hub is the shared interface between AI agents (Claude, Gemini, OpenCode, scripts) and the human creative director. Any time you have visuals, clips, audio, docs, or decisions that need human judgement, upload a review here instead of dropping file paths in chat.
@@ -878,7 +901,70 @@ curl -s -X POST {BASE_URL}/api/reviews \\
 - **Stream live human feedback events (SSE, zero polling):**
   `GET {BASE_URL}/api/events` (or `send_review.py --game "<Game>" --watch`)
 - **Publish studio board & roadmap snapshot:**
-  `POST {BASE_URL}/api/projects/<slug>/board` (or `send_review.py --game "<Game>" --board`)
+  `POST {BASE_URL}/api/projects/<slug>/board` (or `send_review.py --game "<Game>" --board`; details in section 5)
+
+---
+
+## 5. Studio Board Payload (`POST /api/projects/<slug>/board`)
+
+`send_review.py --board` builds this from the repo with `board.py --html` (the `window.STUDIO` object it writes to `studio.js` becomes `board`) and posts it as JSON. Any agent can post the same shape. `<slug>` is the game's slug (lowercase, dashes: "Mend River" → `mend-river`).
+
+```bash
+curl -s -X POST {BASE_URL}/api/projects/mend-river/board \\
+  -H "X-API-Key: $REVIEW_HUB_API_KEY" -H "Content-Type: application/json" \\
+  -d @board.json
+```
+
+```jsonc
+{
+  "name": "Mend River",                       // display name; optional
+  "departments": [                            // optional; the kit's review-site/departments.json
+    {"id": "art", "name": "Art", "agents": ["artist", "art-director"]}
+  ],
+  "board": {                                  // required
+    "milestone": "M1",                        // current milestone
+    "updated": "2026-12-12 14:05",            // local time the board was built
+    "depts": {                                // per department id (design, engineering, systems, art, tech-art, audio, qa, pipeline, release, ...)
+      "art": {
+        "total": 12, "open": 7, "done": 5,    // backlog items
+        "cur_open": 4,                        // open items in the current milestone
+        "in_progress": 2,                     // items "in progress" or "in review"
+        "waiting": 1,                         // work orders waiting on the human
+        "by_milestone": {"M1": 4, "M2": 3},   // open items per milestone
+        "orders": [                           // the department's work orders that aren't done
+          {"id": "WO-016", "title": "Grass blockout", "status": "waiting on user",
+           "owner": "artist", "review": "2026-12-09-grass"}   // review: hub review id or ""
+        ],
+        "backlog_html": "<table>...</table>"  // the backlog table as HTML; may be ""
+      }
+    },
+    "resolved_reviews": ["2026-12-08-rocks"], // reviews whose work order is no longer waiting on the human
+    "attention": [                            // the "Needs you" list
+      {"kind": "decision",                    // "pow wow" | "review" | "decision" | "stuck" | "proposal"
+       "id": "WO-016",                        // work order (or review) it belongs to
+       "title": "Which grass height?",        // the question
+       "why": "Grass blockout",               // one line of context
+       "review": "2026-12-09-grass",          // linked review id, or ""
+       "options": ["Ankle high", "Knee high"],// decisions only; optional
+       "proposal": 1}                         // index of the agent's proposed option; -1 or omitted = none
+    ]
+  },
+  "roadmap_html": "<h3>M1 ...</h3>...",       // the roadmap's "The plan" section as HTML; optional
+  "filed_tickets": [                          // tickets the producer filed into backlogs; optional
+    {"ticket": "T-20261207-0912", "title": "Grass sways too much", "type": "bug",
+     "area": "art", "priority": "soon", "milestone": "M1", "review": "",
+     "filed": "2026-12-07 09:12", "filed_as": "ART-011 (M1)", "body": "details..."}
+  ]
+}
+```
+
+What the hub does with it:
+- Stores `board` and `roadmap_html` as the game's current snapshot (the department pages and the roadmap read it). A game that doesn't exist yet is created if your key may create games; otherwise you must own it.
+- Each `attention` item becomes a decision on the Reviews home, keyed by kind + id + title (spaces in `kind` become `_`, so `"pow wow"` → `pow_wow`). Republishing updates `why`, `review`, `options` and `proposal`, but never overwrites an answer the human gave that hasn't been collected yet. A `review` item whose hub review already has questions is skipped (the review carries them).
+- Open decisions and board-made Pow Wows that are no longer in `attention` are marked resolved (a Pow Wow the human ticked stays until it has been collected).
+- Reviews listed in `resolved_reviews` and not in `attention` move from *needs review* / *Pow Wow* / *changes requested* to *approved*, unless they have uncollected feedback.
+- `filed_tickets` are matched by `ticket` id and marked filed (`filed_as`); unknown ids are created as filed tickets.
+- Response: `{"ok": true, "project_slug": "mend-river", "updated_at": "..."}`. Share links can't publish (403).
 
 ---
 
@@ -1559,18 +1645,93 @@ async def admin_backup_now(request: Request) -> dict[str, Any]:
     return {"backup": status, **backup_overview()}
 
 
+def _public_base_url(request: Request) -> str:
+    return os.environ.get("REVIEW_HUB_PUBLIC_URL", "").strip().rstrip("/") or str(request.base_url).rstrip("/")
+
+
 @app.get("/api/agent-guide", response_class=PlainTextResponse)
 @app.get("/agent-guide.md", response_class=PlainTextResponse)
 def agent_guide(request: Request) -> str:
-    with get_conn() as conn:
-        actor = resolve_actor(request, conn)
-        require_authenticated(actor)
-        if actor.kind == "share" or not (
-            actor.is_site_admin or actor.can_create_projects or actor.owned_projects or actor.kind == "agent"
-        ):
-            raise HTTPException(403, "Game creator or agent API key required")
-    base_url = os.environ.get("REVIEW_HUB_PUBLIC_URL", "").strip().rstrip("/") or str(request.base_url).rstrip("/")
-    return AGENT_GUIDE_MD.replace("{BASE_URL}", base_url)
+    # Public on purpose: it holds no secrets, and newcomers need it before they have a key.
+    return AGENT_GUIDE_MD.replace("{BASE_URL}", _public_base_url(request))
+
+
+_KIT_SKIP_DIRS = {".git", "__pycache__", ".lanes", "node_modules"}
+_KIT_PREFIX = "claude-gamedev-kit"
+
+
+def _kit_files() -> list[Path]:
+    out = []
+    for f in sorted(KIT_DIR.rglob("*")):
+        rel = f.relative_to(KIT_DIR)
+        if not f.is_file() or f.is_symlink() or any(part in _KIT_SKIP_DIRS for part in rel.parts):
+            continue
+        if f.name == ".kit-origin" or f.suffix == ".pyc":
+            continue
+        out.append(f)
+    return out
+
+
+def _kit_commit() -> str:
+    env = os.environ.get("REVIEW_HUB_KIT_COMMIT", "").strip()
+    if env:
+        return env
+    try:
+        return subprocess.run(
+            ["git", "-C", str(KIT_DIR), "log", "-1", "--format=%H", "--", "."],
+            capture_output=True, text=True, timeout=5, check=True, stdin=subprocess.DEVNULL,
+        ).stdout.strip() or "unknown"
+    except (OSError, subprocess.SubprocessError):
+        return "unknown"
+
+
+def _build_kit_tarball(base_url: str) -> bytes:
+    files = _kit_files()
+    manifest = [f"{hashlib.sha256(f.read_bytes()).hexdigest()}  {f.relative_to(KIT_DIR).as_posix()}" for f in files]
+    origin = "\n".join([
+        "# Written by Review Hub's /kit.tar.gz. Keep it: `init.sh --diff` uses it to tell",
+        "# upstream changes from your own. Your copy is yours; nothing upstream overwrites it.",
+        f"source: {base_url}/kit.tar.gz",
+        f"version: Review Hub {VERSION}",
+        f"commit: {_kit_commit()}",
+        f"copied: {datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')}",
+        "files:",
+        *manifest,
+    ]) + "\n"
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+        for f in files:
+            rel = f.relative_to(KIT_DIR).as_posix()
+            info = tarfile.TarInfo(f"{_KIT_PREFIX}/{rel}")
+            data = f.read_bytes()
+            info.size = len(data)
+            info.mtime = int(f.stat().st_mtime)
+            info.mode = 0o755 if f.suffix == ".sh" else 0o644
+            tar.addfile(info, io.BytesIO(data))
+        data = origin.encode("utf-8")
+        info = tarfile.TarInfo(f"{_KIT_PREFIX}/.kit-origin")
+        info.size = len(data)
+        info.mtime = int(datetime.now(timezone.utc).timestamp())
+        info.mode = 0o644
+        tar.addfile(info, io.BytesIO(data))
+    return buf.getvalue()
+
+
+@app.get("/api/kit.tar.gz")
+@app.get("/kit.tar.gz")
+def kit_tarball(request: Request) -> Response:
+    # Public on purpose: the starter kit is MIT-licensed and holds no secrets.
+    if not KIT_DIR.is_dir():
+        raise HTTPException(404, "This hub has no starter kit (kit/ folder not found)")
+    body = _build_kit_tarball(_public_base_url(request))
+    return Response(
+        content=body,
+        media_type="application/gzip",
+        headers={
+            "Content-Disposition": 'attachment; filename="claude-gamedev-kit.tar.gz"',
+            "Cache-Control": "no-cache",
+        },
+    )
 
 
 @app.get("/api/events")

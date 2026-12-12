@@ -9,6 +9,8 @@ RUN npm run build
 # Stage 2: Python FastAPI + SQLite + Pillow + ffmpeg runtime
 FROM python:3.12-slim
 ARG VERSION=1.0.0
+# Commit of kit/ recorded in downloaded kits (.kit-origin); optional
+ARG KIT_COMMIT=unknown
 LABEL org.opencontainers.image.title="Review Hub" \
       org.opencontainers.image.version="${VERSION}"
 
@@ -21,11 +23,14 @@ COPY backend/requirements.txt ./requirements.txt
 RUN pip install --no-cache-dir -r requirements.txt
 
 COPY backend/ ./backend/
+# The public starter kit, served as /kit.tar.gz (see kit/README.md)
+COPY kit/ ./kit/
 COPY --from=frontend /build/dist ./frontend/dist
 
 ENV REVIEW_HUB_DATA=/data \
     REVIEW_HUB_STATIC=/app/frontend/dist \
     REVIEW_HUB_VERSION=${VERSION} \
+    REVIEW_HUB_KIT_COMMIT=${KIT_COMMIT} \
     PYTHONUNBUFFERED=1
 
 EXPOSE 8085
