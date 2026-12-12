@@ -12,6 +12,8 @@ Any AI agent (Claude Code, Antigravity, OpenCode, or custom scripts) can upload 
 - **Multi-creator community hub & sharing (v1.3.0):** Site Admin + per-user Creator toggle (`can_create_projects`), per-game ownership (private until shared), user-scoped or game-locked `X-API-Key` Agent API keys so friends' AI agents can only access their own games, per-game storage quotas (`500 MB` default, `100 MB` max file), scoped Share Links (`viewer` / `commenter`), and attributed friend ideas in the triage queue with 1-click **Send to Agent**.
 - **Trusted commenters (v1.4.0):** a game owner can give a named user `trusted` access instead of `commenter`. Their feedback, redlines and ideas are still marked as friend input and don't change a review's status, but they go straight into the owner's `/api/inbox` without the **Send to Agent** step. Share links can't be trusted.
 
+Proposed future features and their plans: [docs/upgrades/](docs/upgrades/README.md).
+
 ## Quick Start
 
 ```bash

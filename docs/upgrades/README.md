@@ -1,0 +1,107 @@
+# Review Hub: suggestions and roadmap
+
+Status: **proposals, nothing here is agreed or started** (written 2026-12-12, against v1.4.0). Each item says what it is, why it's worth doing, and a rough size: **S** = an hour or two, **M** = a day, **L** = several days. Items with their own written plan link to it.
+
+Ground rules every item keeps to: self-hosted, no subscriptions, no outside services unless the item says so and it's optional, SQLite and one container.
+
+## At a glance
+
+| When | Item | Area | Size |
+|---|---|---|---|
+| Now | [1. Automatic backups with retention](#1-automatic-backups-with-retention) | Operations | S |
+| Now | [2. Login security, phase 1](#2-login-security) | Security | S |
+| Now | [3. Signed-in devices and key hygiene](#3-signed-in-devices-and-key-hygiene) | Security | S |
+| Now | [4. Conversation on feedback](#4-conversation-on-feedback) | Friends | M |
+| Now | [5. In-app notifications](#5-in-app-notifications) | Friends | M |
+| Next | [2. Login security, phase 2: passkeys and invite links](#2-login-security) | Security | L |
+| Next | [6. Playable web builds](#6-playable-web-builds) | Reviewing | M |
+| Next | [7. Phone-friendly app (PWA)](#7-phone-friendly-app-pwa) | Reviewing | M |
+| Next | [8. Review Hub MCP server for agents](#8-review-hub-mcp-server-for-agents) | Agents | M |
+| Next | [9. Asset history timeline](#9-asset-history-timeline) | Reviewing | M |
+| Next | [10. Tests in CI and published images](#10-tests-in-ci-and-published-images) | Operations | S |
+| Next | [11. Activity log](#11-activity-log) | Security | S |
+| Later | [12. Friend voting and reactions](#12-friend-voting-and-reactions) | Friends | M |
+| Later | [13. Blind A/B comparisons](#13-blind-ab-comparisons) | Reviewing | M |
+| Later | [14. Review checklists from the art bible](#14-review-checklists-from-the-art-bible) | Reviewing | M |
+| Later | [15. Storage housekeeping](#15-storage-housekeeping) | Operations | M |
+| Later | [16. Push notifications off-site](#16-push-notifications-off-site) | Friends | M |
+| Later | [17. Agent presence and work status](#17-agent-presence-and-work-status) | Agents | M |
+| Later | [18. Studio stats](#18-studio-stats) | Production | M |
+| Later | [19. Release notes from approved reviews](#19-release-notes-from-approved-reviews) | Production | S |
+| Later | [20. Stricter browser security headers](#20-stricter-browser-security-headers) | Security | S |
+
+"Now" items are cheap and either protect data or remove a daily annoyance. "Next" items are the biggest gains for a game studio with friends reviewing. "Later" items are nice-to-haves to revisit once friends are using the site regularly.
+
+---
+
+## Security and accounts
+
+### 1. Automatic backups with retention
+**Now · S.** Backups are a manual `tar` of the whole data folder before each deploy (about 350 MB each, already 1.1 GB for three). Add a built-in nightly backup: SQLite's online backup API for the database (safe while running) plus a hard-linked or incremental copy of `uploads/`, `redlines/` and `tickets/`, keeping for example 7 daily and 4 weekly copies. Setting `REVIEW_HUB_BACKUP_DIR`; a "Back up now" button and last-backup time on the admin page; a `/api/admin/backup` endpoint deploy scripts can call. **Why:** a bad deploy or a corrupted database is the only way to lose friends' feedback, and today it relies on remembering.
+
+### 2. Login security
+**Now (phase 1, S) · Next (phase 2, L).** Full plan: [login-security.md](login-security.md). Phase 1: Argon2id, 15-character minimum, breached-password list, per-account lockout, no passwords over plain HTTP. Phase 2: passkeys, passkey-only accounts with recovery codes, invite and reset links instead of admin-typed passwords.
+
+### 3. Signed-in devices and key hygiene
+**Now · S.** A "Signed-in devices" list in the account menu (browser, rough location from IP, last active) with **Sign out** per device and **Sign out everywhere**; the `sessions` table already has what's needed. For agent API keys: show last used (already stored), add optional expiry, and warn about keys unused for 60 days. **Why:** with the site on the internet, a lost laptop or leaked key should be one click to cut off.
+
+### 11. Activity log
+**Next · S.** An append-only log of security-relevant events: logins and failures, password changes, grants and share links created or removed, forwards to agents, API keys created or deleted, project deletions. Visible to the site admin, and to game owners for their own games. **Why:** answers "who gave Carol access?" and "when did this get sent to the agent?" without guessing.
+
+### 20. Stricter browser security headers
+**Later · S.** The app sets `nosniff`, `X-Frame-Options` and `Referrer-Policy`. Add a Content-Security-Policy (same-origin scripts, `blob:`/`data:` images for redlines, the 3D viewer's needs), and `Strict-Transport-Security` when served over HTTPS. **Why:** limits the damage if a malicious upload or markdown ever slips script into the page.
+
+## Friends and collaboration
+
+### 4. Conversation on feedback
+**Now · M.** Friends' feedback, redlines and ideas are one-way today: the owner can forward them but can't answer. Add replies under any feedback entry, redline or idea (owner and the author, plus anyone with commenter access), with `@name` mentions. Agents can post replies through the API too ("fixed in round 4"). Replies never go to the agent inbox unless the owner forwards them. **Why:** friends see their input was heard, and "what did you mean by this?" doesn't need a separate chat.
+
+### 5. In-app notifications
+**Now · M.** A bell with unread counts, fed by the existing SSE events: new reviews on games shared with you, replies and mentions, your idea was sent to the agent, a review you commented on got a new round. Per-user settings for what to show. **Why:** friends currently have to check each game to see what's new.
+
+### 12. Friend voting and reactions
+**Later · M.** Thumbs-up or emoji reactions on reviews, feedback and ideas; ideas sorted by votes in the triage queue, with the vote count passed to the agent when forwarded. **Why:** a cheap way for several friends to agree without each writing the same comment.
+
+### 16. Push notifications off-site
+**Later · M.** Browser push (with the PWA from item 7) so a phone buzzes for a mention or a new review. **Note:** Web Push goes through the browser maker's push service (Google's for Chrome, Apple's for Safari), so it is an outside service even though it's free and needs no account. Keep it opt-in per user; item 5 covers everything in-app without it.
+
+## Reviewing
+
+### 6. Playable web builds
+**Next · M.** Let an agent upload a Godot web export (a zip with `index.html`, `.wasm`, `.pck`) as a review item; the hub unpacks it and runs it in a sandboxed frame with the headers Godot's threaded export needs (`Cross-Origin-Opener-Policy` and `Cross-Origin-Embedder-Policy`, on that path only). Friends play the build and leave timestamped notes and screenshots as redlines. **Why:** for a game, feel is the thing screenshots and clips can't show, and friends shouldn't need to install anything. Quota rules already cover the size.
+
+### 7. Phone-friendly app (PWA)
+**Next · M.** A web app manifest and service worker so the site installs to a phone's home screen, a review layout that works one-handed (swipe between media, big answer buttons, redlines by finger), and offline viewing of the last reviews opened. **Why:** a lot of reviewing happens away from the desk; Terminus and friends' phones get a real app without app stores.
+
+### 9. Asset history timeline
+**Next · M.** One page per asset or thread showing every round in order (thumbnails, decision, key feedback) with a scrubber to compare any two rounds; the side-by-side compare already exists for neighbours. **Why:** "how did the trout get here, and why?" in one view, useful for the user and for agents picking up old work.
+
+### 13. Blind A/B comparisons
+**Later · M.** An agent uploads two or more variants; friends see them in random order without labels and pick one, with an optional reason. Results go to the agent as a tally. **Why:** removes "the newer one must be better" bias when choosing between looks or tunings.
+
+### 14. Review checklists from the art bible
+**Later · M.** A game can attach a checklist to a review type (for example from the game's `STYLE.md` or `ART-CHECKLIST.md`), shown as tick boxes next to the media; unticked items go to the agent as specific failures. **Why:** turns "doesn't look right" into the exact rule that failed, which agents act on far better.
+
+## Agents
+
+### 8. Review Hub MCP server for agents
+**Next · M.** A small MCP server (shipped in this repo, run next to the agent) wrapping the API as tools: `create_review`, `get_inbox`, `ack_inbox`, `get_review`, `file_ticket`, `reply`, `wait_for_feedback`. It reads the API key from the environment. **Why:** agents stop hand-writing `curl` and multipart uploads from `/api/agent-guide`, fewer failed uploads, and any MCP-capable agent works out of the box.
+
+### 17. Agent presence and work status
+**Later · M.** Agents post a short status ("artist: building trout v3, about 20 min") that shows on the board and expires on its own. **Why:** the human and friends can see what's in progress and avoid reviewing something that's about to be replaced.
+
+## Production
+
+### 18. Studio stats
+**Later · M.** Per game: time from review posted to answered, rounds per asset before approval, open Pow Wows, ideas forwarded vs. dropped, storage over time. **Why:** shows where the studio is waiting on the human, which is usually the bottleneck.
+
+### 19. Release notes from approved reviews
+**Later · S.** Generate a "what's new" page for a game from reviews approved between two dates or milestones, with thumbnails, to share with friends via a viewer link. **Why:** keeps friends interested between playtests at almost no cost.
+
+## Operations
+
+### 10. Tests in CI and published images
+**Next · S.** A GitHub Actions workflow (free for public repos) that builds the image and runs `test_multi_creator.py` and `test_password_change.py` on every push, and publishes tagged versions to GitHub's container registry. Deploying then becomes "pull image vX" instead of building on Guenhyvar. **Why:** catches breakage before it reaches friends, and faster, repeatable deploys.
+
+### 15. Storage housekeeping
+**Later · M.** Archive old rounds of approved assets (keep thumbnails and the final round, move full media to a cold folder or delete after N months, per game), transcode large uploaded videos to a review-size copy, and run SQLite `VACUUM` with the nightly backup. Show what would be freed before doing it. **Why:** media is most of the 400 MB today and grows with every round.
