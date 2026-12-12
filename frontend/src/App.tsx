@@ -1812,12 +1812,13 @@ export default function App() {
         />
       )}
 
+      <PasswordModal
+        open={passwordOpen}
+        username={auth.user?.username || ''}
+        onClose={() => setPasswordOpen(false)}
+      />
+
       {canSubmitTicketOnActiveProject && (
-        <PasswordModal
-          open={passwordOpen}
-          username={auth.user?.username || ''}
-          onClose={() => setPasswordOpen(false)}
-        />
         <TicketModal
           open={ticketModalCtx.open}
           projectSlug={projectSlug}
