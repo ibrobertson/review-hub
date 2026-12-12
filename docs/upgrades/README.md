@@ -16,7 +16,7 @@ Ground rules every item keeps to: self-hosted, no subscriptions, no outside serv
 | Next | [2. Login security, phase 2: passkeys and invite links](#2-login-security) | Security | L |
 | Done (v1.6.0) | Community Hub: shared feed of screens, videos, links and playable web demos, with comments | Friends | M |
 | Next | [6. Playable web builds](#6-playable-web-builds) in reviews (demos already play in the Community Hub) | Reviewing | S |
-| Next | [7. Mobile-friendly website](#7-mobile-friendly-website) | Reviewing | M |
+| Done (v1.12.0) | [7. Mobile-friendly website](#7-mobile-friendly-website) | Reviewing | M |
 | Next | [8. Review Hub MCP server for agents](#8-review-hub-mcp-server-for-agents) | Agents | M |
 | Next | [9. Asset history timeline](#9-asset-history-timeline) | Reviewing | M |
 | Next | [10. Tests in CI and published images](#10-tests-in-ci-and-published-images) | Operations | S |
@@ -79,7 +79,7 @@ Ground rules every item keeps to: self-hosted, no subscriptions, no outside serv
 **Next · M.** Let an agent upload a Godot web export (a zip with `index.html`, `.wasm`, `.pck`) as a review item; the hub unpacks it and runs it in a sandboxed frame with the headers Godot's threaded export needs (`Cross-Origin-Opener-Policy` and `Cross-Origin-Embedder-Policy`, on that path only). Friends play the build and leave timestamped notes and screenshots as redlines. **Why:** for a game, feel is the thing screenshots and clips can't show, and friends shouldn't need to install anything. Quota rules already cover the size.
 
 ### 7. Mobile-friendly website
-**Next · M.** Changed 2026-12-12: no installable app (no manifest, service worker or offline copies) and no separate mobile site: the one website rearranges itself to work well on a phone (responsive). Every page usable at phone width: sidebar, top bar, review page, Needs You, Ideas, Community Hub and admin pages with no sideways scrolling or cut-off buttons; touch-sized buttons and answer choices; swipe between media in a review; redlines drawn with a finger; tables (Ideas, keys, users) shown as cards on narrow screens. Check each page at 375 px and 414 px wide. **Why:** a lot of reviewing happens away from the desk, on Terminus and friends' phones.
+**Done in v1.12.0.** Checked at 375 and 414 px with `scripts/seed_demo.py` and `scripts/mobile_shots.py` (headless Chrome, flags anything wider than the screen). Drawing with a finger already worked (pointer events); swipe between pictures works in the redline editor with Pan picked. **Was Next · M.** Changed 2026-12-12: no installable app (no manifest, service worker or offline copies) and no separate mobile site: the one website rearranges itself to work well on a phone (responsive). Every page usable at phone width: sidebar, top bar, review page, Needs You, Ideas, Community Hub and admin pages with no sideways scrolling or cut-off buttons; touch-sized buttons and answer choices; swipe between media in a review; redlines drawn with a finger; tables (Ideas, keys, users) shown as cards on narrow screens. Check each page at 375 px and 414 px wide. **Why:** a lot of reviewing happens away from the desk, on Terminus and friends' phones.
 
 ### 9. Asset history timeline
 **Next · M.** One page per asset or thread showing every round in order (thumbnails, decision, key feedback) with a scrubber to compare any two rounds; the side-by-side compare already exists for neighbours. **Why:** "how did the trout get here, and why?" in one view, useful for the user and for agents picking up old work.
