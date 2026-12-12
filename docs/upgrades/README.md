@@ -22,6 +22,11 @@ Ground rules every item keeps to: self-hosted, no subscriptions, no outside serv
 | Next | [10. Tests in CI and published images](#10-tests-in-ci-and-published-images) | Operations | S |
 | Next | [11. Activity log](#11-activity-log) | Security | S |
 | Done (v1.9.0) | [21. Faster loading for friends abroad](#21-faster-loading-for-friends-abroad) | Operations | S |
+| Next | [22. Error reports from browsers](#22-error-reports-from-browsers) | Operations | S |
+| Next | [23. Name suggestions for @mentions](#23-name-suggestions-for-mentions) | Friends | S |
+| Next | [24. Download or delete your own data](#24-download-or-delete-your-own-data) | Security | M |
+| Later | [25. Search for everyone](#25-search-for-everyone) | Reviewing | M |
+| Later | [26. "Seen by" on reviews](#26-seen-by-on-reviews) | Friends | S |
 | Later | [12. Friend voting and reactions](#12-friend-voting-and-reactions) | Friends | M |
 | Later | [13. Blind A/B comparisons](#13-blind-ab-comparisons) | Reviewing | M |
 | Later | [14. Review checklists from the art bible](#14-review-checklists-from-the-art-bible) | Reviewing | M |
@@ -111,3 +116,21 @@ Ground rules every item keeps to: self-hosted, no subscriptions, no outside serv
 
 ### 21. Faster loading for friends abroad
 **Done in v1.9.0.** Main JavaScript download 1.5 MB to 133 KB gzipped; 3D viewer split out (297 KB gzipped, on demand). **Next · S.** Added 2026-12-12: friends in the UK and Sweden find the site slow over Funnel. Waits until the release in progress is out. Three changes: compress responses with gzip (the 1.5 MB JavaScript bundle drops to about 420 KB); send `Cache-Control: public, max-age=31536000, immutable` on `/assets` (file names are content-hashed) and sensible caching on media and thumbnails, which are `no-cache` or uncached today; and load `@google/model-viewer` only when a 3D model is shown instead of in the main bundle. Measure page load from outside the tailnet before and after. A CDN or a server in Europe is out of scope here and would need its own decision. **Why:** every page load crosses the Atlantic, so cutting the bytes and repeat downloads is the cheapest fix.
+
+## Added 2026-12-12
+
+### 22. Error reports from browsers
+**Next · S.** When the page breaks in someone's browser (a script error, a failed load, a crash in a view), send a short report to the hub: the error message and stack, the page, the browser and screen size, the version, and who was signed in. Stored on the server, never sent anywhere else, grouped by message with a count, shown to the site admin on the admin page with **Mark fixed**. Rate-limited per browser, kept 30 days, no screenshots or page contents. **Why:** problems on friends' phones and browsers abroad are otherwise invisible; this pairs with the mobile work in item 7.
+
+### 23. Name suggestions for @mentions
+**Next · S.** Typing `@` in a reply suggests the people who can see that item (name and username), filtered as you type, picked with the arrow keys and Enter or a tap. Uses the same list the server checks mentions against. **Why:** mentions (v1.10.0) only work when the username is spelled exactly; today a typo silently mentions no one.
+
+### 24. Download or delete your own data
+**Next · M.** In the account menu: **Download my data** (a zip of your account details, feedback, redlines, replies, ideas, Community Hub posts and comments with their files, and your notification settings, as JSON plus the files), and **Delete my account** (asks for your password; removes your account, sessions, notifications and Community Hub posts; your feedback, redlines, replies and ideas on others' games stay but show "Deleted user", so creators' history and agents' records still make sense). The site admin sees deleted accounts in the users list. **Why:** friends in the UK and Sweden have these rights under UK GDPR and the EU GDPR, and it's good practice for anyone.
+
+### 25. Search for everyone
+**Later · M.** The ⌘K search is for game owners only. Open it to everyone signed in, searching only what they can see: review titles and notes, feedback, redlines' comments, replies, ideas and Community Hub posts, with results grouped by kind and linked to the item. SQLite full-text search (FTS5), no outside service. **Why:** friends on several games can't find "that comment about the bank" today.
+
+### 26. "Seen by" on reviews
+**Later · S.** Record when each signed-in person first opens a review (not guests on share links, not agents) and show the game's owner a "Seen by" row with names and times. Each person can turn off being shown in their notification settings. **Why:** tells you who has looked and who to nudge, without asking in chat.
+
