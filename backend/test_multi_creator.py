@@ -21,7 +21,7 @@ def make_client(tmp_dir: Path, quota_mb: int = 1, max_file_mb: int = 1):
     if backend_dir not in sys.path:
         sys.path.insert(0, backend_dir)
 
-    for mod_name in ("db", "auth", "app"):
+    for mod_name in ("db", "security", "backup", "auth", "app"):
         if mod_name in sys.modules:
             importlib.reload(sys.modules[mod_name])
     import db
@@ -37,7 +37,7 @@ def run_all_tests() -> None:
         client = make_client(tmp, quota_mb=1, max_file_mb=1)
 
         # 1. Setup Site Admin (Alice)
-        r = client.post("/api/auth/setup", json={"username": "alice", "display_name": "Alice", "password": "password123"})
+        r = client.post("/api/auth/setup", json={"username": "alice", "display_name": "Alice", "password": "amber-otter-lantern-42"})
         assert r.status_code == 200, r.text
         alice_key = r.json()["api_key"]
         alice_cookies = dict(client.cookies)
@@ -67,7 +67,7 @@ def run_all_tests() -> None:
         r = client.post(
             "/api/admin/users",
             cookies=alice_cookies,
-            json={"username": "bob", "display_name": "Bob", "password": "password123", "can_create_projects": False},
+            json={"username": "bob", "display_name": "Bob", "password": "amber-otter-lantern-42", "can_create_projects": False},
         )
         assert r.status_code == 200, r.text
         bob_id = r.json()["user"]["id"]
@@ -76,7 +76,7 @@ def run_all_tests() -> None:
         r = client.post(
             "/api/admin/users",
             cookies=alice_cookies,
-            json={"username": "carol", "display_name": "Carol", "password": "password123", "can_create_projects": True},
+            json={"username": "carol", "display_name": "Carol", "password": "amber-otter-lantern-42", "can_create_projects": True},
         )
         assert r.status_code == 200, r.text
         carol_id = r.json()["user"]["id"]
@@ -92,7 +92,7 @@ def run_all_tests() -> None:
 
         # 3. Bob logs in (Creator OFF) -> cannot create projects or API keys
         bob_client = TestClient(client.app)
-        r = bob_client.post("/api/auth/login", json={"username": "bob", "password": "password123"})
+        r = bob_client.post("/api/auth/login", json={"username": "bob", "password": "amber-otter-lantern-42"})
         assert r.status_code == 200, r.text
         assert r.json()["actor"]["can_create_projects"] is False
 
@@ -160,7 +160,7 @@ def run_all_tests() -> None:
 
         # 6. Private-until-shared check: Carol CANNOT see Bob's game or Alice's game
         carol_client = TestClient(client.app)
-        r = carol_client.post("/api/auth/login", json={"username": "carol", "password": "password123"})
+        r = carol_client.post("/api/auth/login", json={"username": "carol", "password": "amber-otter-lantern-42"})
         assert r.status_code == 200
         r = carol_client.get("/api/projects")
         assert r.status_code == 200 and r.json()["projects"] == []

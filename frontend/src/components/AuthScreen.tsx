@@ -22,8 +22,8 @@ export function AuthScreen({ needsSetup, shareError, onAuthenticated }: AuthScre
   const handleSetup = async (e: React.FormEvent) => {
     e.preventDefault()
     if (busy) return
-    if (password.length < 6) {
-      setErr('Password must be at least 6 characters.')
+    if (password.length < 15) {
+      setErr('Password must be at least 15 characters. A few random words work well.')
       return
     }
     if (password !== confirmPw) {
@@ -156,7 +156,7 @@ export function AuthScreen({ needsSetup, shareError, onAuthenticated }: AuthScre
             autoComplete={needsSetup ? 'new-password' : 'current-password'}
             value={password}
             onChange={(e) => setPassword(e.target.value)}
-            placeholder={needsSetup ? 'At least 6 characters' : 'Password'}
+            placeholder={needsSetup ? 'At least 15 characters' : 'Password'}
           />
         </label>
 

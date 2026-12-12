@@ -11,6 +11,7 @@ Any AI agent (Claude Code, Antigravity, OpenCode, or custom scripts) can upload 
 - **Structured feedback & inbox:** Multi-choice questions with agent proposals, Pow Wow flags, decisions, tickets, and an `/api/inbox` + `/api/inbox/ack` + SSE `/api/events` workflow for zero-polling agent pickup.
 - **Multi-creator community hub & sharing (v1.3.0):** Site Admin + per-user Creator toggle (`can_create_projects`), per-game ownership (private until shared), user-scoped or game-locked `X-API-Key` Agent API keys so friends' AI agents can only access their own games, per-game storage quotas (`500 MB` default, `100 MB` max file), scoped Share Links (`viewer` / `commenter`), and attributed friend ideas in the triage queue with 1-click **Send to Agent**.
 - **Trusted commenters (v1.4.0):** a game owner can give a named user `trusted` access instead of `commenter`. Their feedback, redlines and ideas are still marked as friend input and don't change a review's status, but they go straight into the owner's `/api/inbox` without the **Send to Agent** step. Share links can't be trusted.
+- **Login security & backups (v1.5.0):** passwords follow NIST SP 800-63B-4 (15+ characters, no composition rules, checked against a list of common and leaked passwords), stored with Argon2id (older hashes upgrade at next sign-in), failed sign-ins limited per IP and per account and kept across restarts, optional refusal of passwords over plain HTTP, accounts asked to choose a new password when theirs is weak or was set by the admin. Nightly backups with daily/weekly retention, unchanged media hard-linked between backups, and **Back up now** on the admin Server Storage tab.
 
 Proposed future features and their plans: [docs/upgrades/](docs/upgrades/README.md).
 
@@ -37,12 +38,18 @@ Persistent data (SQLite database, uploaded media, and composited redline PNGs) i
 | `REVIEW_HUB_DEFAULT_QUOTA_MB` | `500` | Default per-game media storage quota in MB for creator-owned games (`0` = unlimited) |
 | `REVIEW_HUB_MAX_FILE_MB` | `100` | Max single uploaded file size in MB |
 | `REVIEW_HUB_TRUST_PROXY` | `auto` | Client IP for login rate limiting: `auto` uses the last `X-Forwarded-For` entry (set by Tailscale Funnel, Caddy, Nginx), `cloudflare` also trusts `CF-Connecting-IP`, `false` ignores proxy headers |
+| `REVIEW_HUB_PLAIN_HTTP_PASSWORDS` | `allow` | `deny` refuses sign-in, setup and password changes over plain HTTP unless the direct peer is on a trusted network |
+| `REVIEW_HUB_TRUSTED_NETWORKS` | *(localhost only)* | Comma-separated networks allowed to send passwords over plain HTTP with `deny`, e.g. `100.64.0.0/10` (Tailscale) and the Docker gateway range a same-host HTTPS proxy connects from |
+| `REVIEW_HUB_BACKUP_DIR` | *(off)* | Folder for automatic backups (mount it outside the data folder) |
+| `REVIEW_HUB_BACKUP_HOUR` | `3` | Local hour for the nightly backup |
+| `REVIEW_HUB_BACKUP_KEEP_DAILY` / `_WEEKLY` | `7` / `4` | How many daily and weekly backups to keep |
 | `REVIEW_HUB_CORS_ORIGINS` | *(same-origin)* | Optional comma-separated CORS origins (leave unset for same-origin only) |
 
 ## Quick API Reference
 
 | Method & Path | Purpose |
 |---|---|
+| `GET/POST /api/admin/backups` | Site Admin: backup status, or run a backup now |
 | `GET /api/health` | Health check & version |
 | `GET /api/agent-guide` | Plain-Markdown entrypoint & API cheat sheet for any AI agent (also `/agent-guide.md`) |
 | `GET /api/projects` | List projects and Needs-You counts |

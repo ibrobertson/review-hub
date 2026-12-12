@@ -283,6 +283,7 @@ export default function App() {
 
   // Modals & drawers
   const [passwordOpen, setPasswordOpen] = useState(false)
+  const [passwordLater, setPasswordLater] = useState(false)
   const [ticketModalCtx, setTicketModalCtx] = useState<{
     open: boolean
     mediaFilename?: string
@@ -1815,9 +1816,17 @@ export default function App() {
       )}
 
       <PasswordModal
-        open={passwordOpen}
+        open={passwordOpen || (Boolean(auth.user?.must_change_password) && !passwordLater)}
+        required={Boolean(auth.user?.must_change_password)}
         username={auth.user?.username || ''}
-        onClose={() => setPasswordOpen(false)}
+        onClose={() => {
+          setPasswordOpen(false)
+          if (auth.user?.must_change_password) {
+            // Re-read the account: if the password was changed the flag is gone; if "Later", ask again next visit.
+            setPasswordLater(true)
+            api.getMe().then(setAuth).catch(() => {})
+          }
+        }}
       />
 
       {canSubmitTicketOnActiveProject && (

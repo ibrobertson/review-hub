@@ -211,6 +211,14 @@ CREATE TABLE IF NOT EXISTS share_links (
     created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_shares_scope ON share_links(scope_type, scope_value);
+
+CREATE TABLE IF NOT EXISTS login_failures (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    scope TEXT NOT NULL,
+    key TEXT NOT NULL,
+    at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_login_failures ON login_failures(scope, key, at);
 """
 
 
@@ -239,6 +247,8 @@ def init_db() -> None:
         _ensure_column(conn, "projects", "owner_user_id", "INTEGER REFERENCES users(id) ON DELETE SET NULL")
         _ensure_column(conn, "projects", "storage_quota_mb", f"INTEGER NOT NULL DEFAULT {DEFAULT_QUOTA_MB}")
         _ensure_column(conn, "api_keys", "project_slug", "TEXT NOT NULL DEFAULT ''")
+        # v1.5.0: ask the user to pick a new password at next sign-in
+        _ensure_column(conn, "users", "must_change_password", "INTEGER NOT NULL DEFAULT 0")
         # Auth / author / advisory columns on feedback_entries, redlines & tickets
         for tbl in ("feedback_entries", "redlines", "tickets"):
             _ensure_column(conn, tbl, "author_name", "TEXT NOT NULL DEFAULT ''")

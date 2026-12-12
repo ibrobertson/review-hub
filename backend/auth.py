@@ -16,16 +16,20 @@ from typing import Any
 from fastapi import HTTPException, Request, Response
 
 from db import DEFAULT_QUOTA_MB, MAX_FILE_MB, utc_now
+from security import (  # noqa: F401  (re-exported for app.py)
+    check_login_rate_limit,
+    clear_login_failures,
+    hash_password,
+    record_login_failure,
+    verify_password,
+)
 
 SESSION_COOKIE = "rh_session"
 SHARE_COOKIE = "rh_share"
 SESSION_DAYS = 30
 USERNAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{1,31}$")
 
-# Lightweight in-memory login rate limiter: ip -> list[monotonic timestamps]
-_login_failures: dict[str, list[float]] = {}
-LOGIN_WINDOW_SEC = 300
-LOGIN_MAX_FAILURES = 12
+
 
 
 @dataclass
@@ -52,6 +56,7 @@ class Actor:
     share_label: str = ""
     grants: list[Grant] = field(default_factory=list)
     owned_projects: set[str] = field(default_factory=set)
+    must_change_password: bool = False
 
     @property
     def is_site_admin(self) -> bool:
@@ -78,27 +83,6 @@ class Actor:
 
 def sha256_hex(raw: str) -> str:
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
-
-
-def hash_password(password: str) -> str:
-    salt = secrets.token_bytes(16)
-    n, r, p = 16384, 8, 1
-    dk = hashlib.scrypt(password.encode("utf-8"), salt=salt, n=n, r=r, p=p, dklen=32)
-    return f"scrypt${n}${r}${p}${base64.b64encode(salt).decode()}${base64.b64encode(dk).decode()}"
-
-
-def verify_password(password: str, stored: str) -> bool:
-    try:
-        parts = stored.split("$")
-        if len(parts) != 6 or parts[0] != "scrypt":
-            return False
-        n, r, p = int(parts[1]), int(parts[2]), int(parts[3])
-        salt = base64.b64decode(parts[4])
-        expected = base64.b64decode(parts[5])
-        actual = hashlib.scrypt(password.encode("utf-8"), salt=salt, n=n, r=r, p=p, dklen=len(expected))
-        return hmac.compare_digest(actual, expected)
-    except Exception:
-        return False
 
 
 def normalize_username(raw: str) -> str:
@@ -131,25 +115,6 @@ def get_client_ip(request: Request) -> str:
             if last:
                 return last
     return request.client.host if request.client else "unknown"
-
-
-def check_login_rate_limit(client_ip: str) -> None:
-    now = time.monotonic()
-    recent = [t for t in _login_failures.get(client_ip, []) if now - t < LOGIN_WINDOW_SEC]
-    _login_failures[client_ip] = recent
-    if len(recent) >= LOGIN_MAX_FAILURES:
-        raise HTTPException(429, "Too many failed login attempts. Please wait a few minutes and try again.")
-
-
-def record_login_failure(client_ip: str) -> None:
-    now = time.monotonic()
-    recent = [t for t in _login_failures.get(client_ip, []) if now - t < LOGIN_WINDOW_SEC]
-    recent.append(now)
-    _login_failures[client_ip] = recent
-
-
-def clear_login_failures(client_ip: str) -> None:
-    _login_failures.pop(client_ip, None)
 
 
 def is_https_request(request: Request) -> bool:
@@ -282,6 +247,7 @@ def build_user_actor(conn: sqlite3.Connection, user_row: sqlite3.Row) -> Actor:
         can_create_projects=can_create,
         grants=grants,
         owned_projects=owned,
+        must_change_password=bool(dict(user_row).get("must_change_password", 0)),
     )
 
 
@@ -526,6 +492,7 @@ def serialize_actor(actor: Actor, conn: sqlite3.Connection) -> dict[str, Any]:
             "display_name": actor.display_name,
             "role": "owner" if is_admin else actor.kind,
             "can_create_projects": can_create,
+            "must_change_password": actor.must_change_password,
         }
         if actor.is_authenticated
         else None,

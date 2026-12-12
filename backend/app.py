@@ -64,9 +64,11 @@ from db import (
     project_storage_bytes,
     utc_now,
 )
+from backup import backup_dir, backup_overview, nightly_loop, run_backup
+from security import password_needs_rehash, password_problem, require_good_password, require_protected_channel
 from media_utils import classify_kind, composite_redline, inspect_media, save_data_url_image
 
-VERSION = os.environ.get("REVIEW_HUB_VERSION", "1.3.2")
+VERSION = os.environ.get("REVIEW_HUB_VERSION", "1.5.0")
 STATIC_DIR = Path(os.environ.get("REVIEW_HUB_STATIC", Path(__file__).resolve().parent.parent / "frontend" / "dist"))
 
 app = FastAPI(title="Review Hub", version=VERSION)
@@ -197,8 +199,10 @@ async def _write_upload_limited(
 
 
 @app.on_event("startup")
-def on_startup() -> None:
+async def on_startup() -> None:
     init_db()
+    if backup_dir() is not None:
+        app.state.backup_task = asyncio.create_task(nightly_loop())
 
 
 def norm_review_id(s: Any) -> str:
@@ -908,10 +912,10 @@ def auth_me(request: Request) -> dict[str, Any]:
 
 @app.post("/api/auth/setup")
 def auth_setup(body: SetupOwnerIn, request: Request, response: Response) -> dict[str, Any]:
+    require_protected_channel(request)
     username = normalize_username(body.username)
-    if len(body.password) < 6:
-        raise HTTPException(400, "Password must be at least 6 characters.")
     display_name = body.display_name.strip() or username
+    require_good_password(body.password, username, display_name)
     with get_conn() as conn:
         if has_any_users(conn):
             raise HTTPException(409, "Owner account already exists. Please log in.")
@@ -944,15 +948,22 @@ def auth_setup(body: SetupOwnerIn, request: Request, response: Response) -> dict
 
 @app.post("/api/auth/login")
 def auth_login(body: LoginIn, request: Request, response: Response) -> dict[str, Any]:
+    require_protected_channel(request)
     client_ip = get_client_ip(request)
-    check_login_rate_limit(client_ip)
     username = body.username.strip().lower()
+    check_login_rate_limit(client_ip, username)
     with get_conn() as conn:
         row = conn.execute("SELECT * FROM users WHERE username = ? AND active = 1", (username,)).fetchone()
         if not row or not verify_password(body.password, row["password_hash"]):
-            record_login_failure(client_ip)
+            record_login_failure(client_ip, username)
             raise HTTPException(401, "Invalid username or password")
-        clear_login_failures(client_ip)
+        clear_login_failures(client_ip, username)
+        if password_needs_rehash(row["password_hash"]):
+            # Upgrade older scrypt hashes to Argon2id now that we have the password
+            conn.execute("UPDATE users SET password_hash = ? WHERE id = ?", (hash_password(body.password), row["id"]))
+        if password_problem(body.password, row["username"], row["display_name"]):
+            conn.execute("UPDATE users SET must_change_password = 1 WHERE id = ?", (row["id"],))
+        row = conn.execute("SELECT * FROM users WHERE id = ?", (row["id"],)).fetchone()
         sess = create_session(conn, row["id"])
         set_session_cookie(response, request, sess)
         actor = build_user_actor(conn, row)
@@ -977,21 +988,24 @@ def auth_change_password(body: PasswordChangeIn, request: Request) -> dict[str, 
     the login rate limit, and every other browser session of the account is
     signed out (the one making the change stays signed in).
     """
-    if len(body.new_password) < 6:
-        raise HTTPException(400, "New password must be at least 6 characters.")
+    require_protected_channel(request)
     client_ip = get_client_ip(request)
     with get_conn() as conn:
         actor = resolve_actor(request, conn)
         if not actor.user_id or actor.kind not in ("owner", "friend"):
             raise HTTPException(401, "Sign in to change your password.")
-        check_login_rate_limit(client_ip)
+        check_login_rate_limit(client_ip, actor.username)
         row = conn.execute("SELECT * FROM users WHERE id = ?", (actor.user_id,)).fetchone()
         if not row or not verify_password(body.current_password, row["password_hash"]):
-            record_login_failure(client_ip)
+            record_login_failure(client_ip, actor.username)
             raise HTTPException(400, "Current password is incorrect")
         if body.new_password == body.current_password:
             raise HTTPException(400, "The new password is the same as the current one.")
-        conn.execute("UPDATE users SET password_hash = ? WHERE id = ?", (hash_password(body.new_password), actor.user_id))
+        require_good_password(body.new_password, row["username"], row["display_name"])
+        conn.execute(
+            "UPDATE users SET password_hash = ?, must_change_password = 0 WHERE id = ?",
+            (hash_password(body.new_password), actor.user_id),
+        )
         current = request.cookies.get(SESSION_COOKIE, "").strip()
         conn.execute(
             "DELETE FROM sessions WHERE user_id = ? AND token_hash != ?",
@@ -1119,10 +1133,10 @@ def admin_list_users(request: Request) -> dict[str, Any]:
 
 @app.post("/api/admin/users")
 def admin_create_user(body: CreateUserIn, request: Request) -> dict[str, Any]:
+    require_protected_channel(request)
     username = normalize_username(body.username)
-    if len(body.password) < 6:
-        raise HTTPException(400, "Password must be at least 6 characters.")
     display_name = body.display_name.strip() or username
+    require_good_password(body.password, username, display_name)
     with get_conn() as conn:
         actor = resolve_actor(request, conn)
         require_site_admin(actor)
@@ -1130,8 +1144,9 @@ def admin_create_user(body: CreateUserIn, request: Request) -> dict[str, Any]:
             raise HTTPException(409, f"Username '{username}' already exists")
         now = utc_now()
         cur = conn.execute(
-            """INSERT INTO users (username, display_name, password_hash, role, can_create_projects, active, created_at)
-               VALUES (?, ?, ?, 'friend', ?, 1, ?)""",
+            """INSERT INTO users (username, display_name, password_hash, role, can_create_projects, active, created_at,
+                                  must_change_password)
+               VALUES (?, ?, ?, 'friend', ?, 1, ?, 1)""",
             (username, display_name, hash_password(body.password), 1 if body.can_create_projects else 0, now),
         )
         uid = cur.lastrowid
@@ -1152,6 +1167,8 @@ def admin_create_user(body: CreateUserIn, request: Request) -> dict[str, Any]:
 
 @app.patch("/api/admin/users/{user_id}")
 def admin_update_user(user_id: int, body: UpdateUserIn, request: Request) -> dict[str, Any]:
+    if body.password is not None:
+        require_protected_channel(request)
     with get_conn() as conn:
         actor = resolve_actor(request, conn)
         require_site_admin(actor)
@@ -1172,9 +1189,15 @@ def admin_update_user(user_id: int, body: UpdateUserIn, request: Request) -> dic
                 (1 if body.can_create_projects else 0, user_id),
             )
         if body.password is not None:
-            if len(body.password) < 6:
-                raise HTTPException(400, "Password must be at least 6 characters.")
-            conn.execute("UPDATE users SET password_hash = ? WHERE id = ?", (hash_password(body.password), user_id))
+            require_good_password(body.password, row["username"], row["display_name"])
+            is_self = user_id == actor.user_id
+            # Someone else chose this password, so the user picks their own at next sign-in.
+            conn.execute(
+                "UPDATE users SET password_hash = ?, must_change_password = ? WHERE id = ?",
+                (hash_password(body.password), 0 if is_self else 1, user_id),
+            )
+            if not is_self:
+                conn.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,))
         updated = conn.execute(
             "SELECT id, username, display_name, role, can_create_projects, active, created_at FROM users WHERE id = ?",
             (user_id,),
@@ -1480,6 +1503,28 @@ def admin_revoke_api_key(key_id: int, request: Request) -> dict[str, Any]:
             raise HTTPException(403, "You can only revoke your own API keys")
         conn.execute("UPDATE api_keys SET revoked = 1 WHERE id = ?", (key_id,))
         return {"revoked": key_id}
+
+
+@app.get("/api/admin/backups")
+def admin_backups(request: Request) -> dict[str, Any]:
+    with get_conn() as conn:
+        actor = resolve_actor(request, conn)
+        require_site_admin(actor)
+    return backup_overview()
+
+
+@app.post("/api/admin/backups")
+async def admin_backup_now(request: Request) -> dict[str, Any]:
+    with get_conn() as conn:
+        actor = resolve_actor(request, conn)
+        require_site_admin(actor)
+    if backup_dir() is None:
+        raise HTTPException(400, "Backups are off: set REVIEW_HUB_BACKUP_DIR.")
+    try:
+        status = await asyncio.to_thread(run_backup, "manual")
+    except RuntimeError as exc:
+        raise HTTPException(409, str(exc))
+    return {"backup": status, **backup_overview()}
 
 
 @app.get("/api/agent-guide", response_class=PlainTextResponse)

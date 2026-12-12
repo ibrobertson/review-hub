@@ -325,6 +325,7 @@ export interface AuthState {
     display_name: string
     role: string
     can_create_projects?: boolean
+    must_change_password?: boolean
   } | null
   share: {
     id: number
@@ -397,4 +398,30 @@ export interface ApiKeyRecord {
   last_used_at: string
   revoked: boolean
   created_at: string
+}
+
+export interface BackupStatus {
+  ok: boolean
+  reason: string
+  name?: string
+  started_at: string
+  finished_at?: string
+  files?: number
+  files_linked?: number
+  bytes_copied?: number
+  removed?: string[]
+  seconds?: number
+  error?: string
+}
+
+export interface BackupOverview {
+  enabled: boolean
+  dir?: string
+  hour?: number
+  keep_daily?: number
+  keep_weekly?: number
+  running?: boolean
+  last: BackupStatus | null
+  backups: { name: string }[]
+  total_bytes?: number
 }

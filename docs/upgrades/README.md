@@ -8,8 +8,8 @@ Ground rules every item keeps to: self-hosted, no subscriptions, no outside serv
 
 | When | Item | Area | Size |
 |---|---|---|---|
-| Now | [1. Automatic backups with retention](#1-automatic-backups-with-retention) | Operations | S |
-| Now | [2. Login security, phase 1](#2-login-security) | Security | S |
+| Done (v1.5.0) | [1. Automatic backups with retention](#1-automatic-backups-with-retention) | Operations | S |
+| Done (v1.5.0) | [2. Login security, phase 1](#2-login-security) | Security | S |
 | Now | [3. Signed-in devices and key hygiene](#3-signed-in-devices-and-key-hygiene) | Security | S |
 | Now | [4. Conversation on feedback](#4-conversation-on-feedback) | Friends | M |
 | Now | [5. In-app notifications](#5-in-app-notifications) | Friends | M |

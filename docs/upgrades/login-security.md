@@ -1,6 +1,6 @@
 # Upgrade plan: login security
 
-Status: **proposed, not started** (written 2026-12-12). A later version can pick this up as-is.
+Status: **Phase 1 done in v1.5.0** (2026-12-12). Phase 2 (passkeys, invite links) not started.
 
 Goal: bring Review Hub's sign-in to current best practice. Passkeys become the main way in; passwords stay as a backup and follow NIST SP 800-63B-4 (final, August 2025) and the OWASP Password Storage Cheat Sheet.
 

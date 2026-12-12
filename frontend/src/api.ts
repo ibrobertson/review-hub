@@ -3,6 +3,7 @@ import type {
   AnswerItem,
   ApiKeyRecord,
   AuthState,
+  BackupOverview,
   BoardPayload,
   DecisionItem,
   DirectoryUser,
@@ -121,6 +122,8 @@ export const api = {
   revokeShare: (shareId: number) =>
     req<{ revoked: number }>(`/api/admin/shares/${shareId}`, { method: 'DELETE' }),
 
+  getBackups: () => req<BackupOverview>('/api/admin/backups'),
+  runBackup: () => req<BackupOverview>('/api/admin/backups', { method: 'POST' }),
   listApiKeys: (allKeys = false) =>
     req<{ api_keys: ApiKeyRecord[] }>(`/api/admin/api-keys${allKeys ? '?all_keys=true' : ''}`),
   createApiKey: (name: string, projectSlug = '') =>

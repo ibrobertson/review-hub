@@ -6,11 +6,13 @@ interface Props {
   open: boolean
   username: string
   onClose: () => void
+  /** Set when the account must choose a new password (too short, common, or set by the admin). */
+  required?: boolean
 }
 
-const MIN_LENGTH = 6
+const MIN_LENGTH = 15
 
-export function PasswordModal({ open, username, onClose }: Props) {
+export function PasswordModal({ open, username, onClose, required = false }: Props) {
   const [current, setCurrent] = useState('')
   const [next, setNext] = useState('')
   const [confirm, setConfirm] = useState('')
@@ -74,6 +76,13 @@ export function PasswordModal({ open, username, onClose }: Props) {
         </div>
 
         <div className="modal-body">
+          {required && !done && (
+            <p style={{ margin: '0 0 12px', fontSize: 12.5, lineHeight: 1.5 }}>
+              Please choose a new password. Yours was set by the site admin, or doesn’t meet the new rules: at least{' '}
+              {MIN_LENGTH} characters and not a common or leaked password. A few random words work well, and your
+              browser’s password manager can suggest one.
+            </p>
+          )}
           {done ? (
             <div style={{ display: 'grid', gap: 12 }}>
               <p style={{ display: 'flex', alignItems: 'center', gap: 8, margin: 0 }}>
@@ -113,7 +122,7 @@ export function PasswordModal({ open, username, onClose }: Props) {
                   minLength={MIN_LENGTH}
                   value={next}
                   onChange={(e) => setNext(e.target.value)}
-                  placeholder={`At least ${MIN_LENGTH} characters; longer is safer`}
+                  placeholder={`At least ${MIN_LENGTH} characters, e.g. a few random words`}
                   style={input}
                 />
               </label>
@@ -135,7 +144,7 @@ export function PasswordModal({ open, username, onClose }: Props) {
               )}
               <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
                 <button type="button" className="btn ghost" onClick={close} disabled={busy}>
-                  Cancel
+                  {required ? 'Later' : 'Cancel'}
                 </button>
                 <button type="submit" className="btn primary" disabled={busy}>
                   {busy ? 'Saving…' : 'Change password'}

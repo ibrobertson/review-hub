@@ -15,6 +15,7 @@ import {
 } from 'lucide-react'
 import type {
   AdminProjectRecord,
+  BackupOverview,
   ApiKeyRecord,
   AuthState,
   DirectoryUser,
@@ -694,7 +695,7 @@ export function AdminView({ auth, projects, reviews, onFlash, onProjectsChanged 
               <input
                 required
                 type="password"
-                placeholder="Temporary password (6+ chars)"
+                placeholder="Temporary password (15+ chars, they change it at first sign-in)"
                 value={newUser.password}
                 onChange={(e) => setNewUser({ ...newUser, password: e.target.value })}
                 style={{ padding: '7px 9px', minWidth: 185 }}
@@ -766,10 +767,16 @@ export function AdminView({ auth, projects, reviews, onFlash, onProjectsChanged 
                         <button
                           className="btn ghost sm"
                           onClick={async () => {
-                            const pw = window.prompt(`New password for @${u.username} (6+ chars):`)
+                            const pw = window.prompt(
+                              `Temporary password for @${u.username} (15+ characters). They'll be asked to choose their own at next sign-in, and their other sessions are signed out.`,
+                            )
                             if (!pw) return
-                            await api.updateUser(u.id, { password: pw })
-                            onFlash(`Password updated for @${u.username}`)
+                            try {
+                              await api.updateUser(u.id, { password: pw })
+                              onFlash(`Password updated for @${u.username}`)
+                            } catch (ex) {
+                              setErr(ex instanceof Error ? ex.message.replace(/^\d{3}: /, '') : 'Could not set the password.')
+                            }
                           }}
                         >
                           Reset PW
@@ -923,6 +930,7 @@ export function AdminView({ auth, projects, reviews, onFlash, onProjectsChanged 
         </>
       ) : tab === 'storage' && isSiteAdmin ? (
         <>
+          <BackupsPanel onFlash={onFlash} />
           <div className="kpis" style={{ marginBottom: 18 }}>
             <div className="kpi">Total Games<b className="mono">{adminProjects.length}</b></div>
             <div className="kpi">Server Media Used<b className="mono">{formatBytes(serverTotalBytes)}</b></div>
@@ -1018,5 +1026,72 @@ export function AdminView({ auth, projects, reviews, onFlash, onProjectsChanged 
         </>
       ) : null}
     </>
+  )
+}
+
+function BackupsPanel({ onFlash }: { onFlash: (msg: string) => void }) {
+  const [info, setInfo] = useState<BackupOverview | null>(null)
+  const [busy, setBusy] = useState(false)
+  const [err, setErr] = useState('')
+
+  useEffect(() => {
+    api.getBackups().then(setInfo).catch((ex) => setErr(String(ex)))
+  }, [])
+
+  const runNow = async () => {
+    setBusy(true)
+    setErr('')
+    try {
+      const res = await api.runBackup()
+      setInfo(res)
+      onFlash('Backup finished')
+    } catch (ex) {
+      setErr(ex instanceof Error ? ex.message.replace(/^\d{3}: /, '') : 'Backup failed')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const last = info?.last
+  return (
+    <div className="panel" style={{ padding: 16, marginBottom: 18 }}>
+      <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginBottom: 8 }}>
+        <div className="eyebrow" style={{ margin: 0 }}>Backups</div>
+        {info?.enabled && (
+          <button className="btn sm" style={{ marginLeft: 'auto' }} onClick={runNow} disabled={busy || info.running}>
+            <HardDrive size={12} /> {busy || info.running ? 'Backing up…' : 'Back up now'}
+          </button>
+        )}
+      </div>
+      {!info ? (
+        <p className="muted" style={{ fontSize: 12, margin: 0 }}>{err || 'Loading…'}</p>
+      ) : !info.enabled ? (
+        <p className="muted" style={{ fontSize: 12, margin: 0 }}>
+          Automatic backups are off. Set <code>REVIEW_HUB_BACKUP_DIR</code> to a folder outside the data folder to turn them on.
+        </p>
+      ) : (
+        <div style={{ display: 'grid', gap: 6, fontSize: 12 }}>
+          <div>
+            Every night at {String(info.hour).padStart(2, '0')}:00, keeping {info.keep_daily} daily and {info.keep_weekly} weekly
+            copies in <code>{info.dir}</code>. {info.backups.length} kept, {formatBytes(info.total_bytes || 0)} on disk.
+          </div>
+          {last ? (
+            last.ok ? (
+              <div style={{ color: 'var(--green)' }}>
+                Last backup {last.finished_at?.replace('T', ' ')} ({last.reason}): {last.files} files,{' '}
+                {formatBytes(last.bytes_copied || 0)} copied, the rest unchanged and linked, {last.seconds}s.
+              </div>
+            ) : (
+              <div style={{ color: 'var(--red)' }}>
+                Last backup FAILED {last.finished_at?.replace('T', ' ')}: {last.error}
+              </div>
+            )
+          ) : (
+            <div className="muted">No backup yet.</div>
+          )}
+          {err && <div style={{ color: 'var(--red)' }}>{err}</div>}
+        </div>
+      )}
+    </div>
   )
 }
