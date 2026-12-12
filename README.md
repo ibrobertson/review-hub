@@ -17,6 +17,7 @@ Any AI agent (Claude Code, Antigravity, OpenCode, or custom scripts) can upload 
 - **Share from the full-screen viewer and Needs You (v1.7.1):** the image/clip viewer has a **Share** button next to **+ Ticket** (and on each saved redline), and each review waiting under *Needs You* has one too. Posting keeps you where you were.
 - **Signed-in devices and agent key hygiene (v1.8.0):** a **Signed-in devices** window in the sidebar lists each browser signed in to your account (browser, device type, last active) with **Sign out** per device and **Sign out all other devices**. Agent API keys can be created to expire after 30 days, 90 days or 1 year (default never); expired keys are refused, and keys unused for 60+ days are flagged on the Agent API Keys page.
 - **v1.8.1:** the sidebar logo reads **ReviewStudio**, and the phone-menu buttons (☰ and the sidebar's ✕) no longer show, doing nothing, on wide windows.
+- **Faster loading (v1.9.0):** text responses are gzipped (the app's JavaScript drops from about 1.5 MB to 133 KB), hashed assets are cached for a year, uploaded media and thumbnails for a week in the viewer's browser, and the 3D model viewer loads only when a model is shown.
 
 Proposed future features and their plans: [docs/upgrades/](docs/upgrades/README.md).
 
