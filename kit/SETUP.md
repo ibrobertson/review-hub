@@ -32,7 +32,8 @@ copy):
 # Linux / macOS: from a clone of the Review Hub repo
 bash review-hub/kit/init.sh                 # copies kit/ to ~/claude-gamedev-kit
 # or, with only a running hub's URL:
-mkdir -p ~/claude-gamedev-kit && curl -fsS http://your-hub:8085/kit.tar.gz | tar -xz -C ~/claude-gamedev-kit
+mkdir -p /tmp/kit-download && curl -fsS http://your-hub:8085/kit.tar.gz | tar -xz -C /tmp/kit-download
+bash /tmp/kit-download/claude-gamedev-kit/init.sh
 bash ~/claude-gamedev-kit/tools/install.sh
 ```
 ```powershell
