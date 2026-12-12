@@ -104,19 +104,18 @@ the form.
 Agents report "Toolkit proposal:" lines (new skill, tool, skill change, MCP
 connector, library; STUDIO.md "Growing the toolkit"). Collect them and check the
 claim and the risk yourself (licence, code execution, telemetry, cost).
-**Decide them yourself** (standing rule from the human, 2026-12-06: technical
-toolkit questions are approved unless they directly contradict our previous
-documentation): record `Toolkit decision: approved (producer, <date>, standing
+**Decide them yourself** (standing rule: technical toolkit questions are
+approved unless they directly contradict existing documentation): record `Toolkit decision: approved (producer, <date>, standing
 rule)` or `declined (producer, <date>): <why>` under the proposal, and list
 what you approved under "Done" in your report. Only a proposal that directly
 contradicts something documented (brief, STYLE.md, a recorded decision,
-STUDIO.md, a stated preference such as no paid subscriptions) goes to the
+STUDIO.md, a stated preference, e.g. a budget limit) goes to the
 human under "Needs you", saying what it contradicts (they can Approve,
 Decline or tick Pow Wow on the Reviews home); record theirs as
-`Toolkit decision: approved|declined (user, <date>): "<their words>"`. Once
+`Toolkit decision: approved|declined (the human, <date>)`. Once
 approved: make the
 change in the kit (skill, agent file, README, SETUP.md) or the game
-(`.mcp.json`), log it in the kit's `docs/TOOLKIT-LOG.md` with their words,
+(`.mcp.json`), log it in the kit's `docs/TOOLKIT-LOG.md`,
 rerun `tools/install.sh`, commit.
 
 ## Work orders
@@ -133,7 +132,7 @@ Copy `<kit>/templates/docs/studio/work-orders/WO-000-template.md` to
   gate is the human.
 - Set the board row to `ready`.
 
-## Token efficiency (standing rule, user 2026-12-07)
+## Token efficiency
 
 Every new agent starts cold: it reads CLAUDE.md, the docs, its work order
 and the code (roughly 20-40k tokens) before it does anything. That is worth
@@ -141,8 +140,8 @@ it for big isolated work and wasteful for small edits. So:
 - **Do small work yourself.** Anything under about half an hour of work
   (a data tweak, a spawn move, a decision written into docs, a status
   change, a one-file fix the design already settles) is done in the
-  producer session, not dispatched. Measured 2026-12-07: a fresh designer
-  spent 71k tokens on a spawn move worth about 10k.
+  producer session, not dispatched: a fresh agent can spend several times
+  what a small edit is worth just getting started.
 - **Continue, don't respawn.** A follow-up on an order (the user answered
   its review, a gate sent findings back) goes to the agent that did the
   work, through the harness's message/continue tool (Claude Code:
@@ -150,8 +149,8 @@ it for big isolated work and wasteful for small edits. So:
   fresh agent only when that one is gone, **or its context is past about
   150k tokens** (every step re-sends the whole context, so a long agent
   costs more per step than a fresh one costs to start); then point it at
-  the Progress section. Measured 2026-12-12: runs of 80+ steps were 15% of
-  runs and 50% of agent spend.
+  the Progress section. A few very long runs tend to dominate total agent
+  spend.
 - **Scale gates to risk.** `code-reviewer` for engine, physics, flow and
   other gameplay code; for a few changed values or a small diff, read the
   diff yourself and note it as the gate; docs-only changes need no code
@@ -173,19 +172,20 @@ it for big isolated work and wasteful for small edits. So:
   its default model (Sonnet), even for critical code; every *first* review
   of critical code stays on the strongest model.
 - **Dispatch only when the work order file and its worktree exist** and you
-  have checked both (2026-12-12: an artist started before its order was
-  written and spent 12k doing nothing).
+  have checked both (an agent started before its order exists spends
+  tokens doing nothing).
 - **Measure cost in cost units, not the harness's "tokens" figure.** The
   figure shown when an agent finishes is its final context size, not what
-  the run cost: a run that ended at 336k re-read 18.8M cached tokens (about
-  2.9M cost units: input 1, cached input 0.1, cache write 1.25, output 5).
+  the run cost: a long run re-reads its cached context at every step, so
+  its real cost is many times its final size (weigh input 1, cached input
+  0.1, cache write 1.25, output 5).
 - **The producer session itself**: start a fresh one each day or milestone
   from `docs/studio/PRODUCER-HANDOFF.md` (write it before ending a session),
-  and keep the harness's auto-compaction on (about 250k), not off. One
-  producer session that grew to 817k cost as much as nine tech-artist runs.
+  and keep the harness's auto-compaction on (about 250k), not off. A producer
+  session left to grow very large can cost as much as many agent runs.
 - **Run the producer on the machine that holds the game repo**, so agents
-  edit files directly. Working over SSH from another machine tripled failed
-  tool calls and skipped the game's own agent overrides.
+  edit files directly. Working over SSH from another machine causes many more
+  failed tool calls and skips the game's own agent overrides.
 
 ## Dispatch
 
@@ -206,8 +206,7 @@ that renders heavily on the engine machine unless lanes allow more. Set the
 rows to `in progress`. Don't predict results; wait for each report.
 While an order has a worktree, its work-order file lives on its branch:
 change its Status/Review rows and append decisions there (commit on the
-branch), not on main, or every merge conflicts on the header (four times on
-2026-12-07). Mirror only the Status row on main for `board.py`.
+branch), not on main, or every merge conflicts on the header (four times in one day). Mirror only the Status row on main for `board.py`.
 
 **Interrupted orders** (usage limit, crash): agents checkpoint as they go
 (WIP commits on the branch and a `## Progress (<agent>)` section in the work

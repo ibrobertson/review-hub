@@ -26,12 +26,12 @@ approved references, not against the previous round.
   and a dark background. *(Mend River trout fins, 2026-12-05)*
 - [ ] **Light painted into textures.** Lit tops, dark undersides, rim light
   or AO baked into a texture when STYLE.md says "Light in textures: none".
-  Look at the texture alone on a flat grey card. *(pine tufts, 2026-12-06)*
+  Look at the texture alone on a flat grey card. *(pine tufts)*
 - [ ] **Patterns that read as a texture**, not as the thing: tiling,
   camouflage blotches, regular stripes ("combs"), static caustic webs.
   *(riverbed A; procedural needle stripes; Voronoi caustics, 2026-12-05)*
 - [ ] **Stains and odd marks.** Isolated dark or coloured blotches (lichen,
-  moss, dirt) that read as damage or a bug. *(boulder lichen, 2026-12-06)*
+  moss, dirt) that read as damage or a bug. *(boulder lichen)*
 - [ ] **Too much surface noise.** Busy detail on things that should be quiet
   (STYLE.md's detail hierarchy). *(round-1 rocks "too detailed")*
 - [ ] **Colour drift.** Everything brown or orange because the warm light, a
@@ -44,7 +44,7 @@ approved references, not against the previous round.
   round clumps as broccoli. *(pines, 2026-12-05/06)*
 - [ ] **Wrong geometry for the material.** Natural stone with cubic or
   crystal facets and box corners reads as a mineral; real boulders mix hard
-  and soft edges. *(boulders, 2026-12-06)*
+  and soft edges. *(boulders)*
 - [ ] **Proportions against references.** Overlay or compare with the
   reference silhouette (`review_image.py silhouette`): thickness, taper,
   tail and fin sizes. *(trout too fat near the tail, 2026-12-05)*
@@ -57,11 +57,11 @@ approved references, not against the previous round.
 
 ## Density and coverage
 - [ ] **Sparse or bare areas.** Tops, edges, the far side, the base: are
-  they as full as the rest? Bare poles above a crown. *(pine tops, 2026-12-06)*
+  they as full as the rest? Bare poles above a crown. *(pine tops)*
 - [ ] **Overcorrected.** After a fix, did it swing to the other extreme (too
   dense to see any structure, too dark)? *(pines round 5)*
 - [ ] **Everything identical.** Several copies of an asset in shot: do they
-  vary (versions, scale, rotation, hue)? *(pines, 2026-12-06)*
+  vary (versions, scale, rotation, hue)? *(pines)*
 - [ ] **Speckled / pointillist.** Ground cover read as dots or blur (per-blade
   colour noise, self-shadowing layers, fat sparse blades) instead of a soft mass
   with patches. *(Mend River grass round 1, 2026-12-08)*
@@ -75,7 +75,7 @@ approved references, not against the previous round.
   surface? *(boulders, fish "feels like it's floating")*
 - [ ] **Foliage into the ground.** Trees and shrubs: the lowest foliage
   clears the ground everywhere under the crown (slopes too), with a little
-  bare trunk showing at the base. *(Mend River pines, 2026-12-07)*
+  bare trunk showing at the base. *(Mend River pines)*
 - [ ] **Medium not evident.** Underwater things need visible water around
   and above them (surface, tint, light), or they float in air.
 - [ ] **Scale.** Against the angler, the river width and other props.
@@ -96,14 +96,14 @@ approved references, not against the previous round.
   blocking. Add a shot rather than moving a fixed camera.
 - [ ] **Captions match the images.** Left-to-right order, version names,
   which file is which. Work out positions from the camera, don't assume.
-  *(pine lineup caption order, 2026-12-06)*
+  *(pine lineup caption order)*
 - [ ] **Placeholder or approved asset, said in the caption.** Every
   in-engine image says whether it shows the approved (Locked) asset or a
   placeholder. A placeholder change is never presented as a change to a
-  Locked element. *(Mend River WO-032 boulders, 2026-12-07)*
+  Locked element. *(Mend River WO-032 boulders)*
 - [ ] **Shaded and backlit.** For any alpha-card or shell asset, render one
   shot with the asset in shadow; near-black spiky silhouettes count as
-  "reads as something else". *(Mend River WO-035 grass, 2026-12-07)*
+  "reads as something else". *(Mend River WO-035 grass)*
 - [ ] **Captions claim only what the image shows.** A reference caption
   must not claim a look the image doesn't have ("painted", "quiet grey",
   "our boulder look"); check it against STYLE.md's not-this list, and show

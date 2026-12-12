@@ -70,7 +70,7 @@ function to fill. Rules:
   AO. Keep the value range in a texture narrow so the light does the
   modelling. **Only paint light in when STYLE.md says so** (its "Light in
   textures" line, e.g. a deliberately baked hand-painted look), and then
-  exactly as it specifies. (Mend River, 2026-12-06: pine tufts painted
+  exactly as it specifies. (Mend River: pine tufts painted
   lit-top/dark-bottom read wrong under the scene light.)
 - **Spell out techniques**, don't just name effects: "duplicate, scale 1.03,
   flip normals, black emissive back-face material" rather than "add an outline".

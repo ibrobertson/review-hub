@@ -723,7 +723,7 @@ def main(argv: list[str] | None = None) -> int:
         try:
             root = Path(subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True,
                                        text=True, check=True).stdout.strip())
-            for cand in (root / "reviews", root / "art/reviews"):  # art/reviews: before 2026-12-06
+            for cand in (root / "reviews", root / "art/reviews"):  # art/reviews: the older layout
                 if cand.is_dir():
                     a.archive = str(cand)
                     break

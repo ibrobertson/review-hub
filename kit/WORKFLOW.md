@@ -133,8 +133,8 @@ rules below. A milestone ends with the human's playtest.
 1. **References first** (`reference-study`, before every asset or asset
    type): search Sketchfab, Poly Haven and Wikimedia Commons (`tools/ref_search.py`), triage
    thumbnails, pick 5-8 references (mostly style matches and construction
-   answers), download (Poly Haven directly, Sketchfab via Claude in Chrome
-   with the human's login), inspect in Blender (`inspect_model.py` through
+   answers), download (Poly Haven directly; sites that need an account only with
+   the user's own login on a site they use, via Claude in Chrome), inspect in Blender (`inspect_model.py` through
    `remote_blender.sh`), write `art/reference/<asset>/STUDY.md`, review one
    large captioned image per reference with the human. References are
    **study only**: never ship their geometry or textures. Downloads stay on

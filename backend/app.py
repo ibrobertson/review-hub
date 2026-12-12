@@ -951,9 +951,9 @@ curl -s -X POST {BASE_URL}/api/projects/mend-river/board \\
   },
   "roadmap_html": "<h3>M1 ...</h3>...",       // the roadmap's "The plan" section as HTML; optional
   "filed_tickets": [                          // tickets the producer filed into backlogs; optional
-    {"ticket": "T-20261207-0912", "title": "Grass sways too much", "type": "bug",
+    {"ticket": "T-20270115-0912", "title": "Grass sways too much", "type": "bug",
      "area": "art", "priority": "soon", "milestone": "M1", "review": "",
-     "filed": "2026-12-07 09:12", "filed_as": "ART-011 (M1)", "body": "details..."}
+     "filed": "2027-01-15 09:12", "filed_as": "ART-011 (M1)", "body": "details..."}
   ]
 }
 ```

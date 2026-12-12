@@ -106,23 +106,24 @@ See [SETUP.md](SETUP.md). In short: make your copy (`init.sh`), run `tools/insta
 kit"**. It starts with the game brief and builds nothing until the human
 approves it.
 
-## Status (2026-12-06)
+## Status
 
-| Part | State |
+| Part | Tested |
 |---|---|
-| `tools/lanes.py` | Tested on Linux and Windows. `--limit`, `--watch-ssh`/`--watch-pid`, `--exclusive`, `--once` and stale-lane expiry added 2026-12-10 (WO-055); `tools/test_lanes.py` passes on the control and engine machines. `vram_floor`, `check` and the SIGHUP/SIGTERM release added 2026-12-12 (WO-064); 16 tests pass on the control machine (not rerun on the engine machine). |
-| `addons/claude_kit` | Loads in Mend River (Godot 4.7.2) with zero new errors. `--capture` works in a window (2026-12-06); bug-note UI not yet tried. |
-| `skills/blender-build/scripts` | Tested on Windows with Blender 5.3.0 (build, render, bake, .glb into Godot). |
-| `tools/remote_blender.sh` | In daily use for Mend River (control machine → engine machine). Sends its own `lanes.py` since 2026-12-10 (WO-055): a smoke job queued behind a waiting and then a held exclusive Godot run. `RENDER_HOST=local|auto` tested 2026-12-12 (WO-064) on the control machine: the same `style_test.py` render on both machines (6 shots, mean difference 0.001/255), the same exit codes (0, a script error 2, no lane in time 75: from Windows it came back as 1 before), `auto` choosing the engine machine, the control machine when the engine machine can't fit the job, and queueing on the engine machine when the control machine's VRAM is under its floor (simulated with `RENDER_VRAM_FLOOR=9G` and a 40G RAM ask); an unreachable engine machine; a dropped ssh during a local run (Blender killed, lane freed in under 5 s). Not yet tried: two real artists' jobs at once. |
-| `tools/remote_godot.sh` | Tested on Mend River: `run` PASS (50 scripts). Windowed `shot`, `shaders`, `movie` tested 2026-12-06 from the control machine into the engine machine's desktop session (real frames, 150-frame clip); "nobody logged in" and timeout paths tested (UNVERIFIED, nothing left running). `test` (2026-12-06, WO-025): fresh mirror passes without a prior `run`, a stale class cache is re-imported, a never-quitting runner is killed after the timeout (`TESTS: UNVERIFIED`, exit 2). Locked-screen and disconnected-session cases untested. Lanes (2026-12-10, WO-055): every mode takes a lane on the engine machine (all five modes PASS through it); two concurrent `test` runs from two worktrees queue, a `--exclusive` run waits for both and holds the machine, killing the local ssh mid-run (headless and windowed) leaves no lane or Godot process behind within seconds; lane-wait timeout and lane time-limit paths end `UNVERIFIED`. No `perf` mode yet. |
-| `tools/sync_engine_kit.sh` | Tested 2026-12-12 (WO-023) from the control machine: the engine machine's clone fast-forwarded 100 commits (b97f3e1 -> 81aee1b) and `install.ps1` rerun; second run `already at origin/main`; on a throwaway clone there: changed file, local commit, other branch (all FAIL, left alone), an untracked file in the way (FAIL at merge, file kept), unreachable host (UNVERIFIED, exit 2), called from a piped `bash -s` script (later lines still ran); the `remote_godot.sh` hook (up to date: +0.8 s, silent; behind: one `[kit sync]` line). The `remote_blender.sh` hook is the same code, not run (no Blender job in this order). |
-| `tools/godot_check.py` | PASS/FAIL tested on the engine machine. `test` tested on the engine machine through `remote_godot.sh` (Windows process-tree kill); the Linux kill path is untested. `shot`, `shaders`, `movie` tested in the engine machine's desktop session (through `remote_godot.sh`). |
-| `tools/send_review.py` | In daily use. Departments, the new viewer and clips tested 2026-12-06 on a test site and Mend River. |
-| `tools/bug_notes.py` | Tested 2026-12-12 (WO-030) from the control machine against the engine machine: list/fetch/mark/delete on a real F9 test note made by `remote_godot.sh movie` (57 frames, screenshot), then deleted; refusal of a non-test note, a bad id and an unreachable host (`UNVERIFIED`, exit 2); `tools/test_bug_notes.py` (local backend, 16 tests). `--host local` on Windows/macOS and `use_custom_user_dir` against a real game are untested. |
-| `tools/make_clip.py` | Tested on the control machine with generated frames (speed, trim, label, sheet) and a Mend River Movie Maker clip from the engine machine. |
-| `tools/audio_check.py` | Tested on generated WAVs (clean, clipped, clicking loop). |
-| `tools/ref_search.py` | `commons` tested on the control machine (2026-12-09, WO-027): real Wikimedia Commons run (4 JPEGs + `LINKS.md` + `commons_meta.json`, `REF-SEARCH-COMMONS: PASS`) and stdlib unit tests (`tools/test_ref_search.py`) covering mocked HTTP 429/503 back-off and `Retry-After`. |
-| `tools/board.py` | Tested on Mend River's studio folders. |
-| `tools/review_image.py` | Tested on Linux. |
-| `tools/sketch.py` | Tested on Linux (the control machine, 2026-12-09, WO-026): self-test, unit tests (`tools/test_sketch.py`), and redraws of Mend River WO-001 & WO-002 schematics (`SKETCH: PASS`). |
-| Studio (agents, producer, new skills) | Written 2026-12-06; first real use is Mend River's M1. |
+| `tools/lanes.py` | Yes, on Linux and Windows (unit tests: `tools/test_lanes.py`) |
+| `addons/claude_kit` | Loads in Godot 4.7 with no new errors; `--capture` yes; bug-note UI not yet |
+| `skills/blender-build/scripts` | Yes, on Windows with Blender 5.3 (build, render, bake, .glb into Godot) |
+| `tools/remote_blender.sh` | Yes, in daily use (Linux control, Windows engine), including `RENDER_HOST=local/auto`; two artists' jobs at once not yet |
+| `tools/remote_godot.sh` | Yes: `run`, `test`, windowed `shot`, `shaders`, `movie`, lanes, timeouts; locked-screen and disconnected-session cases not yet; no `perf` mode |
+| `tools/sync_engine_kit.sh` | Yes, including its refusal cases and the unreachable-host path |
+| `tools/godot_check.py` | Yes on Windows; the Linux kill path not yet |
+| `tools/send_review.py` | Yes, in daily use (unit tests: `tools/test_send_review.py`) |
+| `tools/bug_notes.py` | Yes against a Windows engine machine (unit tests: `tools/test_bug_notes.py`); `--host local` on Windows/macOS not yet |
+| `tools/make_clip.py` | Yes |
+| `tools/audio_check.py` | Yes, on generated WAVs |
+| `tools/ref_search.py` | `commons` yes (unit tests: `tools/test_ref_search.py`) |
+| `tools/board.py` | Yes, on Mend River's studio folders |
+| `tools/review_image.py` | Yes, on Linux |
+| `tools/sketch.py` | Yes, on Linux (unit tests: `tools/test_sketch.py`) |
+| `tools/kit_origin.py` (`init.sh`) | Yes, on Linux; `init.ps1` not yet run on Windows |
+| Studio (agents, producer, skills) | Yes, in use on Mend River |

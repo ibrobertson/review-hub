@@ -195,9 +195,9 @@ handles it.
   Claude's own shell** when the pattern appears in the command line, because
   Claude Code runs each command inside `bash -c '<command>'` (exit 144). →
   Look up PIDs in one call, kill by number in the next.
-- **2026-12-05 · A local LLM server can hold the whole GPU** (a local model
-  server had ~11 GB of a 12 GB card; a benchmark kept reloading it). `lanes.py status`
-  shows VRAM free; free it before Blender/Godot GPU work.
+- **2026-12-05 · Another GPU program can hold nearly the whole GPU** (and
+  keep reloading itself). `lanes.py status` shows VRAM free; check it before
+  Blender/Godot GPU work.
 
 - **2026-12-05 · The engine machine's SSH shell is Windows PowerShell 5.1.** `&`, `&&`
   and nested quoting fail ("The ampersand (&) character is not allowed").
@@ -240,31 +240,31 @@ handles it.
 
 ## Running the studio
 
-- **2026-12-06 · Claude Code subagents can't start subagents.** A "manager
+- **Claude Code subagents can't start subagents.** A "manager
   agent" dispatching department agents doesn't work as a subagent. → The
   producer is the main session (`producer` skill); department agents report
   back to it (STUDIO.md).
-- **2026-12-06 · Windows gives SSH sessions no desktop,** so Godot windowed
+- **Windows gives SSH sessions no desktop,** so Godot windowed
   runs (`godot_check shot`, `shaders`, the perf probe) through
   `remote_godot.sh` come back UNVERIFIED, while headless checks and Blender
   renders (GPU, no window) work. → Report UNVERIFIED as such; ask the human
   to run windowed checks there until the kit can launch into the logged-in
   session. (Solved the same day: scheduled task, below.)
-- **2026-12-06 · Windowed Godot runs on the engine machine work as a
+- **Windowed Godot runs on the engine machine work as a
   one-off scheduled task** with an interactive logon for the SSH user
   (`New-ScheduledTaskPrincipal -LogonType Interactive`, no password): it runs
   in their desktop session if they are logged in, and not at all otherwise.
   `remote_godot.sh shot|shaders|movie` does this. Launch through `pythonw`
   plus `CREATE_NO_WINDOW` so no console window flashes up; only the game
   window opens.
-- **2026-12-06 · A windowed run on a fresh mirror fails with `Identifier
+- **A windowed run on a fresh mirror fails with `Identifier
   "X" not declared`** for every `class_name` (no global class cache yet). →
   `--headless --import` first; godot_check's windowed commands now do.
-- **2026-12-06 · The engine machine's SSH shell is PowerShell, so `ssh host
+- **The engine machine's SSH shell is PowerShell, so `ssh host
   "powershell -EncodedCommand ..."` turns any non-zero exit into 1**: an
   UNVERIFIED (2) looked like FAIL (1). → Append `; exit $LASTEXITCODE` to
   the remote command (`remote_godot.sh` does; `test` mode too since WO-025).
-- **2026-12-06 · Moving Godot scripts:** `git mv` each `.gd` with its
+- **Moving Godot scripts:** `git mv` each `.gd` with its
   `.gd.uid` and rewrite `res://scripts/...` paths (Mend River: only
   `main.tscn` referenced them); a Godot check before and after proves it
   (41 scripts, PASS both times).
@@ -274,7 +274,7 @@ Run headless, a MultiMesh keeps its `instance_count` but
 `get_instance_transform()` returns identity for every instance. A headless
 test can't check instanced visuals (grass, rocks, debug arrows) through the
 MultiMesh: put the per-instance maths in a function and test that.
-- **2026-12-06 · `remote_godot.sh test` on a fresh mirror failed with
+- **`remote_godot.sh test` on a fresh mirror failed with
   class_name parse errors, and a runner that never called `quit()` hung the
   caller** (WO-009, WO-018). → `test` now goes through `godot_check.py test`:
   it imports when `.godot/global_script_class_cache.cfg` is missing or lacks
@@ -283,7 +283,7 @@ MultiMesh: put the per-instance maths in a function and test that.
   `t.call(name)` on a test that awaits returns a `GDScriptFunctionState`;
   `await` it. A runtime error after an `await` still ends the coroutine (the
   await returns null; the runner does not hang). Verified on the engine machine (WO-025).
-- **2026-12-06 · `remote_godot.sh` windowed copy-back hid `scp` failures and
+- **`remote_godot.sh` windowed copy-back hid `scp` failures and
   printed `GODOT-MOVIE: PASS` after deleting the local folder** (Mend River
   WO-007). Line ~267 ran `scp -q -r ... 2>/dev/null` and `rmdir`ed the local
   folder on failure while still echoing the host's `GODOT-MOVIE: PASS`. →
@@ -296,7 +296,7 @@ MultiMesh: put the per-instance maths in a function and test that.
   (3 retries, `MOVIE-COPY: FAIL`, `GODOT-MOVIE: UNVERIFIED`, exit 2, local
   `copy-failed.txt` + host frames preserved) and a normal `movie` run
   (`MOVIE-COPY: OK`, `GODOT-MOVIE: PASS`, exit 0).
-- **2026-12-06 · `known_bug_*` tests that return early on setup hide their
+- **`known_bug_*` tests that return early on setup hide their
   own bug measurement, and bare "event happened" checks pass on the wrong
   reason** (Mend River WO-007). A `known_bug_*` that returned before
   measuring looked like the same recorded bug; a regression test asserting
@@ -311,13 +311,13 @@ MultiMesh: put the per-instance maths in a function and test that.
   (`KNOWN-BUG-INCOMPLETE`, `TESTS: FAIL`, exit 1) and the Mend River suite
   (`TESTS: PASS`).
 
-## 2026-12-07: Pow Wows never cleared on Review Hub
+## Pow Wows never cleared on Review Hub
 Work orders store `Review | reviews/<folder>/ |`, but Review Hub ids are the bare folder name, so `board.py`'s `resolved_reviews` never matched and a discussed Pow Wow stayed on the site (and board-made decisions duplicated). Also the hub only resolved `pending` decisions on board publish, never `pow_wow`. Fixed: `board.py` sends bare ids; Review Hub v1.0.3 normalises ids and resolves collected Pow Wows the board no longer lists. Verify after a Pow Wow with `curl -s <hub>/api/projects/<slug>/overview` (pow_wow lists empty).
 
-## 2026-12-07: work-order header conflicts on every merge
+## work-order header conflicts on every merge
 The producer set Status/Review on main's copy of a work order while the agent edited the same file on its branch (reports, Progress), so WO-005, WO-034, WO-037 and WO-040 each conflicted on the header at merge. Resolution each time: take the branch's file and re-apply the producer's rows. Rule added to the producer skill: while an order has a worktree, edit its work-order file on the branch.
 
-## 2026-12-07: Godot 4.7.2 can't read the JPEG textures Blender embeds in .glb
+## Godot 4.7.2 can't read the JPEG textures Blender embeds in .glb
 Mend River WO-037: a boulder .glb exported with JPEG textures made `GODOT-RUN: FAIL (48 problems)`; the same export with PNG textures is the fix. Export game assets from Blender with `export_image_format='AUTO'`/PNG, never JPEG.
 
 ## 2026-12-10: dead engine machine hung remote jobs
@@ -359,12 +359,11 @@ The engine machine's kit clone sat at a 2026-12-05 commit while every agent used
   preference `compute_device_type` is NONE, so a script's
   `scene.cycles.device = "GPU"` silently renders and bakes on the CPU (on
   Windows too). Set the preference in the script if the GPU is wanted.
-- **Other GPU services may react to Blender**: a service that pauses
-  itself while a "game" uses the GPU can count a render as one. Harmless
-  with the lanes VRAM floor; don't edit such machine services from a game
-  work order.
+- **Other GPU programs may react to Blender** (a render looks like any
+  other heavy GPU job to them). Harmless with the lanes VRAM floor; don't
+  change other programs on the machine from a game work order.
 - **The PowerShell SSH shell turned remote_blender's exit codes into 1**
-  (the 2026-12-06 trap above; only remote_godot.sh had the fix): lanes' 75
+  (the PowerShell trap above; only remote_godot.sh had the fix): lanes' 75
   "no lane in time" came back as 1. remote_blender.sh now appends
   `; exit $LASTEXITCODE` too.
 - **Logs from Windows are UTF-16** (`Tee-Object` in PowerShell 5.1), so

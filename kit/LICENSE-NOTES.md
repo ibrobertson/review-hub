@@ -28,10 +28,3 @@ nothing had to be excluded for licence reasons.
   the kit's rule is never to ship them.
 - Godot, Blender, Python, ffmpeg and Claude Code are installed separately
   under their own licences.
-
-## Left out of the public copy
-
-Two internal documents were left out because they are about one private
-setup rather than the method: a December 2026 research survey and a token
-efficiency review. The rules they produced are already in the agents, skills
-and `docs/TOOLKIT-LOG.md`.

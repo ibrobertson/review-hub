@@ -8,7 +8,7 @@
 | Milestone | <M1> |
 | Worktree | ../<game>-wo000 (branch wo-000) |
 | Gate | <code-reviewer + godot_check / qa / art-director then human / human> |
-| Review | <the review folder waiting on the human, e.g. 2026-12-07-1012-grass-blockout; empty if none> |
+| Review | <the review folder waiting on the human, e.g. 2027-01-15-1012-grass-blockout; empty if none> |
 | Stage | <art and VFX only: references / blockout / forms / materials / in-engine; or "locked element"> |
 
 ## Goal

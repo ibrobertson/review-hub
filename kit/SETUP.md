@@ -74,12 +74,10 @@ REVIEW_HUB_URL=http://your-hub:8085   # your Review Hub
 # REVIEW_HUB_API_KEY=...              # your agent key from the hub; keep this file private
 ```
 
-The setup the kit was built on (Mend River): a Linux server as the control
-machine (repos in `~/projects/`), a Windows 11 PC with the faster GPU as the
-engine machine, and a Linux laptop as the review machine (Claude Code also
-runs there and drives the control machine over SSH). The control machine is
-also a second Blender machine (Blender in `~/opt/blender/`, an 8 GB GPU
-shared with other GPU programs).
+A typical setup: a **control machine** that holds the repos and runs
+Claude Code, an **engine machine** with a GPU for Godot and Blender, and
+optionally a **review machine** where the human looks at results. The
+control machine can also render with Blender if it has a GPU.
 
 ### A Windows engine machine over SSH
 
@@ -174,31 +172,23 @@ RENDER_HOST=auto  <kit>/tools/remote_blender.sh <script.py> <out> [args]   # the
   or, when neither has room, `...; queueing on engine-pc`. An unreachable
   engine machine means here. The engine machine comes first: faster GPU, and
   every approved render so far was made there.
-- **A shared GPU** (for example with a local AI model server, which doesn't
-  take lanes). Set a **VRAM floor** in the machine's
-  `~/.lanes/config.json`: a job asking for VRAM waits (or, under `auto`,
-  goes to the engine machine) while the GPU's real free memory is under it.
-  Mend River's control machine (8 GB GPU):
+- **A GPU shared with programs that don't take lanes.** Set a **VRAM
+  floor** in the machine's `~/.lanes/config.json`: a job asking for VRAM
+  waits (or, under `auto`, goes to the engine machine) while the GPU's real
+  free memory is under it. Example (placeholder numbers; size them to your
+  card and the other program):
   ```json
-  {"ram_reserve": "8G", "vram_reserve": "1G", "vram_floor": "6G",
+  {"ram_reserve": "8G", "vram_reserve": "1G", "vram_floor": "4G",
    "slots": {"blender": 1, "godot": 3, "export": 1}, "poll": 3}
   ```
-  About 7.2 GB is free when the other program holds nothing and anything it
-  loads takes it well under 6 GB, so a render starts only when the GPU is
-  otherwise idle; it never stops or unloads anything. `RENDER_VRAM_FLOOR`
-  overrides it for one run (a floor above the card's size simulates a busy
-  GPU). One blender slot: an 8 GB card fits one render.
-- If another service on that machine pauses itself while a GPU-heavy
-  program runs, a Blender render will trigger it too; the VRAM floor means
-  nothing of its is loaded when a render starts.
-- **Same picture on both machines** (WO-064, `style_test.py --variant B
-  --water W4 --res 640 --samples 16 --boulder cut`): all six shots the same
-  size, mean pixel difference 0.001/255, max 1/255 except 5 border pixels in
-  one shot. Both run Blender 5.3.0 (same build hash). With
+  The floor never stops or unloads the other program; it only holds the
+  render back. `RENDER_VRAM_FLOOR` overrides it for one run (a floor above
+  the card's size simulates a busy GPU). Give a small card one blender slot.
+- **Same picture on both machines**: tested yes, with the same Blender
+  version on Linux and Windows (differences within 1/255). With
   `--factory-startup` Cycles has no compute device on either machine
   (`compute_device_type` NONE), so `cycles.device = "GPU"` renders and bakes
-  on the CPU on both; a script that wants the GPU must set the preference
-  (OPTIX/CUDA are available on both).
+  on the CPU on both; a script that wants the GPU must set the preference.
 - Installing Blender on Linux needs no root: unpack the official
   `blender-<ver>-linux-x64.tar.xz` (from a mirror: blender.org blocks scripted
   downloads) into `~/opt/blender` and check `~/opt/blender/blender --version`

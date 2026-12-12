@@ -161,13 +161,13 @@ Risk: <runs arbitrary code? network? telemetry? cost? secrets?>
 Who gets it: <agents>, docs to change: <agent file, skill, SETUP.md, README>
 ```
 
-**The producer decides toolkit proposals itself** (the human, 2026-12-06:
-"I've noticed you're asking questions about the toolkit that are highly technical. Those types of questions should be approved unless they directly contradict something from our previous documentation"). It checks the claim and the risk, approves it, and records
+**The producer decides toolkit proposals itself**: technical toolkit
+questions are approved unless they directly contradict existing
+documentation. It checks the claim and the risk, approves it, and records
 `Toolkit decision: approved (producer, <date>, standing rule)`. It brings a
 proposal to the human only when it **directly contradicts something already
 documented**: the game brief, STYLE.md, a recorded decision, these studio
-rules, or a preference the human has stated (for example no new paid
-subscriptions). It tells the human what it approved in its report. On approval the producer (or the proposing agent, on a work order)
+rules, or a preference the human has stated (for example a budget limit). It tells the human what it approved in its report. On approval the producer (or the proposing agent, on a work order)
 makes the change: the skill under `skills/`, the agent's `tools:` and skills
 list, the README tables, SETUP.md for installs and MCP servers, and logs it in
 the kit's `docs/TOOLKIT-LOG.md` with the human's words. An agent whose

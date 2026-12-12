@@ -39,16 +39,17 @@ into one contact sheet and look at it. Pick **5-8 per asset**, mostly:
 - **construction answers**: a model that solves the specific problem the
   last build failed at (fin planes, branch cards, moss on rocks);
 - at most **one or two "truth" references** (scans, realistic models) and
-  only for proportions or how moss/markings sit. For a stylised game the user
-  found scans "too realistic ... not going to be useful" (Mend River,
-  2026-12-06); real photos did help for the trout's markings and colour.
+  only for proportions or how moss/markings sit. For a stylised game, scans
+  are usually too realistic to be useful (Mend River found this); real
+  photos still help with markings and colour.
 Skip models over ~100 MB, kitbash scenes where the asset is a small part,
 and NoDerivs.
 
 ## 2. Download
 
 - **Poly Haven** (no login): `python <kit>/tools/ref_search.py polyhaven-get <id> --out art/reference/<asset>/models --res 1k`
-- **Sketchfab** (needs the user's login): on the review machine with Claude in
+- **Sites that need an account** (e.g. Sketchfab downloads): only with the
+  user's own login on a site they use. On the review machine with Claude in
   Chrome, open `https://sketchfab.com/3d-models/<uid>#download`, click the
   **glb** download (or glTF zip). Files land in that machine's `~/Downloads`;
   copy them to `<game>/art/reference/<asset>/models/` on the control machine.
@@ -100,7 +101,7 @@ Show **one large image per reference** (the artist's own preview: the
 biggest Sketchfab thumbnail, Poly Haven's primary render), each captioned
 with a code (P1, P2, B1...) so the user can answer "P3 and P6 yes, P1 too
 simple". Contact sheets and wireframe views are for you; the user judges
-from the published images (Mend River, 2026-12-06). Record the verdict
+from the published images (Mend River). Record the verdict
 verbatim in STUDY.md ("User verdict") and the chosen references in
 STYLE.md's References and Not-this lists.
 

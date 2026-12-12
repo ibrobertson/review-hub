@@ -28,8 +28,10 @@ bobbing, opening, cycles). It is weak at rigging, skin weights, and polished
 organic keyframe animation: buy, use CC0, or keep it procedural. AI
 motion-generation tools only produce humanoid motion (fish and insects stay
 procedural); open text-to-motion models need ~24 GB VRAM, so not locally on
-8-12 GB cards. Mark subscription tools (Cascadeur paid, DeepMotion, Rokoko
-beyond its free tier) as such; prefer CC0 and one-time/free options.
+modest consumer GPUs. Mark subscription tools (Cascadeur paid, DeepMotion,
+Rokoko beyond its free tier) as such. Licensing: prefer clips you may ship
+and redistribute (CC0 or permissive), and check each tool's terms before
+paying for or relying on it.
 
 ## 2. Procedural recipes (Godot 4.7)
 

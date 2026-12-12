@@ -30,7 +30,7 @@ Starting points; adjust after `lanes.py status` shows real use.
 | glTF export | 2G | 0 | export |
 | Local AI model (image/3D gen) | 8G | model size + 1G | ai |
 
-On the 8 GB GPU machine, Cycles + a windowed Godot + a local model won't fit
+On a small GPU, Cycles + a windowed Godot + another GPU job won't fit
 together; the gate will queue them. That's the point. Don't lower requests to
 skip the queue.
 
@@ -43,17 +43,17 @@ lanes; the tool takes the lane on the machine that renders. When an artist
 waits on a busy engine machine, `RENDER_HOST=auto` is the first thing to try.
 SETUP.md "Blender on the control machine too" has the details.
 
-**A GPU shared with programs that don't take lanes** (for example a local AI
-model server). Its `~/.lanes/config.json` sets `vram_floor`: a job asking
+**A GPU shared with programs that don't take lanes** (another GPU program
+on the same machine). Its `~/.lanes/config.json` sets `vram_floor`: a job asking
 for VRAM waits while the real free VRAM is under it (`[lanes] waiting ...:
-VRAM free 1.2G under the floor 6.0G (GPU in use outside the lanes)`); under
-`auto` it goes to the engine machine instead. Never stop or unload those
-models to make room, and don't lower the floor to get a render through.
+VRAM free 1.2G under the floor 4.0G (GPU in use outside the lanes)`); under
+`auto` it goes to the engine machine instead. Never stop or unload that
+program to make room, and don't lower the floor to get a render through.
 
 **Godot on the engine machine:** `remote_godot.sh` takes its lane by
 itself (on the engine machine, released when Godot exits, at its time limit,
 or when your ssh drops). Don't wrap it in your own holder: home-made holders
-waiting on a flag file kept lanes for ~30 minutes when ssh hung (2026-12-10).
+waiting on a flag file can keep a lane held long after an ssh session hangs.
 
 ## Behaviour
 

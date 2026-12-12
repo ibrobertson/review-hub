@@ -84,7 +84,7 @@ SSHO=(-o BatchMode=yes -o ControlMaster=no -o ConnectTimeout=15 -o ServerAliveIn
 lanes_args=(--mem "$mem" --vram "$vram" --tag blender)
 
 # The host's SSH shell is PowerShell too: it turns any non-zero exit of the
-# inner powershell into 1, so pass the real code on (LEARNINGS 2026-12-06;
+# inner powershell into 1, so pass the real code on (LEARNINGS, PowerShell exit codes;
 # lanes' 75 "no lane in time" came back as 1 before WO-064).
 keep_rc='; exit $LASTEXITCODE'
 ps() {  # run a PowerShell script read from stdin on the render host

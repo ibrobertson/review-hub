@@ -10,7 +10,7 @@
 
 Sketchfab: public search API, downloadable models only, sorted by likes. It
 lists licence, faces, animations and archive sizes; downloading needs the
-user's Sketchfab login (Claude in Chrome on the review machine: Download ->
+user's own login on the site, if they use it (Claude in Chrome on the review machine: Download ->
 glTF/.glb, lands in ~/Downloads). NonCommercial models are fine to *study*
 (references are never shipped) but are flagged.
 Poly Haven: CC0 scans and models, downloaded directly (glTF + textures).

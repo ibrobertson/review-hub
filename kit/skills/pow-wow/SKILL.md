@@ -49,8 +49,8 @@ getting a yes.
   decision log (design file, STYLE.md, SOUND.md, ROADMAP change log...) and
   into the work order (`## Decisions (Pow Wow, <date>)`); set the work
   order's status to `ready` (or what follows) and its gate notes.
-- Toolkit proposals: a `Toolkit decision: approved|declined (user,
-  <date>): "<their words>"` line under the proposal, and the change in the
+- Toolkit proposals: a `Toolkit decision: approved|declined (the human,
+  <date>)` line under the proposal, and the change in the
   kit with docs/TOOLKIT-LOG.md if approved.
 - Move the answers/decisions file to `docs/studio/inbox/filed/` once every
   item in it is applied, then `board.py --check`, `--write`, and
