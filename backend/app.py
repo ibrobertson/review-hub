@@ -1147,7 +1147,7 @@ def auth_list_sessions(request: Request) -> dict[str, Any]:
         actor, current_hash = _session_user(request, conn)
         conn.execute("DELETE FROM sessions WHERE user_id = ? AND expires_at <= ?", (actor.user_id, utc_now()))
         rows = conn.execute(
-            """SELECT token_hash, public_id, user_agent, ip, created_at, last_seen_at, expires_at
+            """SELECT token_hash, public_id, user_agent, created_at, last_seen_at, expires_at
                FROM sessions WHERE user_id = ?
                ORDER BY COALESCE(last_seen_at, created_at) DESC""",
             (actor.user_id,),
@@ -1157,7 +1157,6 @@ def auth_list_sessions(request: Request) -> dict[str, Any]:
             {
                 "id": r["public_id"],
                 "user_agent": r["user_agent"],
-                "ip": r["ip"],
                 "created_at": r["created_at"],
                 "last_seen_at": r["last_seen_at"] or r["created_at"],
                 "expires_at": r["expires_at"],

@@ -76,7 +76,6 @@ function uploadWithProgress<T>(url: string, form: FormData, onProgress?: (pct: n
 export interface DeviceSession {
   id: string
   user_agent: string
-  ip: string
   created_at: string
   last_seen_at: string
   expires_at: string

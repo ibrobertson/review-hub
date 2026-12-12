@@ -39,7 +39,11 @@ def run_all_tests() -> None:
         assert len(sessions) == 3, sessions
         current = [s for s in sessions if s["current"]]
         assert len(current) == 1 and current[0]["user_agent"] == LAPTOP_UA, current
-        assert current[0]["ip"] == "81.2.69.160", current
+        # The address is stored for the admin, but not sent to the browser.
+        assert "ip" not in current[0], current[0]
+        with sys.modules["db"].get_conn() as conn:
+            ips = {r["ip"] for r in conn.execute("SELECT ip FROM sessions").fetchall()}
+        assert "81.2.69.160" in ips, ips
         assert all(s["id"] and s["last_seen_at"] for s in sessions), sessions
         assert "token_hash" not in sessions[0], sessions[0]
         phone_id = next(s["id"] for s in sessions if s["user_agent"] == PHONE_UA)

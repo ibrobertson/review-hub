@@ -48,20 +48,6 @@ export function describeDevice(ua: string): { name: string; kind: 'phone' | 'tab
   return { name: os ? `${browser} on ${os}` : browser, kind }
 }
 
-/** Says where a sign-in came from, in words, for addresses that aren't on the internet. */
-export function describeAddress(ip: string): string {
-  if (!ip || ip === 'unknown') return 'Unknown address'
-  const m = ip.match(/^(\d+)\.(\d+)\.\d+\.\d+$/)
-  if (m) {
-    const a = Number(m[1])
-    const b = Number(m[2])
-    if (a === 100 && b >= 64 && b <= 127) return `Tailscale · ${ip}`
-    if (a === 10 || a === 127 || (a === 192 && b === 168) || (a === 172 && b >= 16 && b <= 31))
-      return `Local network · ${ip}`
-  }
-  return ip
-}
-
 export function DevicesModal({ open, onClose, onSignedOutHere }: Props) {
   const [sessions, setSessions] = useState<DeviceSession[] | null>(null)
   const [busy, setBusy] = useState('')
@@ -179,7 +165,7 @@ export function DevicesModal({ open, onClose, onSignedOutHere }: Props) {
                         style={{ fontSize: 11, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
                         title={s.user_agent}
                       >
-                        {describeAddress(s.ip)} · active {s.current ? 'now' : formatRelativeTime(s.last_seen_at)} ·
+                        Active {s.current ? 'now' : formatRelativeTime(s.last_seen_at)} ·
                         signed in {formatRelativeTime(s.created_at)}
                       </div>
                     </div>
