@@ -64,7 +64,7 @@ export function AdminView({ auth, projects, reviews, onFlash, onProjectsChanged 
   const [gameShareTarget, setGameShareTarget] = useState<{
     slug: string
     userId: string
-    permission: 'commenter' | 'viewer'
+    permission: 'trusted' | 'commenter' | 'viewer'
   } | null>(null)
 
   // Site Admin: Create Friend form
@@ -80,7 +80,7 @@ export function AdminView({ auth, projects, reviews, onFlash, onProjectsChanged 
     scopeType: 'project' | 'thread' | 'review'
     projectSlug: string
     scopeValue: string
-    permission: 'viewer' | 'commenter'
+    permission: 'viewer' | 'commenter' | 'trusted'
   } | null>(null)
 
   // New API Key state
@@ -425,7 +425,7 @@ export function AdminView({ auth, projects, reviews, onFlash, onProjectsChanged 
                             <span className="pill" key={g.id} style={{ gap: 6 }}>
                               <strong>{g.display_name || `@${g.username}`}</strong>
                               <span className="muted">({g.scope_type})</span>
-                              <span className={`pill ${g.permission === 'commenter' ? 'amber' : 'blue'}`} style={{ padding: '0 5px' }}>
+                              <span className={`pill ${g.permission === 'trusted' ? 'green' : g.permission === 'commenter' ? 'amber' : 'blue'}`} style={{ padding: '0 5px' }}>
                                 {g.permission}
                               </span>
                               <button
@@ -464,11 +464,12 @@ export function AdminView({ auth, projects, reviews, onFlash, onProjectsChanged 
                               onChange={(e) =>
                                 setGameShareTarget({
                                   ...gameShareTarget,
-                                  permission: e.target.value as 'commenter' | 'viewer',
+                                  permission: e.target.value as 'trusted' | 'commenter' | 'viewer',
                                 })
                               }
                             >
-                              <option value="commenter">Commenter (feedback, redlines &amp; triage ideas)</option>
+                              <option value="trusted">Trusted commenter (goes straight to agents)</option>
+                            <option value="commenter">Commenter (feedback, redlines &amp; triage ideas, you forward them)</option>
                               <option value="viewer">Viewer (read-only)</option>
                             </select>
                             <button type="submit" className="btn primary sm">Grant Access</button>
@@ -811,7 +812,7 @@ export function AdminView({ auth, projects, reviews, onFlash, onProjectsChanged 
                         {u.grants.map((g) => (
                           <span className="pill" key={g.id} style={{ gap: 6 }}>
                             <strong>{g.scope_type}:</strong> {g.scope_value}
-                            <span className={`pill ${g.permission === 'commenter' ? 'amber' : 'blue'}`} style={{ padding: '0 5px' }}>
+                            <span className={`pill ${g.permission === 'trusted' ? 'green' : g.permission === 'commenter' ? 'amber' : 'blue'}`} style={{ padding: '0 5px' }}>
                               {g.permission}
                             </span>
                             <button
@@ -902,9 +903,10 @@ export function AdminView({ auth, projects, reviews, onFlash, onProjectsChanged 
 
                           <select
                             value={grantTarget.permission}
-                            onChange={(e) => setGrantTarget({ ...grantTarget, permission: e.target.value as 'viewer' | 'commenter' })}
+                            onChange={(e) => setGrantTarget({ ...grantTarget, permission: e.target.value as 'viewer' | 'commenter' | 'trusted' })}
                           >
-                            <option value="commenter">Commenter (feedback, redlines &amp; triage ideas)</option>
+                            <option value="trusted">Trusted commenter (goes straight to agents)</option>
+                            <option value="commenter">Commenter (feedback, redlines &amp; triage ideas, you forward them)</option>
                             <option value="viewer">Viewer (read-only)</option>
                           </select>
 

@@ -33,7 +33,7 @@ class Grant:
     scope_type: str  # 'project' | 'thread' | 'review'
     project_slug: str
     scope_value: str
-    permission: str  # 'viewer' | 'commenter'
+    permission: str  # 'viewer' | 'commenter' | 'trusted'
 
 
 @dataclass
@@ -434,8 +434,20 @@ def can_create_project(actor: Actor, slug: str = "") -> bool:
     return actor.is_site_admin or actor.can_create_projects
 
 
+# Grant permissions, weakest first. 'trusted' is a commenter whose posts go
+# straight to the owner's agents without the owner forwarding them.
+PERMISSION_RANK = {"viewer": 1, "commenter": 2, "trusted": 3}
+
+
+def _stronger(current: str | None, candidate: str) -> str:
+    cand = candidate if candidate in PERMISSION_RANK else "viewer"
+    if current is None or PERMISSION_RANK[cand] > PERMISSION_RANK.get(current, 0):
+        return cand
+    return current
+
+
 def permission_for_project(actor: Actor, project_slug: str) -> str | None:
-    """Return 'owner' | 'commenter' | 'viewer' | None at the project level."""
+    """Return 'owner' | 'trusted' | 'commenter' | 'viewer' | None at the project level."""
     if not actor.is_authenticated or not project_slug:
         return None
     if owns_project(actor, project_slug):
@@ -445,14 +457,12 @@ def permission_for_project(actor: Actor, project_slug: str) -> str | None:
     best: str | None = None
     for g in actor.grants:
         if g.scope_type == "project" and g.scope_value == project_slug:
-            if g.permission == "commenter":
-                return "commenter"
-            best = "viewer"
+            best = _stronger(best, g.permission)
     return best
 
 
 def permission_for_review(actor: Actor, review_row: sqlite3.Row | dict[str, Any]) -> str | None:
-    """Return 'owner' | 'commenter' | 'viewer' | None for the given review."""
+    """Return 'owner' | 'trusted' | 'commenter' | 'viewer' | None for the given review."""
     if not actor.is_authenticated:
         return None
     proj = review_row["project_slug"]
@@ -472,9 +482,7 @@ def permission_for_review(actor: Actor, review_row: sqlite3.Row | dict[str, Any]
         elif g.scope_type == "review" and g.scope_value == rid:
             matched = True
         if matched:
-            if g.permission == "commenter":
-                return "commenter"
-            best = "viewer"
+            best = _stronger(best, g.permission)
     return best
 
 

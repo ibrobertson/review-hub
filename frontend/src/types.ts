@@ -17,7 +17,7 @@ export interface ProjectSummary {
   pending_decisions_count: number
   needs_you_count: number
   latest_activity: string
-  my_permission: 'owner' | 'commenter' | 'viewer'
+  my_permission: 'owner' | 'trusted' | 'commenter' | 'viewer'
   owner_user_id?: number | null
   owner_username?: string
   owner_display_name?: string
@@ -183,7 +183,7 @@ export interface ThreadRound {
 }
 
 export interface ReviewDetailPayload {
-  my_permission?: 'owner' | 'commenter' | 'viewer'
+  my_permission?: 'owner' | 'trusted' | 'commenter' | 'viewer'
   review: {
     id: string
     project_slug: string
@@ -261,7 +261,7 @@ export interface ProjectOverviewPayload {
     name: string
     milestone: string
     board_updated_at: string
-    my_permission?: 'owner' | 'commenter' | 'viewer'
+    my_permission?: 'owner' | 'trusted' | 'commenter' | 'viewer'
     storage_used_bytes?: number
     storage_quota_mb?: number
     owner_display_name?: string
@@ -304,7 +304,7 @@ export interface GrantRecord {
   scope_type: 'project' | 'thread' | 'review'
   project_slug: string
   scope_value: string
-  permission: 'viewer' | 'commenter'
+  permission: 'viewer' | 'commenter' | 'trusted'
   created_at?: string
 }
 

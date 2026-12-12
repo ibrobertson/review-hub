@@ -725,7 +725,7 @@ class GrantIn(BaseModel):
     scope_type: str  # 'project' | 'thread' | 'review'
     project_slug: str = ""
     scope_value: str
-    permission: str = "commenter"  # 'viewer' | 'commenter'
+    permission: str = "commenter"  # 'viewer' | 'commenter' | 'trusted'
 
 
 class CreateUserIn(BaseModel):
@@ -889,11 +889,14 @@ def _serialize_share(row: sqlite3.Row) -> dict[str, Any]:
     }
 
 
-def _validate_scope(scope_type: str, permission: str) -> None:
+def _validate_scope(scope_type: str, permission: str, allow_trusted: bool = True) -> None:
     if scope_type not in ("project", "thread", "review"):
         raise HTTPException(400, "scope_type must be 'project', 'thread', or 'review'")
-    if permission not in ("viewer", "commenter"):
-        raise HTTPException(400, "permission must be 'viewer' or 'commenter'")
+    allowed = ("viewer", "commenter", "trusted") if allow_trusted else ("viewer", "commenter")
+    if permission not in allowed:
+        if not allow_trusted and permission == "trusted":
+            raise HTTPException(400, "Trusted commenter can only be given to a named user, not a share link")
+        raise HTTPException(400, "permission must be " + ", ".join(f"'{a}'" for a in allowed))
 
 
 @app.get("/api/auth/me")
@@ -1357,7 +1360,7 @@ def admin_list_shares(
 
 @app.post("/api/admin/shares")
 def admin_create_share(body: CreateShareIn, request: Request) -> dict[str, Any]:
-    _validate_scope(body.scope_type, body.permission)
+    _validate_scope(body.scope_type, body.permission, allow_trusted=False)
     with get_conn() as conn:
         actor = resolve_actor(request, conn)
         require_authenticated(actor)
@@ -2339,7 +2342,7 @@ def submit_feedback(review_id: str, body: FeedbackIn, request: Request) -> dict[
         if not row:
             raise HTTPException(404, "Review not found")
         perm = permission_for_review(actor, row)
-        if perm not in ("owner", "commenter"):
+        if perm not in ("owner", "commenter", "trusted"):
             raise HTTPException(403, "Commenter permission required to submit feedback")
 
         now = utc_now()
@@ -2362,6 +2365,9 @@ def submit_feedback(review_id: str, body: FeedbackIn, request: Request) -> dict[
                 (review_id, json.dumps(answers_dicts), body.general_comment.strip(), decision, author_name, actor.user_id, author_role, now),
             )
             fb_id = cur.lastrowid
+            if perm == "trusted":
+                # Trusted commenter: goes straight to the owner's agents, no forward step
+                conn.execute("UPDATE feedback_entries SET forwarded_at = ? WHERE id = ?", (now, fb_id))
             fb_row = conn.execute("SELECT * FROM feedback_entries WHERE id = ?", (fb_id,)).fetchone()
             new_status = row["status"]
         else:
@@ -2449,7 +2455,7 @@ def create_redline(review_id: str, body: RedlineIn, request: Request) -> dict[st
         if not row:
             raise HTTPException(404, "Review not found")
         perm = permission_for_review(actor, row)
-        if perm not in ("owner", "commenter"):
+        if perm not in ("owner", "commenter", "trusted"):
             raise HTTPException(403, "Commenter permission required to create redlines")
 
         if body.kind in ("image_redline", "video_frame_redline", "model3d_redline"):
@@ -2499,6 +2505,8 @@ def create_redline(review_id: str, body: RedlineIn, request: Request) -> dict[st
             ),
         )
         rl_id = cur.lastrowid
+        if is_advisory and perm == "trusted":
+            conn.execute("UPDATE redlines SET forwarded_at = ? WHERE id = ?", (now, rl_id))
 
         rendered_rel = ""
         base_frame_rel = ""
@@ -3060,7 +3068,7 @@ def create_ticket(body: TicketCreate, request: Request) -> dict[str, Any]:
             ).fetchone()
             if rev:
                 perm = permission_for_review(actor, rev)
-        if perm not in ("owner", "commenter"):
+        if perm not in ("owner", "commenter", "trusted"):
             raise HTTPException(403, "Commenter or owner permission required to submit ideas/tickets")
 
         is_advisory = perm != "owner"
@@ -3114,6 +3122,8 @@ def create_ticket(body: TicketCreate, request: Request) -> dict[str, Any]:
                 now,
             ),
         )
+        if is_advisory and perm == "trusted":
+            conn.execute("UPDATE tickets SET forwarded_at = ? WHERE id = ?", (now, tid))
         row = conn.execute("SELECT * FROM tickets WHERE id = ?", (tid,)).fetchone()
         owner_uid = existing_proj["owner_user_id"]
     broadcast_event(

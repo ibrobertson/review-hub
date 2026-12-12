@@ -29,7 +29,7 @@ export function ShareModal({
   const [shares, setShares] = useState<ShareLinkRecord[]>([])
   const [friends, setFriends] = useState<DirectoryUser[]>([])
   const [grantUserId, setGrantUserId] = useState<string>('')
-  const [grantPerm, setGrantPerm] = useState<'commenter' | 'viewer'>('commenter')
+  const [grantPerm, setGrantPerm] = useState<'trusted' | 'commenter' | 'viewer'>('commenter')
   const [busy, setBusy] = useState(false)
   const [copiedId, setCopiedId] = useState<number | null>(null)
   const [err, setErr] = useState('')
@@ -195,7 +195,8 @@ export function ShareModal({
                     </option>
                   ))}
                 </select>
-                <select value={grantPerm} onChange={(e) => setGrantPerm(e.target.value as 'commenter' | 'viewer')}>
+                <select value={grantPerm} onChange={(e) => setGrantPerm(e.target.value as 'trusted' | 'commenter' | 'viewer')}>
+                  <option value="trusted">Trusted commenter (skips forwarding)</option>
                   <option value="commenter">Commenter</option>
                   <option value="viewer">Viewer</option>
                 </select>

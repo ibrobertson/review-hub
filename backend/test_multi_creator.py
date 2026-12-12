@@ -248,6 +248,58 @@ def run_all_tests() -> None:
         r = client.patch("/api/projects/bobs-game", cookies=alice_cookies, json={"storage_quota_mb": 5})
         assert r.status_code == 200 and r.json()["storage_quota_mb"] == 5
 
+        # 10. Trusted commenter: Bob upgrades Carol on bobs-game; her posts reach Bob's agent with no forward step
+        r = client.get("/api/inbox?project=bobs-game", headers={"X-API-Key": bob_key})
+        before_fb = len(r.json()["feedback"])
+        r = carol_client.post(f"/api/reviews/{bob_review_id}/feedback", json={"general_comment": "Plain commenter note"})
+        assert r.status_code == 200 and r.json()["feedback"]["advisory"] is True
+        assert not r.json()["feedback"]["forwarded_at"]
+        r = client.get("/api/inbox?project=bobs-game", headers={"X-API-Key": bob_key})
+        assert len(r.json()["feedback"]) == before_fb, "plain commenter feedback must wait for the owner"
+
+        r = bob_client.post(
+            f"/api/admin/users/{carol_id}/grants",
+            json={"scope_type": "project", "project_slug": "bobs-game", "scope_value": "bobs-game", "permission": "trusted"},
+        )
+        assert r.status_code == 200 and r.json()["grant"]["permission"] == "trusted", r.text
+        r = carol_client.get(f"/api/reviews/{bob_review_id}")
+        assert r.json()["my_permission"] == "trusted"
+        status_before = r.json()["review"]["status"]
+
+        r = carol_client.post(f"/api/reviews/{bob_review_id}/feedback", json={"general_comment": "Trusted note", "decision": "approved"})
+        assert r.status_code == 200, r.text
+        fb = r.json()["feedback"]
+        assert fb["advisory"] is True and fb["forwarded_at"], fb
+        assert r.json()["review_status"] == status_before, "trusted feedback must not change review status"
+
+        r = carol_client.post(
+            "/api/tickets",
+            json={"project_slug": "bobs-game", "title": "Trusted idea", "type": "idea", "area": "art", "priority": "soon"},
+        )
+        assert r.status_code == 200 and r.json()["ticket"]["forwarded_at"], r.text
+
+        r = client.get("/api/inbox?project=bobs-game", headers={"X-API-Key": bob_key})
+        inbox = r.json()
+        assert any("Trusted note" in json.dumps(f) for f in inbox["feedback"]), inbox["feedback"]
+        assert not any("Plain commenter note" in json.dumps(f) for f in inbox["feedback"])
+        assert any(t["title"] == "Trusted idea" for t in inbox["tickets"]), inbox["tickets"]
+
+        # Trusted can't be put on an anonymous share link
+        r = bob_client.post(
+            "/api/admin/shares",
+            json={"scope_type": "project", "project_slug": "bobs-game", "scope_value": "bobs-game", "permission": "trusted"},
+        )
+        assert r.status_code == 400, r.text
+
+        # Downgrade back to commenter -> held again
+        r = bob_client.post(
+            f"/api/admin/users/{carol_id}/grants",
+            json={"scope_type": "project", "project_slug": "bobs-game", "scope_value": "bobs-game", "permission": "commenter"},
+        )
+        assert r.status_code == 200
+        r = carol_client.post(f"/api/reviews/{bob_review_id}/feedback", json={"general_comment": "Held again"})
+        assert r.status_code == 200 and not r.json()["feedback"]["forwarded_at"]
+
         print("ALL MULTI-CREATOR TESTS PASSED!")
 
 

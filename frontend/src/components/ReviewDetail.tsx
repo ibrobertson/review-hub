@@ -398,7 +398,9 @@ export function ReviewDetail({
         setRestoredDraft(false)
         onMutated(
           isAdvisoryActor
-            ? 'Advisory feedback shared with creator'
+            ? data.my_permission === 'trusted'
+              ? "Feedback sent to the creator and their agents"
+              : 'Advisory feedback shared with creator'
             : decision === 'approved'
               ? 'Approved & saved'
               : decision === 'changes_requested'
@@ -593,7 +595,7 @@ export function ReviewDetail({
   const { review, media, attachments, feedback_history, redlines, tickets, thread_rounds, nav } = data
   const myPerm = data.my_permission || (auth?.is_privileged ? 'owner' : 'viewer')
   const isOwner = myPerm === 'owner'
-  const canComment = myPerm === 'owner' || myPerm === 'commenter'
+  const canComment = myPerm === 'owner' || myPerm === 'commenter' || myPerm === 'trusted'
   const officialFeedback = feedback_history.filter((f) => !f.advisory)
   const advisoryFeedback = feedback_history.filter((f) => f.advisory)
   const visualMedia = media.filter((m) => m.kind === 'image' || m.kind === 'video')
@@ -655,8 +657,12 @@ export function ReviewDetail({
                 <option value="superseded">Superseded</option>
               </select>
             ) : (
-              <span className={`pill ${myPerm === 'commenter' ? 'amber' : 'blue'}`}>
-                {myPerm === 'commenter' ? 'Shared · Advisory Commenter' : 'Shared · Read-Only Viewer'}
+              <span className={`pill ${myPerm === 'trusted' ? 'green' : myPerm === 'commenter' ? 'amber' : 'blue'}`}>
+                {myPerm === 'trusted'
+                  ? 'Shared · Trusted Commenter (goes straight to agents)'
+                  : myPerm === 'commenter'
+                    ? 'Shared · Advisory Commenter'
+                    : 'Shared · Read-Only Viewer'}
               </span>
             )}
             {review.agent && <span className="pill">{review.agent}</span>}

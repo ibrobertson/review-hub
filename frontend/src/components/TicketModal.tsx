@@ -37,7 +37,8 @@ export function TicketModal({
   onCreated,
 }: TicketModalProps) {
   const commentableProjects = projects.filter(
-    (p) => p.my_permission === 'owner' || p.my_permission === 'commenter' || p.slug === projectSlug,
+    (p) => p.my_permission === 'owner' || p.my_permission === 'commenter' ||
+      p.my_permission === 'trusted' || p.slug === projectSlug,
   )
   const defaultTargetSlug =
     projectSlug && projectSlug !== 'all' ? projectSlug : commentableProjects[0]?.slug || projects[0]?.slug || 'default'

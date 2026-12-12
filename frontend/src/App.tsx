@@ -367,7 +367,9 @@ export default function App() {
   const canSubmitTicketOnActiveProject =
     isActiveProjectOwner ||
     activeProject?.my_permission === 'commenter' ||
+    activeProject?.my_permission === 'trusted' ||
     overview?.project.my_permission === 'commenter' ||
+    overview?.project.my_permission === 'trusted' ||
     (auth?.kind === 'share' && auth.share?.permission === 'commenter')
 
   // If user switches to a friend's game while on an owner-only view, switch cleanly to reviews
