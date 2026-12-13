@@ -101,6 +101,22 @@ function clearStoredDraft(reviewId: string) {
   }
 }
 
+const GRAPH_SUFFIX = /[-_. ]?(spectrogram|spectrum|waveform|wave|spec|graph|audio[-_]?check)$/i
+
+/** Map each audio item's id to the picture made of it, matched by file name (case ignored). */
+function pairAudioGraphs(audio: MediaItem[], images: MediaItem[]): Map<number, MediaItem> {
+  const stem = (f: string) => f.replace(/^.*[\\/]/, '').replace(/\.[^.]+$/, '').toLowerCase()
+  const byStem = new Map<string, MediaItem>()
+  for (const a of audio) if (!byStem.has(stem(a.filename))) byStem.set(stem(a.filename), a)
+  const out = new Map<number, MediaItem>()
+  for (const img of images) {
+    const s = stem(img.filename)
+    const a = byStem.get(s) ?? byStem.get(s.replace(GRAPH_SUFFIX, ''))
+    if (a && !out.has(a.id)) out.set(a.id, img)
+  }
+  return out
+}
+
 export function ReviewDetail({
   reviewId,
   projectName,
@@ -613,9 +629,14 @@ export function ReviewDetail({
   }
   const officialFeedback = feedback_history.filter((f) => !f.advisory)
   const advisoryFeedback = feedback_history.filter((f) => f.advisory)
-  const visualMedia = media.filter((m) => m.kind === 'image' || m.kind === 'video')
-  const imageMedia = media.filter((m) => m.kind === 'image')
+  // Sound reviews: the sound is what gets judged, so players come first. A picture named after a
+  // sound (hammer_1.png, hammer_1_spectrogram.png beside hammer_1.wav) is that sound's graph: it is
+  // folded into the player instead of filling the picture grid.
   const audioMedia = media.filter((m) => m.kind === 'audio')
+  const audioGraphs = pairAudioGraphs(audioMedia, media.filter((m) => m.kind === 'image'))
+  const pairedGraphIds = new Set([...audioGraphs.values()].map((g) => g.id))
+  const visualMedia = media.filter((m) => (m.kind === 'image' || m.kind === 'video') && !pairedGraphIds.has(m.id))
+  const imageMedia = visualMedia.filter((m) => m.kind === 'image')
   const model3dMedia = media.filter((m) => m.kind === 'model3d')
   const otherMedia = media.filter((m) => !['image', 'video', 'audio', 'model3d'].includes(m.kind))
 
@@ -1147,6 +1168,26 @@ export function ReviewDetail({
                 </div>
               ) : (
                 <>
+                  {/* Audio players with A/B auto-pause, loop & timestamped notes */}
+                  {audioMedia.length > 0 && (
+                    <div style={{ padding: 13, display: 'flex', flexDirection: 'column', gap: 10 }}>
+                      {audioMedia.map((a) => (
+                        <div className="share-float" key={a.id}>
+                          <ShareChip k={`media:${a.id}`} caption={a.caption} />
+                          <AudioPlayerCard
+                            reviewId={review.id}
+                            media={a}
+                            graph={audioGraphs.get(a.id)}
+                            onSaved={(msg) => {
+                              onMutated(msg)
+                              load(true)
+                            }}
+                          />
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
                   {visualMedia.length > 0 && (
                     <div
                       className={`media-grid ${
@@ -1208,25 +1249,6 @@ export function ReviewDetail({
                             })
                           }
                         />
-                        </div>
-                      ))}
-                    </div>
-                  )}
-
-                  {/* Audio players with A/B auto-pause, loop & timestamped notes */}
-                  {audioMedia.length > 0 && (
-                    <div style={{ padding: 13, display: 'flex', flexDirection: 'column', gap: 10 }}>
-                      {audioMedia.map((a) => (
-                        <div className="share-float" key={a.id}>
-                          <ShareChip k={`media:${a.id}`} caption={a.caption} />
-                          <AudioPlayerCard
-                            reviewId={review.id}
-                            media={a}
-                            onSaved={(msg) => {
-                              onMutated(msg)
-                              load(true)
-                            }}
-                          />
                         </div>
                       ))}
                     </div>

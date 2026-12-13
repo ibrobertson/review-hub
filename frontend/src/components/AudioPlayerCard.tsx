@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { Download, MessageSquarePlus, Music, Repeat, Save, Trash2 } from 'lucide-react'
+import { AudioWaveform, Download, MessageSquarePlus, Pause, Play, Repeat, Save, Trash2 } from 'lucide-react'
 import type { MediaItem } from '../types'
 import { api } from '../api'
 
@@ -13,11 +13,15 @@ function fmtTime(sec: number): string {
 interface AudioPlayerCardProps {
   reviewId: string
   media: MediaItem
+  /** The sound's spectrogram/waveform picture, if the review has one: shown only on request. */
+  graph?: MediaItem
   onSaved: (msg: string) => void
 }
 
-export function AudioPlayerCard({ reviewId, media, onSaved }: AudioPlayerCardProps) {
+export function AudioPlayerCard({ reviewId, media, graph, onSaved }: AudioPlayerCardProps) {
   const audioRef = useRef<HTMLAudioElement>(null)
+  const [playing, setPlaying] = useState(false)
+  const [showGraph, setShowGraph] = useState(false)
   const [loop, setLoop] = useState(false)
   const [currentTime, setCurrentTime] = useState(0)
   const [showNotes, setShowNotes] = useState(false)
@@ -34,9 +38,30 @@ export function AudioPlayerCard({ reviewId, media, onSaved }: AudioPlayerCardPro
         if (other !== el && !other.paused) other.pause()
       })
     }
+    const onState = () => setPlaying(!el.paused)
     el.addEventListener('play', onPlay)
-    return () => el.removeEventListener('play', onPlay)
+    el.addEventListener('play', onState)
+    el.addEventListener('pause', onState)
+    el.addEventListener('ended', onState)
+    return () => {
+      el.removeEventListener('play', onPlay)
+      el.removeEventListener('play', onState)
+      el.removeEventListener('pause', onState)
+      el.removeEventListener('ended', onState)
+    }
   }, [])
+
+  // One big button: play from the start (sound effects are short), or stop.
+  const playFromStart = () => {
+    const el = audioRef.current
+    if (!el) return
+    if (!el.paused) {
+      el.pause()
+      return
+    }
+    el.currentTime = 0
+    void el.play()
+  }
 
   const addNote = () => {
     const s = noteInput.trim()
@@ -68,11 +93,29 @@ export function AudioPlayerCard({ reviewId, media, onSaved }: AudioPlayerCardPro
 
   return (
     <div className="audio-card">
-      <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-        <Music size={15} color="var(--orange)" />
-        <strong>{media.caption || media.filename}</strong>
-        <span className="muted mono" style={{ fontSize: 11 }}>{media.filename}</span>
-        <div style={{ marginLeft: 'auto', display: 'flex', gap: 5 }}>
+      <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+        <button
+          className="audio-play"
+          onClick={playFromStart}
+          title={playing ? 'Stop' : 'Play from the start'}
+          aria-label={playing ? `Stop ${media.filename}` : `Play ${media.filename}`}
+        >
+          {playing ? <Pause size={18} /> : <Play size={18} />}
+        </button>
+        <div style={{ display: 'flex', flexDirection: 'column', minWidth: 0 }}>
+          <strong>{media.caption || media.filename}</strong>
+          <span className="muted mono" style={{ fontSize: 11 }}>{media.filename}</span>
+        </div>
+        <div style={{ marginLeft: 'auto', display: 'flex', gap: 5, flexWrap: 'wrap' }}>
+          {graph && (
+            <button
+              className={`btn sm ${showGraph ? 'selected' : 'ghost'}`}
+              onClick={() => setShowGraph((g) => !g)}
+              title={`Show the picture of this sound (${graph.filename})`}
+            >
+              <AudioWaveform size={12} /> Graph
+            </button>
+          )}
           <button
             className={`btn sm ${loop ? 'selected' : 'ghost'}`}
             onClick={() => setLoop((l) => !l)}
@@ -101,6 +144,12 @@ export function AudioPlayerCard({ reviewId, media, onSaved }: AudioPlayerCardPro
         preload="metadata"
         onTimeUpdate={(e) => setCurrentTime(e.currentTarget.currentTime)}
       />
+
+      {graph && showGraph && (
+        <a href={graph.url} target="_blank" rel="noreferrer" className="audio-graph" title="Open full size">
+          <img src={graph.url} alt={graph.caption || graph.filename} loading="lazy" />
+        </a>
+      )}
 
       {showNotes && (
         <div className="audio-notes-box">

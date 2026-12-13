@@ -48,5 +48,17 @@ bible. Peaks below -1 dBFS; ambience beds well below SFX.
 
 ## Review
 
-Send the human a review page with each sound's spectrogram and a link to the
-file (the review page can play audio files), saying what to listen for.
+The human judges sounds by listening. Send the sound files themselves as review
+items, each captioned with what to listen for; the review site shows a player
+for each one, at the top of the page. Spectrograms are for your own check:
+leave them out, or send them named after their sound (`hammer_1.png` beside
+`hammer_1.wav`) so the site folds each into its player behind a Graph button
+instead of showing a wall of pictures. Never send a sound only as a picture,
+and never put the sound files in `--attach`.
+
+```bash
+python <kit>/tools/send_review.py --game "<Game>" --dept audio --topic "<what>" \
+  --note "<how they were made and checked>" \
+  assets/audio/sfx/hammer_1.wav:"Hammer 1: a dull wooden knock, no ring" \
+  /tmp/a/hammer_1.png:"Hammer 1: spectrogram"
+```

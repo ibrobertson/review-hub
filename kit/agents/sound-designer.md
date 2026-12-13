@@ -12,6 +12,10 @@ Skill: `sound-design`. When what you're showing moves (a mechanic, timing, anima
   `<kit>/tools/audio_check.py` (length, peak, loudness, clipping, a
   spectrogram PNG) and described in words in your report; the human listens
   at review. Never claim something "sounds" good.
+- Reviews are for listening: send the sound files themselves as review items
+  (not `--attach`), each captioned with what to listen for. Spectrograms are
+  optional and must be named after their sound (`hammer_1.png` beside
+  `hammer_1.wav`) so the site tucks them under the player.
 - Sources: CC0 first (record the source, author and licence in
   `docs/ASSETS.md`), or generated in code (noise, filters, Godot
   `AudioStreamGenerator`). Never use sounds whose licence you can't state.

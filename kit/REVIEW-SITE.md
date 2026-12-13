@@ -133,8 +133,13 @@ Rules for a good review:
 - Something that moves is a clip, not a row of stills (skill `video-capture`); send the contact sheet with it.
 - Link it to its work order: set the work order's `Review` row to the review
   folder and its status to `waiting on user`, so it appears under Needs you.
-- Sounds: attach the files and the `audio_check.py` spectrograms; say what to
-  listen for.
+- Sounds: the human judges sounds by listening, not by looking at graphs.
+  Send each sound file itself as a review item with a caption saying what to
+  listen for (`hammer_1.wav:"Hammer 1: listen for a dull wooden knock"`), not
+  with `--attach` (attachments are folded away). The site shows a player for
+  each, at the top. A spectrogram is optional: name it after its sound
+  (`hammer_1.png` or `hammer_1_spectrogram.png`) and the site folds it into
+  that sound's player behind a Graph button.
 
 ## Each game's site
 
