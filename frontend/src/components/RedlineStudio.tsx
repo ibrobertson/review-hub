@@ -814,7 +814,9 @@ export function RedlineStudio({
     .filter((x) => x.mark.tool === 'pin')
 
   const stageBg = backdrop === 'dark' ? '#141517' : backdrop === 'gray' ? '#7a7a7a' : '#f5f3ee'
-  const headerTitle = capturedFrame?.mediaFilename || item?.caption || item?.filename || 'Snapshot'
+  const itemLabel = item?.caption || item?.filename
+  const headerTitle =
+    capturedFrame?.mediaFilename || (item?.subject && itemLabel ? `${item.subject} · ${itemLabel}` : itemLabel) || 'Snapshot'
 
   return (
     <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="Redline and Media Studio">

@@ -94,6 +94,10 @@ approved references, not against the previous round.
 - [ ] **Camera hides or cuts the subject.** Camera inside foliage, subject
   cropped, the thing under review too small to judge, foreground objects
   blocking. Add a shot rather than moving a fixed camera.
+- [ ] **Full-size images, one view each.** No contact sheet, montage or
+  grid of small shots sent to the human; views of one thing go as a subject
+  gallery (caption `Subject > view`). *(user, 2026-12-12: many small
+  screenshots on one screen are hard to see)*
 - [ ] **Captions match the images.** Left-to-right order, version names,
   which file is which. Work out positions from the camera, don't assume.
   *(pine lineup caption order)*

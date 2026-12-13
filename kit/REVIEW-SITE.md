@@ -130,7 +130,18 @@ Rules for a good review:
   camera). Third-party images are labelled "reference (not ours)" and never
   committed unless their licence allows.
 - Attach what was shown (textures, sound files, the script that made it). `--attach` can be repeated (`--attach a.py --attach b.json`) or placed at the end (`--attach a.py b.json`); `path:"caption"` review items are never silently swallowed into `--attach`.
-- Something that moves is a clip, not a row of stills (skill `video-capture`); send the contact sheet with it.
+- **One full-size image per view, never a grid of small shots.** Contact
+  sheets and side-by-side montages are for your own checks; the human can't
+  judge tiny tiles. Several views of one thing (angles of a model, key
+  frames of a clip, options for one choice) go as a **subject gallery**:
+  start each caption with the subject and ` > `, e.g.
+  `fin_side.png:"Trout fins > side" fin_top.png:"Trout fins > top"`. The page
+  shows one card per subject; clicking it opens that subject full screen, one
+  image at a time (← → step through it). Different subjects in one review
+  each get their own name.
+- Something that moves is a clip, not a row of stills (skill `video-capture`);
+  if stills help too, send a few full-size key frames as a subject gallery,
+  not the contact sheet.
 - Link it to its work order: set the work order's `Review` row to the review
   folder and its status to `waiting on user`, so it appears under Needs you.
 - Sounds: the human judges sounds by listening, not by looking at graphs.

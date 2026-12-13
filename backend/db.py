@@ -286,6 +286,8 @@ def init_db() -> None:
         _ensure_column(conn, "redlines", "base_frame_path", "TEXT NOT NULL DEFAULT ''")
         _ensure_column(conn, "tickets", "attachment_path", "TEXT NOT NULL DEFAULT ''")
         _ensure_column(conn, "media_items", "size_bytes", "INTEGER NOT NULL DEFAULT 0")
+        # v1.13.0: subject galleries (several images of one subject open as one full-screen gallery)
+        _ensure_column(conn, "media_items", "subject", "TEXT NOT NULL DEFAULT ''")
         # Multi-creator & quota columns (v1.3.0)
         _ensure_column(conn, "users", "can_create_projects", "INTEGER NOT NULL DEFAULT 0")
         _ensure_column(conn, "projects", "owner_user_id", "INTEGER REFERENCES users(id) ON DELETE SET NULL")

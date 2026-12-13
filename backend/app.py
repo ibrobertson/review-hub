@@ -77,7 +77,7 @@ from backup import backup_dir, backup_overview, nightly_loop, run_backup
 from security import password_needs_rehash, password_problem, require_good_password, require_protected_channel
 from media_utils import classify_kind, composite_redline, inspect_media, save_data_url_image
 
-VERSION = os.environ.get("REVIEW_HUB_VERSION", "1.12.1")
+VERSION = os.environ.get("REVIEW_HUB_VERSION", "1.13.0")
 STATIC_DIR = Path(os.environ.get("REVIEW_HUB_STATIC", Path(__file__).resolve().parent.parent / "frontend" / "dist"))
 # The public starter kit (kit/ in the repo), served as /kit.tar.gz.
 KIT_DIR = Path(os.environ.get("REVIEW_HUB_KIT", Path(__file__).resolve().parent.parent / "kit"))
@@ -453,6 +453,7 @@ def serialize_media(row: sqlite3.Row) -> dict[str, Any]:
         "filename": row["filename"],
         "kind": row["kind"],
         "caption": row["caption"],
+        "subject": row["subject"] if "subject" in row.keys() else "",
         "sort_order": row["sort_order"],
         "width": row["width"],
         "height": row["height"],
@@ -983,12 +984,14 @@ curl -s -X POST {BASE_URL}/api/reviews \\
     "questions": [
       {"q": "Approve this layout?", "options": ["Yes, ship it", "Needs tweaks"], "proposal": 0}
     ],
-    "captions": {"shot1.png": "Desktop view"}
+    "captions": {"shot1.png": "Desktop view", "shot2.png": "Phone view"},
+    "subjects": {"shot1.png": "Dashboard", "shot2.png": "Dashboard"}
   }' \\
   -F 'files=@shot1.png' \\
   -F 'attachments=@notes.md'
 ```
 - `files` supports images (`.png`, `.jpg`, `.webp`), video clips (`.mp4`, `.webm`), audio (`.wav`, `.mp3`, `.ogg`), and 3D models (`.glb`).
+- Send each screenshot as its own full-size file, never a grid of small shots in one image. Several views of one thing share a `subjects` entry: the page shows one card per subject, and clicking it opens that subject full-screen, one image at a time (← → and the filmstrip step through it).
 - `attachments` supports `.md` (rendered inline), code files (`.py`, `.gd`, `.json`, etc.), and audio.
 - Omit `files` for text-only design/architecture decision reviews.
 - Always share the returned review URL (`{BASE_URL}/?project=<slug>&review=<id>`) with the human.
@@ -2507,6 +2510,11 @@ async def create_review(
     status = str(meta.get("status") or "needs_review").strip()
     questions = meta.get("questions") or []
     captions: dict[str, str] = meta.get("captions") or {}
+    # Optional subject per file: images that share a subject show as one card that opens
+    # a full-screen gallery of just that subject (one image at a time).
+    subjects: dict[str, str] = meta.get("subjects") or {}
+    if not isinstance(subjects, dict):
+        raise HTTPException(400, "metadata.subjects must be an object of filename -> subject")
     supersede_previous = bool(meta.get("supersede_previous", False))
     created_at = str(meta.get("created_at") or utc_now())
 
@@ -2618,11 +2626,12 @@ async def create_review(
                                 pass
 
                     cap = captions.get(orig_name) or captions.get(dest.name) or ("Attached file" if is_att else dest.name)
+                    subj = "" if is_att else str(subjects.get(orig_name) or subjects.get(dest.name) or "").strip()[:200]
                     conn.execute(
                         """INSERT INTO media_items
-                           (review_id, filename, rel_path, kind, caption, sort_order, width, height, thumb_path, is_attachment, size_bytes)
-                           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                        (review_id, dest.name, rel_path, kind, cap, sort_idx, w, h, thumb_rel, is_att, file_bytes),
+                           (review_id, filename, rel_path, kind, caption, sort_order, width, height, thumb_path, is_attachment, size_bytes, subject)
+                           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                        (review_id, dest.name, rel_path, kind, cap, sort_idx, w, h, thumb_rel, is_att, file_bytes, subj),
                     )
                     sort_idx += 1
 

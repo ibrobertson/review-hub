@@ -8,7 +8,9 @@ description: Record short review clips (5-20 s) of things a still can't show - g
 A still answers "does it look right?"; a clip answers "does it **move and
 feel** right?". Use a clip when the decision is about timing, motion,
 rhythm or cause and effect; use stills for shape, colour and composition.
-Often send both: the clip plus the contact sheet.
+Often send both: the clip plus a few full-size key frames as a subject
+gallery (`frame_02.png:"Cast > 0.4 s"`). The contact sheet is for your own
+check; its tiles are too small for the human.
 
 | Department | Typical clips |
 |---|---|
@@ -95,7 +97,8 @@ Look at frame 0 yourself (`ffmpeg -i clip.mp4 -frames:v 1 f0.png`) and use
 ```
 python <kit>/tools/send_review.py --game "<Game>" --dept <your department> --topic "<what>" \
   --note "<what to watch for; the decision, as a question>" \
-  cast.mp4:"cast at 1x" cast_half.mp4:"half speed" cast.sheet.png:"frames"
+  cast.mp4:"cast at 1x" cast_half.mp4:"half speed" \
+  f12.png:"Cast key frames > loop back" f30.png:"Cast key frames > release"
 ```
 
 On the review page the clip loops muted; clicking it opens it large with

@@ -96,8 +96,10 @@ paying for or relying on it.
 4. **Numeric checks** where possible: loop seam (first vs last frame pose
    difference ≈ 0), amplitude and frequency against the targets above, foot
    sliding (foot bone world velocity while planted ≈ 0), joint limits, no NaNs.
-5. Show the user the contact sheet (and a short frame sequence or GIF if they
-   want), not just numbers. Feel is their call.
+5. Show the user a clip (skill `video-capture`) plus a few full-size key
+   frames as one subject gallery (`f08.png:"Trout swim > tail left"`), not
+   just numbers and not the contact sheet (its tiles are too small to judge).
+   Feel is their call.
 
 The `art-director` agent can review contact sheets against STYLE.md's
 animation rules.

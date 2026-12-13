@@ -428,6 +428,33 @@ class TestEndToEndNoNetwork(unittest.TestCase):
         self._env_patch.stop()
         self._tmp.cleanup()
 
+    def test_hub_upload_subject_captions(self) -> None:
+        captured: list[dict] = []
+
+        def fake_urlopen(req, timeout=60):
+            fields, _files = _parse_multipart(req.data, req.get_header("Content-type"))
+            captured.append(json.loads(fields["metadata"]))
+            return _FakeHubResponse({"review": {"id": "2026-12-12-1400-fins"}, "url": "/?project=mend-river&review=x"})
+
+        with mock.patch.object(send_review.urllib.request, "urlopen", side_effect=fake_urlopen):
+            with contextlib.redirect_stdout(io.StringIO()):
+                rc = send_review.main([
+                    "--game", "Mend River", "--dept", "art", "--topic", "Fins",
+                    "--hub", "http://hub.test", "--archive", str(self.tmp / "archive"),
+                    f"{self.img1}:Trout fins > side",
+                    f"{self.img2}:Before > after shot",
+                ])
+        self.assertEqual(rc, 0)
+        meta = captured[0]
+        self.assertEqual(meta["subjects"], {"hero.png": "Trout fins", "backlit.png": "Before"})
+        self.assertEqual(meta["captions"], {"hero.png": "side", "backlit.png": "after shot"})
+
+    def test_split_subject(self) -> None:
+        self.assertEqual(send_review.split_subject("Trout fins > side"), ("Trout fins", "side"))
+        self.assertEqual(send_review.split_subject("a>b no spaces"), ("", "a>b no spaces"))
+        self.assertEqual(send_review.split_subject(" > only caption"), ("", "only caption"))
+        self.assertEqual(send_review.split_subject("A > B > C"), ("A", "B > C"))
+
     def test_hub_upload_repeated_attach_before_images(self) -> None:
         captured: list[tuple[str, dict, list[tuple[str, str, bytes]]]] = []
 

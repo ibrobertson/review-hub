@@ -108,6 +108,8 @@ export interface MediaItem {
   filename: string
   kind: 'image' | 'video' | 'audio' | 'model3d' | 'markdown' | 'code' | 'file'
   caption: string
+  /** Images sharing a subject show as one card that opens a full-screen gallery of just them. */
+  subject?: string
   sort_order: number
   width: number
   height: number

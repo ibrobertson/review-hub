@@ -14,6 +14,12 @@ Every review is a new folder named date-time-topic (never overwritten). Each gam
 site also lives in its repo: run inside the game repo and the same pages go
 to <repo>/reviews/ (or --archive DIR / REVIEW_ARCHIVE), so the review history
 is versioned in git. The kit's REVIEW-SITE.md documents the whole site.
+Subjects: several views of one thing go to the hub as one subject gallery by
+starting their captions with the subject and " > ":
+    fin_side.png:"Trout fins > side" fin_top.png:"Trout fins > top"
+The review page shows one card per subject; clicking it opens that subject
+full screen, one image at a time. Send each view as its own full-size image,
+never a grid of small shots in one picture (those are for your own checks).
 --attach adds files (textures, scripts) to the snapshot as links (repeatable:
 --attach f1 --attach f2, or pass multiple files at the end; path:"caption"
 review items are never swallowed into --attach).
@@ -539,6 +545,20 @@ def split_caption_spec(spec: str) -> tuple[str, str, bool]:
     return spec, "", False
 
 
+SUBJECT_SEP = " > "
+
+
+def split_subject(caption: str) -> tuple[str, str]:
+    """Split 'Subject > caption' into (subject, caption); no ' > ' means no subject."""
+    if SUBJECT_SEP not in caption:
+        return "", caption
+    subject, rest = caption.split(SUBJECT_SEP, 1)
+    subject, rest = subject.strip(), rest.strip()
+    if not subject:
+        return "", rest
+    return subject, rest
+
+
 def _next_arg_seq(namespace: argparse.Namespace) -> int:
     seq = getattr(namespace, "_arg_seq", 0)
     setattr(namespace, "_arg_seq", seq + 1)
@@ -779,7 +799,14 @@ def main(argv: list[str] | None = None) -> int:
     if a.hub:
         hub = a.hub.rstrip("/")
         proj = slug(a.game)
-        caps = {name: cap for name, cap in items if cap}
+        caps: dict[str, str] = {}
+        subjects: dict[str, str] = {}
+        for name, cap in items:
+            subj, short = split_subject(cap)
+            if subj:
+                subjects[name] = subj
+            if short:
+                caps[name] = short
         upload_files: list[tuple[str, str, bytes, str]] = []
         for src, name in srcs:
             ctype = mimetypes.guess_type(name)[0] or "application/octet-stream"
@@ -801,6 +828,7 @@ def main(argv: list[str] | None = None) -> int:
             "note": a.note,
             "questions": [parse_ask(q) for q in a.ask],
             "captions": caps,
+            "subjects": subjects,
             "departments": DEPTS,
         }
         body, ctype_hdr = _encode_multipart({"metadata": json.dumps(meta)}, upload_files)

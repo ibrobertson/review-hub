@@ -106,7 +106,8 @@ verbatim in STUDY.md ("User verdict") and the chosen references in
 STYLE.md's References and Not-this lists.
 
 Send a reference review (`send_review.py`, run inside the game repo) with the
-contact sheet, the best views per model and the STUDY.md summary, and ask
+best views per model as full-size images, one subject gallery per model
+(`p3_side.png:"P3 brook trout > side"`), and the STUDY.md summary, and ask
 which references set the direction. Record the answer in STYLE.md (and in
 the asset's brief), then build.
 

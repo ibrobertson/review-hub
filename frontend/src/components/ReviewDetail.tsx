@@ -166,6 +166,8 @@ export function ReviewDetail({
     index: number
     editingRedline?: RedlineEntry | null
     capturedFrame?: CapturedFrameInput | null
+    /** Set when a subject card was opened: the studio steps through only that subject. */
+    subject?: string
   } | null>(null)
   const [previewRedline, setPreviewRedline] = useState<RedlineEntry | null>(null)
 
@@ -637,6 +639,33 @@ export function ReviewDetail({
   const pairedGraphIds = new Set([...audioGraphs.values()].map((g) => g.id))
   const visualMedia = media.filter((m) => (m.kind === 'image' || m.kind === 'video') && !pairedGraphIds.has(m.id))
   const imageMedia = visualMedia.filter((m) => m.kind === 'image')
+  // Subject galleries: images and clips that share a subject collapse into one card
+  // (in first-appearance order); everything else stays one card per file.
+  type GridEntry =
+    | { type: 'single'; m: MediaItem; idx: number }
+    | { type: 'subject'; subject: string; items: MediaItem[] }
+  const gridEntries: GridEntry[] = []
+  {
+    const bySubject = new Map<string, MediaItem[]>()
+    visualMedia.forEach((m, idx) => {
+      const subj = (m.subject || '').trim()
+      if (!subj) {
+        gridEntries.push({ type: 'single', m, idx })
+        return
+      }
+      const existing = bySubject.get(subj)
+      if (existing) existing.push(m)
+      else {
+        const items = [m]
+        bySubject.set(subj, items)
+        gridEntries.push({ type: 'subject', subject: subj, items })
+      }
+    })
+  }
+  const studioSubject = studioState?.subject
+  const studioMedia = studioSubject
+    ? visualMedia.filter((m) => (m.subject || '').trim() === studioSubject)
+    : visualMedia
   const model3dMedia = media.filter((m) => m.kind === 'model3d')
   const otherMedia = media.filter((m) => !['image', 'video', 'audio', 'model3d'].includes(m.kind))
 
@@ -986,7 +1015,7 @@ export function ReviewDetail({
                   </span>
                 </span>
                 <div style={{ display: 'flex', gap: 5, alignItems: 'center', flexWrap: 'wrap' }}>
-                  {mode === 'grid' && visualMedia.length > 2 && (
+                  {mode === 'grid' && gridEntries.length > 2 && (
                     <div className="seg-group" role="group" aria-label="Grid columns">
                       {([1, 2, 3] as const).map((cols) => (
                         <button
@@ -1191,12 +1220,70 @@ export function ReviewDetail({
                   {visualMedia.length > 0 && (
                     <div
                       className={`media-grid ${
-                        visualMedia.length === 1 ? 'single' : gridCols === 1 ? 'single' : gridCols === 3 ? 'cols-3' : ''
+                        gridEntries.length === 1 ? 'single' : gridCols === 1 ? 'single' : gridCols === 3 ? 'cols-3' : ''
                       }`}
                     >
-                      {visualMedia.map((m, idxInVisual) => {
+                      {gridEntries.map((entry) => {
+                        if (entry.type === 'subject') {
+                          const { subject, items } = entry
+                          const cover = items[0]
+                          const rlTotal = items.reduce((n, it) => n + redlineCountFor(it.id), 0)
+                          const clipCount = items.filter((it) => it.kind === 'video').length
+                          return (
+                            <div key={`subject:${subject}`} className="media-card subject-card">
+                              <button
+                                className="subject-cover"
+                                onClick={() => setStudioState({ index: 0, subject })}
+                                title={`Open ${subject} full screen (${items.length} images, ← → to step)`}
+                              >
+                                {cover.kind === 'video' ? (
+                                  <video src={cover.url} loop muted autoPlay playsInline preload="metadata" />
+                                ) : (
+                                  <img src={cover.url} alt={cover.caption || cover.filename} loading="lazy" />
+                                )}
+                                <span className="subject-count pill mono">
+                                  <Layers size={10} /> {items.length}
+                                </span>
+                              </button>
+                              <div className="subject-strip">
+                                {items.map((it, i) => (
+                                  <button
+                                    key={it.id}
+                                    className="subject-thumb"
+                                    onClick={() => setStudioState({ index: i, subject })}
+                                    title={it.caption || it.filename}
+                                  >
+                                    {it.thumb_url ? <img src={it.thumb_url} alt="" loading="lazy" /> : <Film size={14} />}
+                                  </button>
+                                ))}
+                              </div>
+                              <div className="media-caption">
+                                <span>
+                                  <strong>{subject}</strong>
+                                  <span className="muted">
+                                    {' '}· {items.length} {items.length === 1 ? 'image' : 'images'}
+                                  </span>
+                                </span>
+                                <span style={{ display: 'flex', gap: 5, flex: 'none' }}>
+                                  {clipCount > 0 && (
+                                    <span className="pill blue">
+                                      <Film size={10} /> {clipCount}
+                                    </span>
+                                  )}
+                                  {rlTotal > 0 && (
+                                    <span className="pill red">
+                                      {rlTotal} redline{rlTotal > 1 ? 's' : ''}
+                                    </span>
+                                  )}
+                                </span>
+                              </div>
+                            </div>
+                          )
+                        }
+                        const { m, idx: idxInVisual } = entry
                         const rlCount = redlineCountFor(m.id)
                         return (
+
                           <button
                             key={m.id}
                             className="media-card"
@@ -1862,10 +1949,11 @@ export function ReviewDetail({
       </div>
 
       {/* Full-screen Redline & Video Studio */}
-      {studioState !== null && (visualMedia.length > 0 || studioState.capturedFrame) && (
+      {studioState !== null && (studioMedia.length > 0 || studioState.capturedFrame) && (
         <RedlineStudio
           reviewId={review.id}
-          mediaList={visualMedia}
+          key={studioSubject ?? ''}
+          mediaList={studioMedia}
           initialIndex={studioState.index}
           existingRedlines={redlines}
           editingRedline={studioState.editingRedline || null}
