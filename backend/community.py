@@ -329,7 +329,7 @@ def list_posts(request: Request, kind: str = "", author: str = "", before: str =
             where.append("EXISTS (SELECT 1 FROM community_files f WHERE f.post_id = p.id AND f.kind IN ('doc', 'code'))")
         elif kind == "link":
             where.append("p.link_url != ''")
-        sql = POST_SELECT + (" WHERE " + " AND ".join(where) if where else "") + " ORDER BY p.created_at DESC, p.id DESC LIMIT ?"
+        sql = POST_SELECT + (" WHERE " + " AND ".join(where) if where else "") + " ORDER BY p.created_at DESC, p.rowid DESC LIMIT ?"  # rowid: ids are random, so same-second posts keep newest first
         rows = conn.execute(sql, (*params, max(1, min(100, limit)))).fetchall()
         posts = [_post_out(conn, r, actor) for r in rows]
         quota = _quota_bytes(actor)
