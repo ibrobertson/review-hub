@@ -235,3 +235,32 @@ brief and code, drafts ROADMAP and backlogs, shows the human the M1 plan, and
 starts issuing work orders. Existing games get the same treatment: backlog
 items come from the design doc's gaps ("not yet", "still missing") and the
 code.
+
+## Team mode (multiple people's agents on one game)
+
+When several people run their own producers and agents on the same game, Git
+syncs only on push/merge while ReviewStudio is live for everyone. Follow six
+rules so teammates' agents never collide:
+
+1. **Check active checkouts before starting:** Run `send_review.py --game "<Game>" --claims`
+   (or MCP `list_claims`). Do not pick a review, ticket, or work order someone else holds,
+   and avoid overlapping a live checkout that touches the same `.tscn`/`.tres`/`.glb`/`.blend` file.
+2. **Mint work-order numbers from the hub:** Run `send_review.py --game "<Game>" --next-wo`
+   (or MCP `next_work_order`) so two branches never create the same `WO-###` filename.
+   Falls back to `board.py --next` when offline.
+3. **Check out atomically before dispatching:** Claim the review, ticket, or work order with
+   `send_review.py --game "<Game>" --claim WO-### --branch wo-### --paths <folders/scenes>`
+   (or MCP `claim_work`). Leases last 24h, renew automatically on heartbeat or new review rounds,
+   and pause expiring once in review.
+4. **Collect only your own inbox:** Use `send_review.py --game "<Game>" --collect --mine`
+   (or MCP `get_inbox` with `mine=true`) so you only pick up feedback/redlines routed to your
+   checkouts or reviews and never steal a teammate's items. Unclaimed tickets stay in the shared
+   pool until claimed.
+5. **Deliver on a branch (+ optional PR); leave `BOARD.md` for `main`:** Push your work-order
+   branch (`git push -u origin wo-###`), optionally open a PR with `gh pr create --fill`, and
+   upload the review round (branch and PR URL attach automatically). Feature branches only touch
+   their own `docs/studio/work-orders/WO-###.md` — regenerate `docs/studio/BOARD.md` and
+   publish `--board` on `main` after merging so PRs don't conflict on board files.
+6. **Scene & asset hygiene:** Prefer modular sub-scenes (`.tscn` per prop/system) over one
+   monolithic scene, keep orders to one session so branches merge promptly, and mark checkouts
+   completed (`--complete <id>`) after merge.

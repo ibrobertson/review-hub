@@ -34,10 +34,10 @@ USERNAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{1,31}$")
 
 @dataclass
 class Grant:
-    scope_type: str  # 'project' | 'thread' | 'review'
+    scope_type: str  # 'project' | 'dept' | 'thread' | 'review'
     project_slug: str
     scope_value: str
-    permission: str  # 'viewer' | 'commenter' | 'trusted'
+    permission: str  # 'viewer' | 'commenter' | 'trusted' | 'contributor' | 'lead' | 'co_owner'
 
 
 @dataclass
@@ -312,8 +312,18 @@ def resolve_actor(request: Request, conn: sqlite3.Connection) -> Actor:
             creator_username = creator["username"]
             can_create = bool(creator_role == "owner" or dict(creator).get("can_create_projects", 0))
         owned = _load_owned_projects(conn, created_by, include_unowned=(creator_role == "owner"))
+        agent_grants = (
+            [g for g in _load_user_grants(conn, created_by) if can_contribute(g.permission)]
+            if created_by is not None
+            else []
+        )
         if scoped_slug:
             owned = {s for s in owned if s == scoped_slug}
+            agent_grants = [
+                g for g in agent_grants
+                if (g.scope_type == "project" and g.scope_value == scoped_slug)
+                or (g.scope_type != "project" and g.project_slug == scoped_slug)
+            ]
         conn.execute("UPDATE api_keys SET last_used_at = ? WHERE id = ?", (utc_now(), row["id"]))
         return Actor(
             kind="agent",
@@ -325,6 +335,7 @@ def resolve_actor(request: Request, conn: sqlite3.Connection) -> Actor:
             scoped_project_slug=scoped_slug,
             api_key_id=row["id"],
             api_key_name=row["name"],
+            grants=agent_grants,
             owned_projects=owned,
         )
 
@@ -433,9 +444,45 @@ def can_create_project(actor: Actor, slug: str = "") -> bool:
     return actor.is_site_admin or actor.can_create_projects
 
 
-# Grant permissions, weakest first. 'trusted' is a commenter whose posts go
-# straight to the owner's agents without the owner forwarding them.
-PERMISSION_RANK = {"viewer": 1, "commenter": 2, "trusted": 3}
+# Grant permissions, weakest first:
+# - viewer: read-only
+# - commenter: advisory feedback/redlines/ideas (lead/owner forwards to agents)
+# - trusted: advisory feedback/redlines/ideas straight to agent inbox
+# - contributor: team builder; agents can check out work, upload reviews, collect own/claimed inbox
+# - lead: decision maker; can officially approve/request changes, forward feedback, triage, force-release
+# - co_owner: project-wide lead + manages team grants, share links and project settings (cannot delete game)
+# - owner: project creator (or site admin); full control including delete
+PERMISSION_RANK = {
+    "viewer": 1,
+    "commenter": 2,
+    "trusted": 3,
+    "contributor": 4,
+    "lead": 5,
+    "co_owner": 6,
+    "owner": 7,
+}
+GRANT_PERMISSIONS = ("viewer", "commenter", "trusted", "contributor", "lead", "co_owner")
+SHARE_PERMISSIONS = ("viewer", "commenter")
+
+
+def permission_rank(perm: str | None) -> int:
+    return PERMISSION_RANK.get(perm or "", 0)
+
+
+def can_comment(perm: str | None) -> bool:
+    return permission_rank(perm) >= PERMISSION_RANK["commenter"]
+
+
+def can_contribute(perm: str | None) -> bool:
+    return permission_rank(perm) >= PERMISSION_RANK["contributor"]
+
+
+def can_decide(perm: str | None) -> bool:
+    return permission_rank(perm) >= PERMISSION_RANK["lead"]
+
+
+def can_manage_project(perm: str | None) -> bool:
+    return permission_rank(perm) >= PERMISSION_RANK["co_owner"]
 
 
 def _stronger(current: str | None, candidate: str) -> str:
@@ -446,13 +493,11 @@ def _stronger(current: str | None, candidate: str) -> str:
 
 
 def permission_for_project(actor: Actor, project_slug: str) -> str | None:
-    """Return 'owner' | 'trusted' | 'commenter' | 'viewer' | None at the project level."""
+    """Return highest project-wide role ('owner' | 'co_owner' | 'lead' | 'contributor' | 'trusted' | 'commenter' | 'viewer' | None)."""
     if not actor.is_authenticated or not project_slug:
         return None
     if owns_project(actor, project_slug):
         return "owner"
-    if actor.kind == "agent":
-        return None
     best: str | None = None
     for g in actor.grants:
         if g.scope_type == "project" and g.scope_value == project_slug:
@@ -460,21 +505,37 @@ def permission_for_project(actor: Actor, project_slug: str) -> str | None:
     return best
 
 
+def permission_for_dept(actor: Actor, project_slug: str, dept: str) -> str | None:
+    """Return highest role on a specific department within a project (project-wide grants apply to all depts)."""
+    if not actor.is_authenticated or not project_slug:
+        return None
+    best = permission_for_project(actor, project_slug)
+    if best == "owner":
+        return "owner"
+    d = (dept or "").strip().lower()
+    if d:
+        for g in actor.grants:
+            if g.scope_type == "dept" and g.project_slug == project_slug and g.scope_value.lower() == d:
+                best = _stronger(best, g.permission)
+    return best
+
+
 def permission_for_review(actor: Actor, review_row: sqlite3.Row | dict[str, Any]) -> str | None:
-    """Return 'owner' | 'trusted' | 'commenter' | 'viewer' | None for the given review."""
+    """Return highest role for the given review across project, dept, thread, and review grants."""
     if not actor.is_authenticated:
         return None
     proj = review_row["project_slug"]
     if owns_project(actor, proj):
         return "owner"
-    if actor.kind == "agent":
-        return None
     best: str | None = None
     tk = review_row["thread_key"]
     rid = review_row["id"]
+    dept = (review_row["dept"] or "").strip().lower()
     for g in actor.grants:
         matched = False
         if g.scope_type == "project" and g.scope_value == proj:
+            matched = True
+        elif g.scope_type == "dept" and g.project_slug == proj and dept and g.scope_value.lower() == dept:
             matched = True
         elif g.scope_type == "thread" and g.project_slug == proj and tk and g.scope_value == tk:
             matched = True
@@ -485,12 +546,57 @@ def permission_for_review(actor: Actor, review_row: sqlite3.Row | dict[str, Any]
     return best
 
 
+def max_project_role(actor: Actor, project_slug: str) -> str | None:
+    """Return the highest role the actor holds anywhere in a project (project-wide OR any dept grant)."""
+    best = permission_for_project(actor, project_slug)
+    if best == "owner":
+        return "owner"
+    for g in actor.grants:
+        if g.scope_type == "dept" and g.project_slug == project_slug:
+            best = _stronger(best, g.permission)
+    return best
+
+
+def has_project_team_access(actor: Actor, project_slug: str, min_perm: str = "contributor") -> bool:
+    """True if actor holds at least `min_perm` at the project level or on any department in the project."""
+    return permission_rank(max_project_role(actor, project_slug)) >= permission_rank(min_perm)
+
+
+def manageable_project_slugs(actor: Actor) -> set[str]:
+    """Projects the actor owns or co-owns (can manage team grants, share links, and settings)."""
+    slugs = set(actor.owned_projects)
+    for g in actor.grants:
+        if g.scope_type == "project" and g.permission == "co_owner":
+            slugs.add(g.scope_value)
+    return slugs
+
+
+def team_project_slugs(actor: Actor, min_perm: str = "contributor") -> set[str]:
+    """Projects where the actor has at least `min_perm` (project-wide or on any dept)."""
+    slugs = set(actor.owned_projects)
+    min_r = permission_rank(min_perm)
+    for g in actor.grants:
+        if permission_rank(g.permission) < min_r:
+            continue
+        if g.scope_type == "project":
+            slugs.add(g.scope_value)
+        elif g.scope_type == "dept" and g.project_slug:
+            slugs.add(g.project_slug)
+    return slugs
+
+
+def can_manage_project_slug(actor: Actor, project_slug: str) -> bool:
+    if not actor.is_authenticated or not project_slug:
+        return False
+    if actor.is_site_admin or actor.kind == "setup_open":
+        return True
+    return can_manage_project(permission_for_project(actor, project_slug))
+
+
 def accessible_project_slugs(actor: Actor, conn: sqlite3.Connection) -> set[str]:
     if actor.kind == "setup_open":
         return {r["slug"] for r in conn.execute("SELECT slug FROM projects").fetchall()}
     slugs: set[str] = set(actor.owned_projects)
-    if actor.kind == "agent":
-        return slugs
     for g in actor.grants:
         if g.scope_type == "project":
             slugs.add(g.scope_value)
@@ -507,7 +613,10 @@ def serialize_actor(actor: Actor, conn: sqlite3.Connection) -> dict[str, Any]:
     needs_setup = not has_any_users(conn)
     is_admin = actor.kind == "owner" or needs_setup
     can_create = bool(is_admin or actor.can_create_projects)
+    manageable = sorted(manageable_project_slugs(actor))
+    team_projs = sorted(team_project_slugs(actor, "contributor"))
     has_owned = bool(actor.owned_projects) or is_admin
+    can_use_keys = bool(is_admin or can_create or actor.owned_projects or team_projs)
     return {
         "needs_setup": needs_setup,
         "authenticated": actor.is_authenticated and actor.kind != "setup_open",
@@ -516,7 +625,10 @@ def serialize_actor(actor: Actor, conn: sqlite3.Connection) -> dict[str, Any]:
         "is_site_admin": is_admin,
         "is_privileged": is_admin or has_owned,
         "can_create_projects": can_create,
+        "can_use_api_keys": can_use_keys,
         "owned_projects": sorted(actor.owned_projects),
+        "manageable_projects": manageable,
+        "team_projects": team_projs,
         "default_quota_mb": DEFAULT_QUOTA_MB,
         "max_file_mb": MAX_FILE_MB,
         "user": {

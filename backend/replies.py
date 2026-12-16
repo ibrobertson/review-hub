@@ -20,10 +20,13 @@ from pydantic import BaseModel, Field
 
 from auth import (
     Actor,
+    can_comment,
+    can_decide,
+    has_project_team_access,
     owns_project,
+    permission_for_project,
     permission_for_review,
     require_authenticated,
-    require_project_owner,
     resolve_actor,
 )
 from db import get_conn, utc_now
@@ -103,6 +106,8 @@ def can_read(actor: Actor, target: dict[str, Any]) -> bool:
     if owns_project(actor, target["project_slug"]):
         return True
     if target["type"] == "ticket":
+        if has_project_team_access(actor, target["project_slug"], "contributor"):
+            return True
         return actor.user_id is not None and actor.user_id == target["author_user_id"] and actor.kind != "agent"
     return permission_for_review(actor, target["review"]) is not None
 
@@ -110,11 +115,13 @@ def can_read(actor: Actor, target: dict[str, Any]) -> bool:
 def can_write(actor: Actor, target: dict[str, Any]) -> bool:
     if owns_project(actor, target["project_slug"]):
         return True
-    if actor.kind == "agent":
-        return False
     if target["type"] == "ticket":
+        if has_project_team_access(actor, target["project_slug"], "contributor"):
+            return True
+        if actor.kind == "agent":
+            return False
         return actor.user_id is not None and actor.user_id == target["author_user_id"]
-    return permission_for_review(actor, target["review"]) in ("commenter", "trusted")
+    return can_comment(permission_for_review(actor, target["review"]))
 
 
 def mentionable_users(conn: sqlite3.Connection, target: dict[str, Any]) -> dict[str, dict[str, Any]]:
@@ -126,14 +133,32 @@ def mentionable_users(conn: sqlite3.Connection, target: dict[str, Any]) -> dict[
     if target["type"] == "ticket":
         if target["author_user_id"]:
             ids.add(target["author_user_id"])
+        team_rows = conn.execute(
+            """SELECT user_id FROM user_grants
+               WHERE permission IN ('contributor', 'lead', 'co_owner')
+                 AND ((scope_type = 'project' AND scope_value = ?)
+                   OR (scope_type = 'dept' AND project_slug = ?))""",
+            (target["project_slug"], target["project_slug"]),
+        ).fetchall()
+        ids.update(r["user_id"] for r in team_rows)
     else:
         rev = target["review"]
         rows = conn.execute(
             """SELECT user_id FROM user_grants
                WHERE (scope_type = 'project' AND scope_value = ?)
+                  OR (scope_type = 'dept' AND project_slug = ? AND LOWER(scope_value) = LOWER(?) AND ? != '')
                   OR (scope_type = 'thread' AND project_slug = ? AND scope_value = ? AND ? != '')
                   OR (scope_type = 'review' AND scope_value = ?)""",
-            (rev["project_slug"], rev["project_slug"], rev["thread_key"] or "", rev["thread_key"] or "", rev["id"]),
+            (
+                rev["project_slug"],
+                rev["project_slug"],
+                rev["dept"] or "",
+                rev["dept"] or "",
+                rev["project_slug"],
+                rev["thread_key"] or "",
+                rev["thread_key"] or "",
+                rev["id"],
+            ),
         ).fetchall()
         ids.update(r["user_id"] for r in rows)
     if not ids:
@@ -231,8 +256,12 @@ def create_reply(body: ReplyIn, request: Request) -> dict[str, Any]:
             raise HTTPException(403, "You can't see this item")
         if not can_write(actor, target):
             raise HTTPException(403, "You can read this conversation but not reply to it")
-        is_owner = owns_project(actor, target["project_slug"])
-        name, username, role = _author(actor, body, is_owner)
+        is_lead = (
+            can_decide(permission_for_review(actor, target["review"]))
+            if target["type"] != "ticket"
+            else has_project_team_access(actor, target["project_slug"], "lead")
+        )
+        name, username, role = _author(actor, body, is_lead)
         mentions = find_mentions(conn, target, text)
         cur = conn.execute(
             """INSERT INTO replies (target_type, target_id, project_slug, review_id, body, mentions_json,
@@ -320,23 +349,33 @@ def _notify_reply(
     return sent
 
 
+def _can_moderate_reply(conn: sqlite3.Connection, actor: Actor, row: sqlite3.Row) -> bool:
+    if owns_project(actor, row["project_slug"]) or can_decide(permission_for_project(actor, row["project_slug"])):
+        return True
+    if row["review_id"]:
+        rev = conn.execute("SELECT * FROM reviews WHERE id = ?", (row["review_id"],)).fetchone()
+        if rev and can_decide(permission_for_review(actor, rev)):
+            return True
+    return has_project_team_access(actor, row["project_slug"], "lead") if row["target_type"] == "ticket" else False
+
+
 @router.delete("/api/replies/{reply_id}")
 def delete_reply(reply_id: int, request: Request) -> dict[str, Any]:
-    """The reply's author, or the game's owner, can delete a reply."""
+    """The reply's author, or a game lead/owner, can delete a reply."""
     with get_conn() as conn:
         actor = resolve_actor(request, conn)
         require_authenticated(actor)
         row = conn.execute("SELECT * FROM replies WHERE id = ?", (reply_id,)).fetchone()
         if not row:
             raise HTTPException(404, "Reply not found")
-        is_owner = owns_project(actor, row["project_slug"])
+        is_mod = _can_moderate_reply(conn, actor, row)
         is_author = (
             actor.user_id is not None
             and actor.kind in ("owner", "friend")
             and row["author_user_id"] == actor.user_id
             and row["author_role"] != "agent"
         )
-        if not (is_owner or is_author):
+        if not (is_mod or is_author):
             raise HTTPException(403, "You can only delete your own replies")
         conn.execute("DELETE FROM replies WHERE id = ?", (reply_id,))
         owner_uid = _owner_id(conn, row["project_slug"])
@@ -350,14 +389,15 @@ def delete_reply(reply_id: int, request: Request) -> dict[str, Any]:
 
 @router.post("/api/replies/{reply_id}/forward")
 def forward_reply(reply_id: int, request: Request) -> dict[str, Any]:
-    """The game's owner sends a reply to their agents' /api/inbox."""
+    """A game lead/owner sends a reply to agents' /api/inbox."""
     with get_conn() as conn:
         actor = resolve_actor(request, conn)
         require_authenticated(actor)
         row = conn.execute("SELECT * FROM replies WHERE id = ?", (reply_id,)).fetchone()
         if not row:
             raise HTTPException(404, "Reply not found")
-        require_project_owner(actor, row["project_slug"])
+        if not _can_moderate_reply(conn, actor, row):
+            raise HTTPException(403, f"Lead or owner permission required for '{row['project_slug']}'")
         conn.execute(
             "UPDATE replies SET forwarded_at = ?, collected_at = NULL, collected_by = '' WHERE id = ?",
             (utc_now(), reply_id),

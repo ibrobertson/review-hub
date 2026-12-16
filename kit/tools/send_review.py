@@ -295,7 +295,8 @@ def collect_hub(a) -> int:
         root = Path.cwd()
     inbox = root / "docs/studio/inbox"
 
-    data = _hub_json(f"{hub}/api/inbox?project={proj}", api_key=api_key)
+    mine_q = "&mine=1" if getattr(a, "mine", False) else ""
+    data = _hub_json(f"{hub}/api/inbox?project={proj}{mine_q}", api_key=api_key)
     fb_ids, rl_ids, dec_ids, tk_ids = [], [], [], []
 
     for fb in data.get("feedback", []):
@@ -373,7 +374,144 @@ def collect_hub(a) -> int:
             api_key=api_key,
         )
     print(f"[send_review] hub collect: {len(fb_ids)} answers, {len(dec_ids)} decisions, {len(rl_ids)} redlines, {len(tk_ids)} tickets")
+    unclaimed = data.get("unclaimed_tickets") or []
+    if getattr(a, "mine", False) and unclaimed:
+        print(f"[send_review] {len(unclaimed)} unclaimed ticket(s) in shared pool (claim one with --claim ticket:<id>):")
+        for ut in unclaimed[:15]:
+            print(f"  - {ut['id']} [{ut.get('area', 'unsure')}/{ut.get('priority', 'soon')}] {ut.get('title', '')}")
     return 0
+
+
+def _detect_git_branch() -> str:
+    try:
+        out = subprocess.run(
+            ["git", "rev-parse", "--abbrev-ref", "HEAD"],
+            capture_output=True, text=True, check=True, timeout=5,
+        ).stdout.strip()
+        return "" if out in ("HEAD", "main", "master") else out
+    except Exception:
+        return ""
+
+
+def _detect_gh_pr_url(create_if_missing: bool = False) -> str:
+    if not shutil.which("gh"):
+        return ""
+    try:
+        r = subprocess.run(
+            ["gh", "pr", "view", "--json", "url", "-q", ".url"],
+            capture_output=True, text=True, timeout=10,
+        )
+        if r.returncode == 0 and r.stdout.strip().startswith("http"):
+            return r.stdout.strip()
+        if create_if_missing:
+            c = subprocess.run(["gh", "pr", "create", "--fill"], capture_output=True, text=True, timeout=20)
+            if c.returncode == 0:
+                for line in reversed(c.stdout.splitlines()):
+                    if line.strip().startswith("http"):
+                        return line.strip()
+    except Exception:
+        pass
+    return ""
+
+
+def _parse_claim_target(raw: str) -> tuple[str, str]:
+    s = raw.strip()
+    for prefix in ("review:", "ticket:", "wo:"):
+        if s.lower().startswith(prefix):
+            return prefix[:-1], s[len(prefix):].strip()
+    if re.match(r"^WO[-_]?\d+$", s, re.I):
+        return "wo", s.upper()
+    if re.match(r"^T-\d+", s, re.I):
+        return "ticket", s
+    return "review", s
+
+
+def claims_hub(a) -> int:
+    hub = a.hub.rstrip("/")
+    proj = slug(a.game)
+    res = _hub_json(f"{hub}/api/claims?project={proj}&state=active", api_key=getattr(a, "api_key", ""))
+    items = res.get("claims") or []
+    if not items:
+        print(f"[send_review] no active checkouts for {proj}")
+        return 0
+    for c in items:
+        label = c.get("work_order") or f"{c['target_type']}:{c['target_id']}"
+        br = f" branch={c['branch']}" if c.get("branch") else ""
+        pr = f" pr={c['pr_url']}" if c.get("pr_url") else ""
+        paths = f" paths={','.join(c['paths'])}" if c.get("paths") else ""
+        print(f"  #{c['id']} [{c['state']}] {label} -> {c['claimed_by_name']}{br}{pr}{paths}")
+    return 0
+
+
+def claim_hub(a) -> int:
+    hub = a.hub.rstrip("/")
+    proj = slug(a.game)
+    ttype, tid = _parse_claim_target(a.claim)
+    branch = a.branch or _detect_git_branch()
+    pr_url = a.pr_url or _detect_gh_pr_url(create_if_missing=getattr(a, "create_pr", False))
+    payload = {
+        "project_slug": proj,
+        "target_type": ttype,
+        "target_id": tid,
+        "work_order": a.work_order or (tid if ttype == "wo" else ""),
+        "dept": a.dept or "",
+        "agent_name": a.agent or "",
+        "branch": branch,
+        "pr_url": pr_url,
+        "paths": list(getattr(a, "paths", None) or []),
+        "note": a.note or "",
+    }
+    try:
+        res = _hub_json(f"{hub}/api/claims", payload, api_key=getattr(a, "api_key", ""))
+    except urllib.error.HTTPError as exc:
+        body = exc.read().decode("utf-8", "replace")
+        print(f"[send_review] checkout failed (HTTP {exc.code}): {body}", file=sys.stderr)
+        return 1
+    c = res["claim"]
+    print(f"[send_review] checked out #{c['id']} ({c['target_type']}:{c['target_id']}) until {c['expires_at']}")
+    for w in res.get("path_warnings") or []:
+        print(
+            f"[send_review] WARNING path overlap with {w['claimed_by_name']} ({w.get('work_order') or w['target_id']}): "
+            + ", ".join(w.get("overlapping_paths") or []),
+            file=sys.stderr,
+        )
+    return 0
+
+
+def claim_action_hub(a, action: str, claim_id: int) -> int:
+    hub = a.hub.rstrip("/")
+    payload: dict = {}
+    if action == "heartbeat":
+        branch = a.branch or _detect_git_branch()
+        pr_url = a.pr_url or _detect_gh_pr_url(create_if_missing=getattr(a, "create_pr", False))
+        if branch:
+            payload["branch"] = branch
+        if pr_url:
+            payload["pr_url"] = pr_url
+        if getattr(a, "paths", None):
+            payload["paths"] = list(a.paths)
+        if a.note:
+            payload["note"] = a.note
+        if a.agent:
+            payload["agent_name"] = a.agent
+    res = _hub_json(f"{hub}/api/claims/{claim_id}/{action}", payload, api_key=getattr(a, "api_key", ""))
+    c = res.get("claim", {})
+    print(f"[send_review] claim #{claim_id} {action} -> state={c.get('state', '?')}")
+    return 0
+
+
+def next_wo_hub(a) -> int:
+    if a.hub:
+        hub = a.hub.rstrip("/")
+        proj = slug(a.game)
+        try:
+            res = _hub_json(f"{hub}/api/projects/{proj}/next-wo", {}, api_key=getattr(a, "api_key", ""))
+            print(res["work_order"])
+            return 0
+        except Exception as exc:
+            print(f"[send_review] hub next-wo unavailable ({exc}); falling back to local board.py --next", file=sys.stderr)
+    r = subprocess.run([sys.executable, str(Path(__file__).with_name("board.py")), "--next"])
+    return r.returncode
 
 
 def board_hub(a) -> int:
@@ -640,7 +778,18 @@ def _rebalance_attach_args(a: argparse.Namespace, p: argparse.ArgumentParser) ->
         combined = sorted(file_chunks + rescued_chunks, key=lambda item: item[0])
         a.files = [tok for _, chunk in combined for tok in chunk]
 
-    is_send_mode = not (a.watch or a.collect or a.board or a.reindex)
+    is_send_mode = not (
+        a.watch
+        or a.collect
+        or a.board
+        or a.reindex
+        or getattr(a, "claims", False)
+        or getattr(a, "claim", "")
+        or getattr(a, "heartbeat", None)
+        or getattr(a, "release", None)
+        or getattr(a, "complete", None)
+        or getattr(a, "next_wo", False)
+    )
     if is_send_mode and not a.files:
         swallowed_media = [
             tok
@@ -722,10 +871,23 @@ def build_parser() -> argparse.ArgumentParser:
                    help="only rebuild the game's review list (index.html, reviews.js) on the host and in --archive")
     p.add_argument("--collect", action="store_true",
                    help="instead of sending: copy redlines into --archive, and new answers/decisions/tickets into docs/studio/inbox/")
+    p.add_argument("--mine", action="store_true",
+                   help="with --collect: only pull feedback/redlines/tickets routed to your checkouts/reviews (team mode)")
     p.add_argument("--watch", action="store_true",
                    help="stream Review Hub events (SSE) and print one line whenever human feedback, redlines, decisions or tickets arrive")
     p.add_argument("--board", action="store_true",
                    help="instead of sending: publish the studio board (roadmap, backlogs, work orders, tickets) as board.html")
+    p.add_argument("--claims", action="store_true", help="list active team checkouts for --game")
+    p.add_argument("--claim", default="", metavar="TARGET",
+                   help="atomically check out a review, ticket, or WO (e.g. WO-130, ticket:T-..., review:<id>)")
+    p.add_argument("--paths", nargs="*", default=[], help="repo paths/folders touched by --claim/--heartbeat (for overlap warnings)")
+    p.add_argument("--branch", default="", help="git branch name to attach to a review or checkout (auto-detected if omitted)")
+    p.add_argument("--pr", dest="pr_url", default="", help="GitHub PR URL to attach to a review or checkout (auto-detected via gh if present)")
+    p.add_argument("--create-pr", action="store_true", help="if gh CLI is installed and no PR exists on this branch, create one and link it")
+    p.add_argument("--heartbeat", type=int, default=None, metavar="CLAIM_ID", help="extend an active checkout lease by 24h")
+    p.add_argument("--release", type=int, default=None, metavar="CLAIM_ID", help="release an active checkout back to the pool")
+    p.add_argument("--complete", type=int, default=None, metavar="CLAIM_ID", help="mark a checkout completed/merged")
+    p.add_argument("--next-wo", action="store_true", help="mint the next sequential WO-### from Review Hub (falls back to local board.py --next)")
     return p
 
 
@@ -749,6 +911,28 @@ def main(argv: list[str] | None = None) -> int:
                     break
         except (subprocess.CalledProcessError, FileNotFoundError):
             pass
+    if a.next_wo:
+        return next_wo_hub(a)
+    if a.claims:
+        if not a.hub:
+            p.error("--claims requires --hub or REVIEW_HUB_URL")
+        return claims_hub(a)
+    if a.claim:
+        if not a.hub:
+            p.error("--claim requires --hub or REVIEW_HUB_URL")
+        return claim_hub(a)
+    if a.heartbeat is not None:
+        if not a.hub:
+            p.error("--heartbeat requires --hub or REVIEW_HUB_URL")
+        return claim_action_hub(a, "heartbeat", a.heartbeat)
+    if a.release is not None:
+        if not a.hub:
+            p.error("--release requires --hub or REVIEW_HUB_URL")
+        return claim_action_hub(a, "release", a.release)
+    if a.complete is not None:
+        if not a.hub:
+            p.error("--complete requires --hub or REVIEW_HUB_URL")
+        return claim_action_hub(a, "complete", a.complete)
     if a.watch:
         if not a.hub:
             p.error("--watch requires --hub or REVIEW_HUB_URL")
@@ -814,6 +998,8 @@ def main(argv: list[str] | None = None) -> int:
         for src, name in attach_srcs:
             ctype = mimetypes.guess_type(name)[0] or "application/octet-stream"
             upload_files.append(("attachments", name, src.read_bytes(), ctype))
+        branch_name = getattr(a, "branch", "") or _detect_git_branch()
+        pr_url = getattr(a, "pr_url", "") or _detect_gh_pr_url(create_if_missing=getattr(a, "create_pr", False))
         meta = {
             "id": folder,
             "project": a.game,
@@ -825,6 +1011,8 @@ def main(argv: list[str] | None = None) -> int:
             "thread_key": a.thread,
             "round_label": a.round_label,
             "supersede_previous": a.supersede,
+            "branch": branch_name,
+            "pr_url": pr_url,
             "note": a.note,
             "questions": [parse_ask(q) for q in a.ask],
             "captions": caps,

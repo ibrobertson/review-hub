@@ -1,3 +1,42 @@
+export type RolePermission = 'owner' | 'co_owner' | 'lead' | 'contributor' | 'trusted' | 'commenter' | 'viewer'
+export type GrantPermission = 'co_owner' | 'lead' | 'contributor' | 'trusted' | 'commenter' | 'viewer'
+export type GrantScopeType = 'project' | 'dept' | 'thread' | 'review'
+
+export interface ClaimItem {
+  id: number
+  project_slug: string
+  target_type: 'review' | 'ticket' | 'wo'
+  target_id: string
+  work_order: string
+  dept: string
+  claimed_by_user_id: number
+  claimed_by_name: string
+  agent_name: string
+  branch: string
+  pr_url: string
+  paths: string[]
+  note: string
+  state: 'active' | 'in_review' | 'completed' | 'released' | 'expired'
+  is_active: boolean
+  claimed_at: string
+  heartbeat_at: string
+  expires_at: string
+  remaining_seconds: number
+  closed_at: string | null
+}
+
+export interface PathWarning {
+  claim_id: number
+  target_type: string
+  target_id: string
+  work_order: string
+  claimed_by_user_id: number
+  claimed_by_name: string
+  branch: string
+  pr_url: string
+  overlapping_paths: string[]
+}
+
 export interface DepartmentDef {
   id: string
   name: string
@@ -16,8 +55,9 @@ export interface ProjectSummary {
   pow_wow_count: number
   pending_decisions_count: number
   needs_you_count: number
+  active_claims_count?: number
   latest_activity: string
-  my_permission: 'owner' | 'trusted' | 'commenter' | 'viewer'
+  my_permission: RolePermission
   owner_user_id?: number | null
   owner_username?: string
   owner_display_name?: string
@@ -58,6 +98,7 @@ export interface ReplyItem {
   collected_at: string | null
   collected_by: string
   created_at: string
+  active_claim?: ClaimItem | null
 }
 
 export interface FeedbackEntry {
@@ -75,6 +116,7 @@ export interface FeedbackEntry {
   collected_at: string | null
   collected_by: string
   created_at: string
+  active_claim?: ClaimItem | null
 }
 
 export interface ReviewSummary {
@@ -89,6 +131,10 @@ export interface ReviewSummary {
   work_order: string
   note: string
   status: string
+  created_by_user_id?: number | null
+  branch?: string
+  pr_url?: string
+  active_claim?: ClaimItem | null
   questions: ReviewQuestion[]
   question_count: number
   media_count: number
@@ -152,6 +198,7 @@ export interface RedlineEntry {
   collected_at: string | null
   collected_by: string
   created_at: string
+  active_claim?: ClaimItem | null
 }
 
 export interface DecisionItem {
@@ -197,6 +244,7 @@ export interface TicketItem {
   collected_at: string | null
   collected_by: string
   created_at: string
+  active_claim?: ClaimItem | null
 }
 
 export interface ThreadRound {
@@ -208,7 +256,11 @@ export interface ThreadRound {
 }
 
 export interface ReviewDetailPayload {
-  my_permission?: 'owner' | 'trusted' | 'commenter' | 'viewer'
+  my_permission?: RolePermission
+  can_decide?: boolean
+  can_contribute?: boolean
+  active_claim?: ClaimItem | null
+  path_warnings?: PathWarning[]
   review: {
     id: string
     project_slug: string
@@ -220,6 +272,9 @@ export interface ReviewDetailPayload {
     work_order: string
     note: string
     status: string
+    created_by_user_id?: number | null
+    branch?: string
+    pr_url?: string
     questions: ReviewQuestion[]
     created_at: string
     updated_at: string
@@ -280,6 +335,7 @@ export interface RecentSubmission {
   collected_at: string | null
   collected_by: string
   created_at: string
+  active_claim?: ClaimItem | null
 }
 
 export interface ProjectOverviewPayload {
@@ -288,7 +344,7 @@ export interface ProjectOverviewPayload {
     name: string
     milestone: string
     board_updated_at: string
-    my_permission?: 'owner' | 'trusted' | 'commenter' | 'viewer'
+    my_permission?: RolePermission
     storage_used_bytes?: number
     storage_quota_mb?: number
     owner_display_name?: string
@@ -321,6 +377,7 @@ export interface BoardPayload {
   roadmap_html: string
   board_updated_at: string
   tickets: TicketItem[]
+  active_claims?: ClaimItem[]
 }
 
 export interface GrantRecord {
@@ -328,10 +385,10 @@ export interface GrantRecord {
   user_id?: number
   username?: string
   display_name?: string
-  scope_type: 'project' | 'thread' | 'review'
+  scope_type: GrantScopeType
   project_slug: string
   scope_value: string
-  permission: 'viewer' | 'commenter' | 'trusted'
+  permission: GrantPermission
   created_at?: string
 }
 
@@ -343,7 +400,10 @@ export interface AuthState {
   is_site_admin: boolean
   is_privileged: boolean
   can_create_projects: boolean
+  can_use_api_keys?: boolean
   owned_projects: string[]
+  manageable_projects?: string[]
+  team_projects?: string[]
   default_quota_mb?: number
   max_file_mb?: number
   user: {

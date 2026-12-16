@@ -131,6 +131,11 @@ Copy `<kit>/templates/docs/studio/work-orders/WO-000-template.md` to
   one stage only (references, blockout, forms, materials, in-engine) and its
   gate is the human.
 - Set the board row to `ready`.
+- **In team repos** (multiple people's agents on one game; see STUDIO.md "Team mode"):
+  1. Mint `WO-###` via `send_review.py --next-wo` (or MCP `next_work_order`) instead of local `board.py --next`.
+  2. Check active checkouts (`--claims` / MCP `list_claims`) and claim the review, ticket, or WO (`--claim ... --paths ... --branch wo-###`) before dispatching.
+  3. Collect feedback with `--collect --mine` (or MCP `get_inbox` with `mine=true`).
+  4. Push the branch (and optional PR via `gh`), upload the review round, and **do not commit `docs/studio/BOARD.md` on feature branches** — regenerate `BOARD.md` and `--board` on `main` after merge.
 
 ## Token efficiency
 

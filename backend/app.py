@@ -27,10 +27,17 @@ from pydantic import BaseModel, Field
 
 from auth import (
     Actor,
+    GRANT_PERMISSIONS,
     SESSION_COOKIE,
+    SHARE_PERMISSIONS,
     accessible_project_slugs,
     build_user_actor,
+    can_comment,
+    can_contribute,
     can_create_project,
+    can_decide,
+    can_manage_project,
+    can_manage_project_slug,
     check_login_rate_limit,
     clear_auth_cookies,
     clear_login_failures,
@@ -38,9 +45,13 @@ from auth import (
     create_session,
     get_client_ip,
     has_any_users,
+    has_project_team_access,
     hash_password,
+    manageable_project_slugs,
+    max_project_role,
     normalize_username,
     owns_project,
+    permission_for_dept,
     permission_for_project,
     permission_for_review,
     record_login_failure,
@@ -52,6 +63,7 @@ from auth import (
     set_session_cookie,
     set_share_cookie,
     sha256_hex,
+    team_project_slugs,
     verify_password,
 )
 from db import (
@@ -73,11 +85,13 @@ from db import (
 import community
 import replies
 import notifications
+import claims
+import mcp_http
 from backup import backup_dir, backup_overview, nightly_loop, run_backup
 from security import password_needs_rehash, password_problem, require_good_password, require_protected_channel
 from media_utils import classify_kind, composite_redline, inspect_media, save_data_url_image
 
-VERSION = os.environ.get("REVIEW_HUB_VERSION", "1.13.3")
+VERSION = os.environ.get("REVIEW_HUB_VERSION", "1.14.0")
 STATIC_DIR = Path(os.environ.get("REVIEW_HUB_STATIC", Path(__file__).resolve().parent.parent / "frontend" / "dist"))
 # The public starter kit (kit/ in the repo), served as /kit.tar.gz.
 KIT_DIR = Path(os.environ.get("REVIEW_HUB_KIT", Path(__file__).resolve().parent.parent / "kit"))
@@ -181,6 +195,9 @@ def broadcast_event(
             elif owner_user_id is not None and uid is not None and uid == owner_user_id:
                 if not scoped_slug or not proj or scoped_slug == proj:
                     q.put_nowait(msg)
+            elif kind == "agent" and proj and proj in acc_slugs:
+                if not scoped_slug or scoped_slug == proj:
+                    q.put_nowait(msg)
             elif kind != "agent" and proj and proj in acc_slugs:
                 q.put_nowait(blind)
         except asyncio.QueueFull:
@@ -214,6 +231,7 @@ def push_notification_ping(uids: set[int]) -> None:
 
 notifications.set_pusher(push_notification_ping)
 replies.set_broadcaster(lambda event_type, payload, owner_uid: broadcast_event(event_type, payload, owner_user_id=owner_uid))
+claims.configure(lambda event_type, payload, owner_uid: broadcast_event(event_type, payload, owner_user_id=owner_uid))
 
 
 def _project_owner_id(conn: sqlite3.Connection, slug: str) -> int | None:
@@ -578,6 +596,8 @@ def serialize_review_summary(conn: sqlite3.Connection, row: sqlite3.Row) -> dict
             (row["project_slug"], row["thread_key"]),
         ).fetchone()[0]
 
+    d_row = dict(row)
+    act_claim = claims.active_claim_for_review(conn, row)
     return {
         "id": row["id"],
         "project_slug": row["project_slug"],
@@ -590,6 +610,10 @@ def serialize_review_summary(conn: sqlite3.Connection, row: sqlite3.Row) -> dict
         "work_order": row["work_order"],
         "note": row["note"],
         "status": row["status"],
+        "created_by_user_id": d_row.get("created_by_user_id"),
+        "branch": d_row.get("branch") or "",
+        "pr_url": d_row.get("pr_url") or "",
+        "active_claim": claims.serialize_claim(act_claim) if act_claim else None,
         "questions": questions,
         "question_count": len(questions),
         "media_count": len(primary),
@@ -720,6 +744,8 @@ class ReviewUpdate(BaseModel):
     thread_key: str | None = None
     round_label: str | None = None
     note: str | None = None
+    branch: str | None = None
+    pr_url: str | None = None
 
 
 class AnswerItem(BaseModel):
@@ -1100,6 +1126,23 @@ curl -X POST {BASE_URL}/api/community/posts \
 
 ---
 
+## 3c. Team Checkouts, Next Work Order & MCP
+
+When several people run agents on the same game, coordinate live through the hub so two agents never duplicate work or steal each other's inbox items:
+
+- **List active checkouts:** `GET {BASE_URL}/api/claims?project=<slug>&state=active`
+- **Check out a review, ticket, or work order** (24h renewable lease; returns `409` if already held, plus non-blocking `path_warnings` if declared paths overlap another active checkout):
+  ```bash
+  curl -X POST {BASE_URL}/api/claims -H "X-API-Key: $REVIEW_HUB_API_KEY" -H "Content-Type: application/json" \
+    -d '{"project_slug":"mend-river","target_type":"review","target_id":"2026-12-15-trout","branch":"wo-131","paths":["assets/models/trout/"]}'
+  ```
+- **Renew / update / release / complete:** `POST /api/claims/{id}/heartbeat`, `/release`, `/complete`, `/reassign`.
+- **Mint next sequential work order ID:** `POST {BASE_URL}/api/projects/<slug>/next-wo` → `{"work_order": "WO-131", "number": 131}`.
+- **Claim-aware inbox:** `GET {BASE_URL}/api/inbox?project=<slug>&mine=1` (automatic for `contributor` accounts) returns only items routed to your claims/reviews plus a separate `unclaimed_tickets` list.
+- **Built-in remote MCP endpoint:** `POST {BASE_URL}/mcp` (Streamable HTTP JSON-RPC 2.0, authenticated with `X-API-Key`) exposes `list_projects`, `list_claims`, `claim_work`, `heartbeat_claim`, `release_claim`, `complete_claim`, `next_work_order`, `get_inbox`, `ack_inbox`, `get_review`, `post_reply`, and `file_ticket`. For local media uploads via MCP, run `kit/tools/review_hub_mcp.py` as a stdio MCP server.
+
+---
+
 ## 4. Multi-Model Collaboration Rules
 
 - **One Producer per repo at a time:** Only one session should triage `docs/studio/inbox/` and merge onto `main`.
@@ -1128,13 +1171,16 @@ def _serialize_share(row: sqlite3.Row) -> dict[str, Any]:
 
 
 def _validate_scope(scope_type: str, permission: str, allow_trusted: bool = True) -> None:
-    if scope_type not in ("project", "thread", "review"):
-        raise HTTPException(400, "scope_type must be 'project', 'thread', or 'review'")
-    allowed = ("viewer", "commenter", "trusted") if allow_trusted else ("viewer", "commenter")
+    allowed_scopes = ("project", "dept", "thread", "review") if allow_trusted else ("project", "thread", "review")
+    if scope_type not in allowed_scopes:
+        raise HTTPException(400, "scope_type must be " + ", ".join(f"'{s}'" for s in allowed_scopes))
+    allowed = GRANT_PERMISSIONS if allow_trusted else SHARE_PERMISSIONS
     if permission not in allowed:
-        if not allow_trusted and permission == "trusted":
-            raise HTTPException(400, "Trusted commenter can only be given to a named user, not a share link")
+        if not allow_trusted and permission in ("trusted", "contributor", "lead", "co_owner"):
+            raise HTTPException(400, f"'{permission}' can only be given to a named user, not a share link")
         raise HTTPException(400, "permission must be " + ", ".join(f"'{a}'" for a in allowed))
+    if permission == "co_owner" and scope_type != "project":
+        raise HTTPException(400, "co_owner permission must be granted at the 'project' scope")
 
 
 @app.get("/api/auth/me")
@@ -1376,6 +1422,14 @@ def _require_project_or_site_admin(actor: Actor, proj_slug: str) -> None:
     require_authenticated(actor)
     if actor.is_site_admin:
         return
+    if not proj_slug or not can_manage_project_slug(actor, proj_slug):
+        raise HTTPException(403, f"Project owner or co-owner permission required for '{proj_slug}'")
+
+
+def _require_project_strict_owner_or_site_admin(actor: Actor, proj_slug: str) -> None:
+    require_authenticated(actor)
+    if actor.is_site_admin:
+        return
     if not proj_slug or not owns_project(actor, proj_slug):
         raise HTTPException(403, f"Project owner permission required for '{proj_slug}'")
 
@@ -1397,8 +1451,14 @@ def list_directory_users(request: Request) -> dict[str, Any]:
     with get_conn() as conn:
         actor = resolve_actor(request, conn)
         require_authenticated(actor)
-        if not (actor.is_site_admin or actor.can_create_projects or actor.owned_projects):
-            raise HTTPException(403, "Project creator permission required")
+        if not (
+            actor.is_site_admin
+            or actor.can_create_projects
+            or actor.owned_projects
+            or manageable_project_slugs(actor)
+            or team_project_slugs(actor, "lead")
+        ):
+            raise HTTPException(403, "Project creator, co-owner, or lead permission required")
         rows = conn.execute(
             "SELECT id, username, display_name, role FROM users WHERE active = 1 ORDER BY display_name ASC, username ASC"
         ).fetchall()
@@ -1603,8 +1663,8 @@ def admin_add_grant(user_id: int, body: GrantIn, request: Request) -> dict[str, 
             proj = val
         if not proj:
             raise HTTPException(400, "project_slug is required")
-        if not actor.is_site_admin and not owns_project(actor, proj):
-            raise HTTPException(403, f"You can only grant access to games you own (not '{proj}')")
+        if not actor.is_site_admin and not can_manage_project_slug(actor, proj):
+            raise HTTPException(403, f"You can only grant access to games you own or co-own (not '{proj}')")
         prow = conn.execute("SELECT owner_user_id FROM projects WHERE slug = ?", (proj,)).fetchone()
         if not prow:
             raise HTTPException(404, f"Project '{proj}' not found")
@@ -1648,8 +1708,9 @@ def admin_list_shares(
     with get_conn() as conn:
         actor = resolve_actor(request, conn)
         require_authenticated(actor)
-        if not (actor.is_site_admin or actor.owned_projects or actor.can_create_projects):
-            raise HTTPException(403, "Project owner permission required")
+        managed = sorted(manageable_project_slugs(actor))
+        if not (actor.is_site_admin or managed or actor.can_create_projects):
+            raise HTTPException(403, "Project owner or co-owner permission required")
         clauses, params = ["revoked = 0"], []
         if review_id:
             r = conn.execute("SELECT project_slug, thread_key FROM reviews WHERE id = ?", (review_id,)).fetchone()
@@ -1667,13 +1728,12 @@ def admin_list_shares(
             clauses.append("(project_slug = ? OR (scope_type = 'project' AND scope_value = ?))")
             params.extend([project, project])
         elif not actor.is_site_admin:
-            owned = sorted(actor.owned_projects)
-            if not owned:
+            if not managed:
                 return {"shares": []}
-            ph = ",".join("?" for _ in owned)
+            ph = ",".join("?" for _ in managed)
             clauses.append(f"(project_slug IN ({ph}) OR (scope_type = 'project' AND scope_value IN ({ph})))")
-            params.extend(owned)
-            params.extend(owned)
+            params.extend(managed)
+            params.extend(managed)
         rows = conn.execute(
             f"SELECT * FROM share_links WHERE {' AND '.join(clauses)} ORDER BY created_at DESC",
             params,
@@ -1723,8 +1783,8 @@ def admin_revoke_share(share_id: int, request: Request) -> dict[str, Any]:
         if not row:
             raise HTTPException(404, "Share link not found")
         proj = row["project_slug"] or (row["scope_value"] if row["scope_type"] == "project" else "")
-        if not actor.is_site_admin and row["created_by"] != actor.user_id and not owns_project(actor, proj):
-            raise HTTPException(403, "You can only revoke share links for your own games")
+        if not actor.is_site_admin and row["created_by"] != actor.user_id and not can_manage_project_slug(actor, proj):
+            raise HTTPException(403, "You can only revoke share links for games you own or co-own")
         conn.execute("UPDATE share_links SET revoked = 1 WHERE id = ?", (share_id,))
         return {"revoked": share_id}
 
@@ -1736,8 +1796,8 @@ def admin_list_api_keys(request: Request, all_keys: bool = Query(False)) -> dict
         require_authenticated(actor)
         if actor.kind in ("share", "agent"):
             raise HTTPException(403, "Browser login required to manage API keys")
-        if not (actor.is_site_admin or actor.can_create_projects or actor.owned_projects):
-            raise HTTPException(403, "Game creator permission required to use Agent API keys")
+        if not (actor.is_site_admin or actor.can_create_projects or actor.owned_projects or team_project_slugs(actor, "contributor")):
+            raise HTTPException(403, "Creator or team contributor permission required to use Agent API keys")
         if actor.is_site_admin and all_keys:
             rows = conn.execute(
                 """SELECT k.id, k.name, k.key_prefix, k.project_slug, k.created_by, k.last_used_at, k.revoked, k.created_at, k.expires_at,
@@ -1769,11 +1829,11 @@ def admin_create_api_key(body: CreateApiKeyIn, request: Request) -> dict[str, An
         require_authenticated(actor)
         if actor.kind in ("share", "agent"):
             raise HTTPException(403, "Browser login required to create API keys")
-        if not (actor.is_site_admin or actor.can_create_projects or actor.owned_projects):
-            raise HTTPException(403, "Game creator permission required to create Agent API keys")
+        if not (actor.is_site_admin or actor.can_create_projects or actor.owned_projects or team_project_slugs(actor, "contributor")):
+            raise HTTPException(403, "Creator or team contributor permission required to create Agent API keys")
         scoped = slugify(body.project_slug) if body.project_slug.strip() else ""
-        if scoped and not owns_project(actor, scoped):
-            raise HTTPException(403, f"You can only scope an API key to a game you own ('{scoped}')")
+        if scoped and not (owns_project(actor, scoped) or has_project_team_access(actor, scoped, "contributor")):
+            raise HTTPException(403, f"You can only scope an API key to a game you own or contribute to ('{scoped}')")
         raw, row = create_api_key(
             conn, body.name, created_by=actor.user_id, project_slug=scoped, expires_in_days=body.expires_in_days
         )
@@ -1953,8 +2013,10 @@ def list_projects(request: Request) -> dict[str, Any]:
             if slug not in allowed_slugs:
                 continue
             is_proj_owner = owns_project(actor, slug)
-            proj_perm = permission_for_project(actor, slug) or "viewer"
-            if is_proj_owner:
+            proj_perm = max_project_role(actor, slug) or "viewer"
+            is_team = has_project_team_access(actor, slug, "contributor")
+            is_decider = has_project_team_access(actor, slug, "lead")
+            if is_proj_owner or can_decide(permission_for_project(actor, slug)):
                 total_reviews = conn.execute(
                     "SELECT COUNT(*) FROM reviews WHERE project_slug = ?", (slug,)
                 ).fetchone()[0]
@@ -1977,32 +2039,42 @@ def list_projects(request: Request) -> dict[str, Any]:
                 revs = conn.execute("SELECT * FROM reviews WHERE project_slug = ?", (slug,)).fetchall()
                 vis = [r for r in revs if permission_for_review(actor, r) is not None]
                 total_reviews = len(vis)
-                needs_reviews = 0
-                pow_reviews = 0
+                if is_decider:
+                    needs_reviews = sum(
+                        1 for r in vis if r["status"] == "needs_review" and can_decide(permission_for_review(actor, r))
+                    )
+                    pow_reviews = sum(
+                        1 for r in vis if r["status"] == "pow_wow" and can_decide(permission_for_review(actor, r))
+                    )
+                else:
+                    needs_reviews = 0
+                    pow_reviews = 0
                 pending_decisions = 0
                 latest = max((r["created_at"] for r in vis), default=p["created_at"])
-            board = json.loads(p["board_json"] or "{}") if is_proj_owner else {}
-            storage_used = project_storage_bytes(slug) if is_proj_owner else 0
+            board = json.loads(p["board_json"] or "{}") if is_team else {}
+            storage_used = project_storage_bytes(slug) if (is_proj_owner or can_manage_project(permission_for_project(actor, slug))) else 0
             quota_mb = int(p["storage_quota_mb"]) if p["storage_quota_mb"] is not None else DEFAULT_QUOTA_MB
+            active_claims_count = len(claims.active_claims_for_project(conn, slug)) if is_team else 0
             out.append({
                 "slug": slug,
                 "name": p["name"],
                 "description": p["description"],
                 "departments": json.loads(p["departments_json"] or "[]"),
                 "milestone": board.get("milestone", ""),
-                "board_updated_at": p["board_updated_at"] if is_proj_owner else "",
+                "board_updated_at": p["board_updated_at"] if is_team else "",
                 "review_count": total_reviews,
                 "needs_review_count": needs_reviews,
                 "pow_wow_count": pow_reviews,
                 "pending_decisions_count": pending_decisions,
                 "needs_you_count": needs_reviews + pow_reviews + pending_decisions,
+                "active_claims_count": active_claims_count,
                 "latest_activity": latest,
                 "my_permission": "owner" if is_proj_owner else proj_perm,
                 "owner_user_id": p["owner_user_id"],
                 "owner_username": p["owner_username"] or "",
                 "owner_display_name": p["owner_display_name"] or "",
                 "storage_used_bytes": storage_used,
-                "storage_quota_mb": quota_mb if is_proj_owner else 0,
+                "storage_quota_mb": quota_mb if (is_proj_owner or can_manage_project(permission_for_project(actor, slug))) else 0,
             })
         out.sort(key=lambda x: (0 if x["my_permission"] == "owner" else 1, x["latest_activity"]), reverse=False)
         # Keep newest-first within owned and shared groups
@@ -2085,7 +2157,7 @@ def patch_project(slug: str, body: ProjectPatchIn, request: Request) -> dict[str
 def delete_project(slug: str, request: Request) -> dict[str, Any]:
     with get_conn() as conn:
         actor = resolve_actor(request, conn)
-        _require_project_or_site_admin(actor, slug)
+        _require_project_strict_owner_or_site_admin(actor, slug)
         row = conn.execute("SELECT * FROM projects WHERE slug = ?", (slug,)).fetchone()
         if not row:
             raise HTTPException(404, f"Project '{slug}' not found")
@@ -2111,23 +2183,30 @@ def project_overview(slug: str, request: Request) -> dict[str, Any]:
     with get_conn() as conn:
         actor = resolve_actor(request, conn)
         require_authenticated(actor)
-        owned_slugs = sorted(actor.owned_projects) if actor.kind != "setup_open" else [
+        owned_slugs = sorted(team_project_slugs(actor, "contributor")) if actor.kind != "setup_open" else [
             r["slug"] for r in conn.execute("SELECT slug FROM projects").fetchall()
         ]
         if slug == "all":
-            is_proj_owner = bool(owned_slugs) or actor.kind == "setup_open"
-            my_perm = "owner" if is_proj_owner else "viewer"
-            if is_proj_owner and owned_slugs:
+            is_team_view = bool(owned_slugs) or actor.kind == "setup_open"
+            is_proj_owner = bool(actor.owned_projects) or actor.kind == "setup_open"
+            my_perm = "owner" if is_proj_owner else ("contributor" if is_team_view else "viewer")
+            if is_team_view and owned_slugs:
                 ph = ",".join("?" for _ in owned_slugs)
                 review_rows = conn.execute(
                     f"SELECT * FROM reviews WHERE project_slug IN ({ph}) ORDER BY created_at DESC",
                     owned_slugs,
                 ).fetchall()
-                decision_rows = conn.execute(
-                    f"SELECT * FROM decisions WHERE project_slug IN ({ph}) ORDER BY created_at DESC",
-                    owned_slugs,
-                ).fetchall()
-            elif is_proj_owner:
+                review_rows = [r for r in review_rows if permission_for_review(actor, r) is not None]
+                lead_slugs = [s for s in owned_slugs if owns_project(actor, s) or can_decide(permission_for_project(actor, s))]
+                if lead_slugs:
+                    lph = ",".join("?" for _ in lead_slugs)
+                    decision_rows = conn.execute(
+                        f"SELECT * FROM decisions WHERE project_slug IN ({lph}) ORDER BY created_at DESC",
+                        lead_slugs,
+                    ).fetchall()
+                else:
+                    decision_rows = []
+            elif is_team_view:
                 review_rows = []
                 decision_rows = []
             else:
@@ -2137,11 +2216,11 @@ def project_overview(slug: str, request: Request) -> dict[str, Any]:
             board: dict[str, Any] = {}
             project_meta = {
                 "slug": "all",
-                "name": "My Projects" if is_proj_owner else "All Shared Projects",
+                "name": "My Projects" if is_team_view else "All Shared Projects",
                 "milestone": "",
                 "board_updated_at": "",
                 "my_permission": my_perm,
-                "storage_used_bytes": sum(project_storage_bytes(s) for s in owned_slugs) if is_proj_owner else 0,
+                "storage_used_bytes": sum(project_storage_bytes(s) for s in actor.owned_projects) if is_proj_owner else 0,
                 "storage_quota_mb": 0,
                 "owner_display_name": "",
             }
@@ -2157,30 +2236,33 @@ def project_overview(slug: str, request: Request) -> dict[str, Any]:
             if slug not in accessible_project_slugs(actor, conn):
                 raise HTTPException(403, "You do not have access to this project")
             is_proj_owner = owns_project(actor, slug)
-            my_perm = "owner" if is_proj_owner else (permission_for_project(actor, slug) or "viewer")
+            is_team_view = has_project_team_access(actor, slug, "contributor")
+            is_proj_lead = is_proj_owner or can_decide(permission_for_project(actor, slug))
+            my_perm = "owner" if is_proj_owner else (max_project_role(actor, slug) or "viewer")
             review_rows = conn.execute(
                 "SELECT * FROM reviews WHERE project_slug = ? ORDER BY created_at DESC", (slug,)
             ).fetchall()
             decision_rows = (
                 conn.execute("SELECT * FROM decisions WHERE project_slug = ? ORDER BY created_at DESC", (slug,)).fetchall()
-                if is_proj_owner
+                if is_proj_lead
                 else []
             )
             depts = json.loads(p["departments_json"] or "[]")
             board = (
                 reconcile_board_with_live_hub(conn, slug, json.loads(p["board_json"] or "{}"))
-                if is_proj_owner
+                if is_team_view
                 else {}
             )
             quota_mb = int(p["storage_quota_mb"]) if p["storage_quota_mb"] is not None else DEFAULT_QUOTA_MB
+            can_see_storage = is_proj_owner or can_manage_project(permission_for_project(actor, slug))
             project_meta = {
                 "slug": p["slug"],
                 "name": p["name"],
                 "milestone": board.get("milestone", ""),
-                "board_updated_at": p["board_updated_at"] if is_proj_owner else "",
+                "board_updated_at": p["board_updated_at"] if is_team_view else "",
                 "my_permission": my_perm,
-                "storage_used_bytes": project_storage_bytes(slug) if is_proj_owner else 0,
-                "storage_quota_mb": quota_mb if is_proj_owner else 0,
+                "storage_used_bytes": project_storage_bytes(slug) if can_see_storage else 0,
+                "storage_quota_mb": quota_mb if can_see_storage else 0,
                 "owner_display_name": p["owner_display_name"] or p["owner_username"] or "",
             }
 
@@ -2190,7 +2272,7 @@ def project_overview(slug: str, request: Request) -> dict[str, Any]:
         summaries = [serialize_review_summary(conn, r) for r in review_rows]
         decisions = [serialize_decision(d) for d in decision_rows]
 
-        if not is_proj_owner:
+        if not is_team_view:
             # Scoped friend/guest overview: no internal studio queue, decisions, or recent_submissions
             dept_cards = []
             seen_ids = set()
@@ -2533,7 +2615,12 @@ async def create_review(
                 raise HTTPException(403, "Share links cannot upload reviews")
             existing_proj = conn.execute("SELECT * FROM projects WHERE slug = ?", (proj_slug,)).fetchone()
             if existing_proj:
-                require_project_owner(actor, proj_slug)
+                perm = permission_for_dept(actor, proj_slug, dept)
+                if not can_contribute(perm):
+                    raise HTTPException(
+                        403,
+                        f"Contributor, lead, or owner permission required to upload reviews to '{proj_slug}' ({dept})",
+                    )
                 prow = ensure_project(conn, proj_slug, proj_name, meta.get("departments"))
             else:
                 if not can_create_project(actor, proj_slug):
@@ -2567,10 +2654,13 @@ async def create_review(
                     (utc_now(), proj_slug, thread_key),
                 )
 
+            branch_name = str(meta.get("branch") or "").strip()[:160]
+            pr_url = str(meta.get("pr_url") or "").strip()[:400]
             conn.execute(
                 """INSERT INTO reviews
-                   (id, project_slug, thread_key, round_label, title, dept, agent, work_order, note, status, questions_json, created_at, updated_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                   (id, project_slug, thread_key, round_label, title, dept, agent, work_order, note, status,
+                    questions_json, created_by_user_id, created_by_key_id, branch, pr_url, created_at, updated_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     review_id,
                     proj_slug,
@@ -2583,6 +2673,10 @@ async def create_review(
                     note,
                     status,
                     json.dumps(questions),
+                    actor.user_id,
+                    actor.api_key_id,
+                    branch_name,
+                    pr_url,
                     created_at,
                     created_at,
                 ),
@@ -2636,6 +2730,7 @@ async def create_review(
                     sort_idx += 1
 
             row = conn.execute("SELECT * FROM reviews WHERE id = ?", (review_id,)).fetchone()
+            updated_claim = claims.on_review_uploaded(conn, row, actor, branch_name, pr_url)
             summary = serialize_review_summary(conn, row)
             notified = _notify_new_review(conn, actor, row, proj_name)
     except Exception:
@@ -2648,8 +2743,14 @@ async def create_review(
         {"project_slug": proj_slug, "review_id": review_id, "title": title},
         owner_user_id=proj_owner_uid,
     )
+    if updated_claim:
+        broadcast_event(
+            "claim_updated",
+            {"project_slug": proj_slug, "claim": updated_claim},
+            owner_user_id=proj_owner_uid,
+        )
     notifications.push(notified)
-    return {"review": summary, "url": f"/?project={proj_slug}&review={review_id}"}
+    return {"review": summary, "url": f"/?project={proj_slug}&review={review_id}", "claim": updated_claim}
 
 
 @app.get("/api/reviews/{review_id}")
@@ -2676,7 +2777,7 @@ def get_review(review_id: str, request: Request) -> dict[str, Any]:
             "SELECT * FROM redlines WHERE review_id = ? ORDER BY created_at DESC, id DESC",
             (review_id,),
         ).fetchall()
-        if perm == "owner":
+        if can_contribute(perm):
             ticket_rows = conn.execute(
                 "SELECT * FROM tickets WHERE review_id = ? ORDER BY created_at DESC", (review_id,)
             ).fetchall()
@@ -2723,9 +2824,21 @@ def get_review(review_id: str, request: Request) -> dict[str, Any]:
         fb_replies = replies.replies_for(conn, "feedback", [f["id"] for f in feedback_rows])
         rl_replies = replies.replies_for(conn, "redline", [r["id"] for r in redline_rows])
         tk_replies = replies.replies_for(conn, "ticket", [t["id"] for t in ticket_rows])
-        can_reply = perm in ("owner", "commenter", "trusted")
+        can_reply = can_comment(perm)
+        d_row = dict(row)
+        act_claim_row = claims.active_claim_for_review(conn, row)
+        act_claim = claims.serialize_claim(act_claim_row) if act_claim_row else None
+        path_warnings = (
+            claims.find_path_warnings(conn, row["project_slug"], act_claim["paths"], exclude_claim_id=act_claim["id"])
+            if act_claim and act_claim["paths"]
+            else []
+        )
         return {
             "my_permission": perm,
+            "can_decide": can_decide(perm),
+            "can_contribute": can_contribute(perm),
+            "active_claim": act_claim,
+            "path_warnings": path_warnings,
             "review": {
                 "id": row["id"],
                 "project_slug": row["project_slug"],
@@ -2737,6 +2850,9 @@ def get_review(review_id: str, request: Request) -> dict[str, Any]:
                 "work_order": row["work_order"],
                 "note": row["note"],
                 "status": row["status"],
+                "created_by_user_id": d_row.get("created_by_user_id"),
+                "branch": d_row.get("branch") or (act_claim["branch"] if act_claim else ""),
+                "pr_url": d_row.get("pr_url") or (act_claim["pr_url"] if act_claim else ""),
                 "questions": json.loads(row["questions_json"] or "[]"),
                 "created_at": row["created_at"],
                 "updated_at": row["updated_at"],
@@ -2749,7 +2865,7 @@ def get_review(review_id: str, request: Request) -> dict[str, Any]:
             "redlines": [
                 {**serialize_redline(rl), "replies": rl_replies.get(str(rl["id"]), [])} for rl in redline_rows
             ],
-            # Ideas are only listed to their author and the owner, who can both reply.
+            # Ideas are only listed to their author and the team, who can both reply.
             "tickets": [{**serialize_ticket(t), "replies": tk_replies.get(str(t["id"]), [])} for t in ticket_rows],
             "can_reply": can_reply,
             "thread_rounds": siblings,
@@ -2770,8 +2886,14 @@ def update_review(review_id: str, body: ReviewUpdate, request: Request) -> dict[
         row = conn.execute("SELECT * FROM reviews WHERE id = ?", (review_id,)).fetchone()
         if not row:
             raise HTTPException(404, "Review not found")
-        require_project_owner(actor, row["project_slug"])
+        perm = permission_for_review(actor, row)
         updates = body.model_dump(exclude_none=True)
+        only_branch_meta = bool(updates) and set(updates.keys()).issubset({"branch", "pr_url"})
+        if only_branch_meta:
+            if not can_contribute(perm):
+                raise HTTPException(403, "Contributor or higher permission required to link a branch/PR")
+        elif not can_decide(perm):
+            raise HTTPException(403, "Lead or owner permission required to update this review")
         if updates:
             updates["updated_at"] = utc_now()
             cols = ", ".join(f"{k} = ?" for k in updates)
@@ -2812,12 +2934,12 @@ def submit_feedback(review_id: str, body: FeedbackIn, request: Request) -> dict[
         if not row:
             raise HTTPException(404, "Review not found")
         perm = permission_for_review(actor, row)
-        if perm not in ("owner", "commenter", "trusted"):
+        if not can_comment(perm):
             raise HTTPException(403, "Commenter permission required to submit feedback")
 
         now = utc_now()
         answers_dicts = [a.model_dump() for a in body.answers]
-        is_advisory = perm != "owner"
+        is_advisory = not can_decide(perm)
         owner_uid = _project_owner_id(conn, row["project_slug"])
 
         if is_advisory:
@@ -2835,14 +2957,18 @@ def submit_feedback(review_id: str, body: FeedbackIn, request: Request) -> dict[
                 (review_id, json.dumps(answers_dicts), body.general_comment.strip(), decision, author_name, actor.user_id, author_role, now),
             )
             fb_id = cur.lastrowid
-            if perm == "trusted":
-                # Trusted commenter: goes straight to the owner's agents, no forward step
+            if perm in ("trusted", "contributor"):
+                # Trusted commenters and team contributors go straight to agents without an extra forward click
                 conn.execute("UPDATE feedback_entries SET forwarded_at = ? WHERE id = ?", (now, fb_id))
             fb_row = conn.execute("SELECT * FROM feedback_entries WHERE id = ?", (fb_id,)).fetchone()
             new_status = row["status"]
+            act_claim = claims.active_claim_for_review(conn, row)
+            notify_uids = [owner_uid]
+            if act_claim and act_claim["claimed_by_user_id"]:
+                notify_uids.append(act_claim["claimed_by_user_id"])
             notified = notifications.notify(
                 conn,
-                [owner_uid],
+                notify_uids,
                 "friend_activity",
                 title=f"{author_name} left feedback on “{row['title']}”",
                 body=notifications.preview(body.general_comment or "; ".join(a.get("comment") or a.get("answer") or "" for a in answers_dicts)),
@@ -2893,6 +3019,26 @@ def submit_feedback(review_id: str, body: FeedbackIn, request: Request) -> dict[
                 ("pow_wow" if has_pow_wow else "answered", now, row["project_slug"], review_id),
             )
             fb_row = conn.execute("SELECT * FROM feedback_entries WHERE id = ?", (fb_id,)).fetchone()
+            act_claim = claims.active_claim_for_review(conn, row)
+            target_uids = []
+            if act_claim and act_claim["claimed_by_user_id"]:
+                target_uids.append(act_claim["claimed_by_user_id"])
+            if dict(row).get("created_by_user_id"):
+                target_uids.append(dict(row)["created_by_user_id"])
+            if target_uids:
+                notified = notifications.notify(
+                    conn,
+                    target_uids,
+                    "reply",
+                    title=f"{actor.display_name or 'Reviewer'} marked “{row['title']}” as {new_status.replace('_', ' ')}",
+                    body=notifications.preview(body.general_comment),
+                    actor_user_id=actor.user_id,
+                    actor_name=actor.display_name or "",
+                    project_slug=row["project_slug"],
+                    review_id=review_id,
+                    target_type="feedback",
+                    target_id=str(fb_id),
+                )
 
     broadcast_event(
         "feedback_submitted",
@@ -2909,13 +3055,14 @@ def forward_feedback_to_agent(review_id: str, feedback_id: int, request: Request
     with get_conn() as conn:
         actor = resolve_actor(request, conn)
         require_authenticated(actor)
-        rev = conn.execute("SELECT project_slug FROM reviews WHERE id = ?", (review_id,)).fetchone()
+        rev = conn.execute("SELECT * FROM reviews WHERE id = ?", (review_id,)).fetchone()
         fb = conn.execute(
             "SELECT * FROM feedback_entries WHERE id = ? AND review_id = ?", (feedback_id, review_id)
         ).fetchone()
         if not rev or not fb:
             raise HTTPException(404, "Feedback entry not found")
-        require_project_owner(actor, rev["project_slug"])
+        if not can_decide(permission_for_review(actor, rev)):
+            raise HTTPException(403, f"Lead or owner permission required for '{rev['project_slug']}'")
         now = utc_now()
         conn.execute(
             "UPDATE feedback_entries SET forwarded_at = ?, collected_at = NULL, collected_by = '' WHERE id = ?",
@@ -2954,7 +3101,7 @@ def create_redline(review_id: str, body: RedlineIn, request: Request) -> dict[st
         if not row:
             raise HTTPException(404, "Review not found")
         perm = permission_for_review(actor, row)
-        if perm not in ("owner", "commenter", "trusted"):
+        if not can_comment(perm):
             raise HTTPException(403, "Commenter permission required to create redlines")
 
         if body.kind in ("image_redline", "video_frame_redline", "model3d_redline"):
@@ -2970,7 +3117,7 @@ def create_redline(review_id: str, body: RedlineIn, request: Request) -> dict[st
         media_filename = body.media_filename or (media_row["filename"] if media_row else "image")
         base_path = (DATA_DIR / media_row["rel_path"]) if media_row else None
 
-        is_advisory = perm != "owner"
+        is_advisory = not can_decide(perm)
         author_name = (
             (actor.display_name or "Owner")
             if not is_advisory
@@ -3004,7 +3151,7 @@ def create_redline(review_id: str, body: RedlineIn, request: Request) -> dict[st
             ),
         )
         rl_id = cur.lastrowid
-        if is_advisory and perm == "trusted":
+        if is_advisory and perm in ("trusted", "contributor"):
             conn.execute("UPDATE redlines SET forwarded_at = ? WHERE id = ?", (now, rl_id))
 
         rendered_rel = ""
@@ -3069,13 +3216,14 @@ def forward_redline_to_agent(review_id: str, redline_id: int, request: Request) 
     with get_conn() as conn:
         actor = resolve_actor(request, conn)
         require_authenticated(actor)
-        rev = conn.execute("SELECT project_slug FROM reviews WHERE id = ?", (review_id,)).fetchone()
+        rev = conn.execute("SELECT * FROM reviews WHERE id = ?", (review_id,)).fetchone()
         rl = conn.execute(
             "SELECT * FROM redlines WHERE id = ? AND review_id = ?", (redline_id, review_id)
         ).fetchone()
         if not rev or not rl:
             raise HTTPException(404, "Redline not found")
-        require_project_owner(actor, rev["project_slug"])
+        if not can_decide(permission_for_review(actor, rev)):
+            raise HTTPException(403, f"Lead or owner permission required for '{rev['project_slug']}'")
         now = utc_now()
         conn.execute(
             "UPDATE redlines SET forwarded_at = ?, collected_at = NULL, collected_by = '' WHERE id = ?",
@@ -3119,7 +3267,7 @@ def update_redline(review_id: str, redline_id: int, body: RedlineUpdateIn, reque
         if not rl:
             raise HTTPException(404, "Redline not found")
         d_rl = dict(rl)
-        if not owns_project(actor, rev["project_slug"]):
+        if not can_decide(permission_for_review(actor, rev)):
             if actor.user_id is None or d_rl.get("author_user_id") != actor.user_id or not d_rl.get("advisory"):
                 raise HTTPException(403, "You can only edit your own advisory redlines")
 
@@ -3169,14 +3317,14 @@ def delete_redline(review_id: str, redline_id: int, request: Request) -> dict[st
     with get_conn() as conn:
         actor = resolve_actor(request, conn)
         require_authenticated(actor)
-        rev = conn.execute("SELECT project_slug FROM reviews WHERE id = ?", (review_id,)).fetchone()
+        rev = conn.execute("SELECT * FROM reviews WHERE id = ?", (review_id,)).fetchone()
         row = conn.execute(
             "SELECT * FROM redlines WHERE id = ? AND review_id = ?", (redline_id, review_id)
         ).fetchone()
         if not row:
             raise HTTPException(404, "Redline not found")
         d_row = dict(row)
-        if not rev or not owns_project(actor, rev["project_slug"]):
+        if not rev or not can_decide(permission_for_review(actor, rev)):
             if actor.user_id is None or d_row.get("author_user_id") != actor.user_id or not d_row.get("advisory"):
                 raise HTTPException(403, "You can only delete your own advisory redlines")
         if row["rendered_path"]:
@@ -3291,7 +3439,8 @@ def answer_decision(decision_id: int, body: DecisionAnswerIn, request: Request) 
         row = conn.execute("SELECT * FROM decisions WHERE id = ?", (decision_id,)).fetchone()
         if not row:
             raise HTTPException(404, "Decision not found")
-        require_project_owner(actor, row["project_slug"])
+        if not has_project_team_access(actor, row["project_slug"], "lead"):
+            raise HTTPException(403, f"Lead or owner permission required for '{row['project_slug']}'")
         now = utc_now()
         if body.resolve:
             new_status = "resolved"
@@ -3324,25 +3473,28 @@ def get_board(slug: str, request: Request) -> dict[str, Any]:
         actor = resolve_actor(request, conn)
         require_authenticated(actor)
         if slug == "all":
-            owned = sorted(actor.owned_projects) if actor.kind != "setup_open" else [
+            owned = sorted(team_project_slugs(actor, "contributor")) if actor.kind != "setup_open" else [
                 r["slug"] for r in conn.execute("SELECT slug FROM projects ORDER BY created_at DESC").fetchall()
             ]
             if not owned:
-                return {"board": {}, "roadmap_html": "", "departments": DEFAULT_DEPARTMENTS, "tickets": []}
+                return {"board": {}, "roadmap_html": "", "departments": DEFAULT_DEPARTMENTS, "tickets": [], "active_claims": []}
             ph = ",".join("?" for _ in owned)
             p = conn.execute(
                 f"SELECT * FROM projects WHERE slug IN ({ph}) ORDER BY created_at DESC LIMIT 1", owned
             ).fetchone()
             if not p:
-                return {"board": {}, "roadmap_html": "", "departments": DEFAULT_DEPARTMENTS, "tickets": []}
+                return {"board": {}, "roadmap_html": "", "departments": DEFAULT_DEPARTMENTS, "tickets": [], "active_claims": []}
             slug = p["slug"]
-        require_project_owner(actor, slug)
+        if not has_project_team_access(actor, slug, "contributor"):
+            raise HTTPException(403, f"Contributor, lead, or owner permission required for '{slug}'")
         p = conn.execute("SELECT * FROM projects WHERE slug = ?", (slug,)).fetchone()
         if not p:
             raise HTTPException(404, f"Project '{slug}' not found")
         tks = conn.execute(
             "SELECT * FROM tickets WHERE project_slug = ? ORDER BY created_at DESC", (slug,)
         ).fetchall()
+        active_claims = claims.active_claims_for_project(conn, slug)
+        tk_claims = {c["target_id"]: c for c in active_claims if c["target_type"] == "ticket"}
         return {
             "project_slug": p["slug"],
             "project_name": p["name"],
@@ -3350,7 +3502,8 @@ def get_board(slug: str, request: Request) -> dict[str, Any]:
             "board": reconcile_board_with_live_hub(conn, slug, json.loads(p["board_json"] or "{}")),
             "roadmap_html": p["roadmap_html"],
             "board_updated_at": p["board_updated_at"],
-            "tickets": [serialize_ticket(t) for t in tks],
+            "tickets": [{**serialize_ticket(t), "active_claim": tk_claims.get(t["id"])} for t in tks],
+            "active_claims": active_claims,
         }
 
 
@@ -3365,7 +3518,8 @@ def publish_board(slug: str, body: BoardPublishIn, request: Request) -> dict[str
             raise HTTPException(403, "Share links cannot publish studio boards")
         existing = conn.execute("SELECT * FROM projects WHERE slug = ?", (slug,)).fetchone()
         if existing:
-            require_project_owner(actor, slug)
+            if not can_decide(permission_for_project(actor, slug)):
+                raise HTTPException(403, f"Project lead or owner permission required to publish board for '{slug}'")
             prow = ensure_project(conn, slug, body.name, body.departments)
         else:
             if not can_create_project(actor, slug):
@@ -3383,6 +3537,7 @@ def publish_board(slug: str, body: BoardPublishIn, request: Request) -> dict[str
             "UPDATE projects SET board_json = ?, roadmap_html = ?, board_updated_at = ? WHERE slug = ?",
             (json.dumps(body.board), body.roadmap_html, now, slug),
         )
+        claims.bump_wo_counter_from_board(conn, slug, body.board)
 
         # Reconcile linked review statuses against the authoritative studio board:
         # if a work order moved out of 'waiting on user' (e.g., ready/in progress/done after chat/Pow Wow),
@@ -3540,13 +3695,13 @@ def list_tickets(request: Request, project: str = Query("all"), status: str = Qu
     with get_conn() as conn:
         actor = resolve_actor(request, conn)
         require_authenticated(actor)
-        owned_slugs = sorted(actor.owned_projects) if actor.kind != "setup_open" else [
+        team_slugs = sorted(team_project_slugs(actor, "contributor")) if actor.kind != "setup_open" else [
             r["slug"] for r in conn.execute("SELECT slug FROM projects").fetchall()
         ]
         clauses: list[str] = []
         params: list[Any] = []
         if project and project != "all":
-            if owns_project(actor, project):
+            if has_project_team_access(actor, project, "contributor") or actor.kind == "setup_open":
                 clauses.append("project_slug = ?")
                 params.append(project)
             elif project in accessible_project_slugs(actor, conn):
@@ -3557,15 +3712,15 @@ def list_tickets(request: Request, project: str = Query("all"), status: str = Qu
             else:
                 raise HTTPException(403, "You do not have access to this project")
         else:
-            if owned_slugs and actor.user_id is not None:
-                ph = ",".join("?" for _ in owned_slugs)
+            if team_slugs and actor.user_id is not None:
+                ph = ",".join("?" for _ in team_slugs)
                 clauses.append(f"(project_slug IN ({ph}) OR author_user_id = ?)")
-                params.extend(owned_slugs)
+                params.extend(team_slugs)
                 params.append(actor.user_id)
-            elif owned_slugs:
-                ph = ",".join("?" for _ in owned_slugs)
+            elif team_slugs:
+                ph = ",".join("?" for _ in team_slugs)
                 clauses.append(f"project_slug IN ({ph})")
-                params.extend(owned_slugs)
+                params.extend(team_slugs)
             elif actor.user_id is not None:
                 clauses.append("author_user_id = ?")
                 params.append(actor.user_id)
@@ -3577,7 +3732,15 @@ def list_tickets(request: Request, project: str = Query("all"), status: str = Qu
         where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
         rows = conn.execute(f"SELECT * FROM tickets {where} ORDER BY created_at DESC", params).fetchall()
         tk_replies = replies.replies_for(conn, "ticket", [r["id"] for r in rows])
-        return {"tickets": [{**serialize_ticket(r), "replies": tk_replies.get(str(r["id"]), [])} for r in rows]}
+        out = []
+        for r in rows:
+            act = claims.active_claim_for_ticket(conn, r["project_slug"], r["id"])
+            out.append({
+                **serialize_ticket(r),
+                "active_claim": claims.serialize_claim(act) if act else None,
+                "replies": tk_replies.get(str(r["id"]), []),
+            })
+        return {"tickets": out}
 
 
 @app.post("/api/tickets")
@@ -3599,8 +3762,10 @@ def create_ticket(body: TicketCreate, request: Request) -> dict[str, Any]:
                 owner_user_id=actor.user_id,
                 storage_quota_mb=_default_quota_for_actor(actor),
             )
-        # Determine permission: project owner, or commenter on project / linked review
-        perm = permission_for_project(actor, slug)
+        # Determine permission: project/dept role, or commenter on linked review
+        perm = permission_for_dept(actor, slug, body.area) if body.area and body.area != "unsure" else permission_for_project(actor, slug)
+        if perm is None:
+            perm = max_project_role(actor, slug)
         if perm is None and body.review_id:
             rev = conn.execute(
                 "SELECT * FROM reviews WHERE id = ? AND project_slug = ?",
@@ -3608,10 +3773,10 @@ def create_ticket(body: TicketCreate, request: Request) -> dict[str, Any]:
             ).fetchone()
             if rev:
                 perm = permission_for_review(actor, rev)
-        if perm not in ("owner", "commenter", "trusted"):
-            raise HTTPException(403, "Commenter or owner permission required to submit ideas/tickets")
+        if not can_comment(perm):
+            raise HTTPException(403, "Commenter or team permission required to submit ideas/tickets")
 
-        is_advisory = perm != "owner"
+        is_advisory = not can_decide(perm)
         if is_advisory:
             author_name = (
                 f"{actor.display_name} (@{actor.username})"
@@ -3662,7 +3827,7 @@ def create_ticket(body: TicketCreate, request: Request) -> dict[str, Any]:
                 now,
             ),
         )
-        if is_advisory and perm == "trusted":
+        if is_advisory and perm in ("trusted", "contributor"):
             conn.execute("UPDATE tickets SET forwarded_at = ? WHERE id = ?", (now, tid))
         row = conn.execute("SELECT * FROM tickets WHERE id = ?", (tid,)).fetchone()
         owner_uid = existing_proj["owner_user_id"]
@@ -3701,7 +3866,8 @@ def forward_ticket_to_agent(ticket_id: str, request: Request) -> dict[str, Any]:
         row = conn.execute("SELECT * FROM tickets WHERE id = ?", (ticket_id,)).fetchone()
         if not row:
             raise HTTPException(404, "Ticket not found")
-        require_project_owner(actor, row["project_slug"])
+        if not has_project_team_access(actor, row["project_slug"], "lead"):
+            raise HTTPException(403, f"Lead or owner permission required for '{row['project_slug']}'")
         now = utc_now()
         conn.execute(
             "UPDATE tickets SET forwarded_at = ?, collected_at = NULL, collected_by = '', status = 'inbox' WHERE id = ?",
@@ -3740,7 +3906,7 @@ def serve_ticket_attachment(ticket_id: str, request: Request) -> FileResponse:
         d = dict(row) if row else {}
         if not row or not d.get("attachment_path"):
             raise HTTPException(404, "Ticket attachment not found")
-        if not owns_project(actor, row["project_slug"]) and d.get("author_user_id") != actor.user_id:
+        if not has_project_team_access(actor, row["project_slug"], "contributor") and d.get("author_user_id") != actor.user_id:
             raise HTTPException(403, "Access denied")
         path = DATA_DIR / d["attachment_path"]
         if not path.exists():
@@ -3757,8 +3923,8 @@ def update_ticket(ticket_id: str, body: TicketUpdate, request: Request) -> dict[
         if not row:
             raise HTTPException(404, "Ticket not found")
         d_row = dict(row)
-        is_proj_owner = owns_project(actor, row["project_slug"])
-        if not is_proj_owner:
+        is_proj_lead = has_project_team_access(actor, row["project_slug"], "lead")
+        if not is_proj_lead:
             if (
                 actor.user_id is None
                 or d_row.get("author_user_id") != actor.user_id
@@ -3768,8 +3934,8 @@ def update_ticket(ticket_id: str, body: TicketUpdate, request: Request) -> dict[
             ):
                 raise HTTPException(403, "You can only edit your own pending idea suggestions")
         updates = body.model_dump(exclude_none=True)
-        if not is_proj_owner:
-            # Friends cannot change workflow status or filed_as
+        if not is_proj_lead:
+            # Friends/contributors cannot change workflow status or filed_as
             updates.pop("status", None)
             updates.pop("filed_as", None)
         if updates:
@@ -3795,7 +3961,7 @@ def delete_ticket(ticket_id: str, request: Request) -> dict[str, Any]:
         if not row:
             raise HTTPException(404, "Ticket not found")
         d = dict(row)
-        if not owns_project(actor, row["project_slug"]):
+        if not has_project_team_access(actor, row["project_slug"], "lead"):
             if (
                 actor.user_id is None
                 or d.get("author_user_id") != actor.user_id
@@ -3817,36 +3983,73 @@ def delete_ticket(ticket_id: str, request: Request) -> dict[str, Any]:
     return {"deleted": ticket_id}
 
 
+def _review_routed_target(conn: sqlite3.Connection, rev: sqlite3.Row) -> tuple[int | None, int | None]:
+    """Return (routed_user_id, routed_key_id) for claim/harness-aware inbox routing."""
+    act = claims.active_claim_for_review(conn, rev)
+    if act:
+        da = dict(act)
+        return da["claimed_by_user_id"], da.get("claimed_by_key_id")
+    d = dict(rev)
+    if d.get("created_by_user_id") is not None:
+        return d["created_by_user_id"], d.get("created_by_key_id")
+    return _project_owner_id(conn, rev["project_slug"]), None
+
+
+def _matches_actor_route(actor: Actor, routed_uid: int | None, routed_key_id: int | None) -> bool:
+    if routed_uid != actor.user_id:
+        return False
+    if actor.kind == "agent" and actor.api_key_id is not None and routed_key_id is not None:
+        return routed_key_id == actor.api_key_id
+    return True
+
+
+def _matches_claim_route(actor: Actor, claim_row: sqlite3.Row | None) -> bool:
+    if not claim_row:
+        return False
+    dc = dict(claim_row)
+    return _matches_actor_route(actor, dc["claimed_by_user_id"], dc.get("claimed_by_key_id"))
+
+
 @app.get("/api/inbox")
 def get_inbox(
     request: Request,
     project: str = Query("all"),
     include_collected: bool = Query(False),
+    mine: bool = Query(False),
 ) -> dict[str, Any]:
-    """Structured inbox for agents/producers: all uncollected official (or owner-forwarded) feedback, redlines, decisions, tickets."""
+    """Structured inbox for agents/producers: claim/author-aware when mine=1 or caller is a contributor."""
     with get_conn() as conn:
         actor = resolve_actor(request, conn)
         require_authenticated(actor)
         if actor.kind == "share":
             raise HTTPException(403, "Share links cannot access agent inbox")
         if project and project != "all":
-            require_project_owner(actor, project)
+            if not has_project_team_access(actor, project, "contributor") and actor.kind != "setup_open":
+                raise HTTPException(403, f"Contributor, lead, or owner permission required for '{project}'")
             target_slugs = [project]
         else:
-            target_slugs = sorted(actor.owned_projects) if actor.kind != "setup_open" else [
+            target_slugs = sorted(team_project_slugs(actor, "contributor")) if actor.kind != "setup_open" else [
                 r["slug"] for r in conn.execute("SELECT slug FROM projects").fetchall()
             ]
         if not target_slugs:
             return {
                 "project": project,
-                "counts": {"feedback": 0, "redlines": 0, "decisions": 0, "tickets": 0, "replies": 0, "total": 0},
+                "counts": {"feedback": 0, "redlines": 0, "decisions": 0, "tickets": 0, "unclaimed_tickets": 0, "replies": 0, "total": 0},
                 "feedback": [],
                 "redlines": [],
                 "decisions": [],
                 "tickets": [],
+                "unclaimed_tickets": [],
                 "replies": [],
             }
         ph = ",".join("?" for _ in target_slugs)
+
+        def _should_filter_mine(proj_slug: str) -> bool:
+            if mine:
+                return True
+            if actor.kind == "setup_open":
+                return False
+            return not (owns_project(actor, proj_slug) or can_decide(permission_for_project(actor, proj_slug)))
 
         col_clause = "" if include_collected else "AND f.collected_at IS NULL"
         fb_rows = conn.execute(
@@ -3862,6 +4065,10 @@ def get_inbox(
         feedback_items = []
         for f in fb_rows:
             rev = conn.execute("SELECT * FROM reviews WHERE id = ?", (f["review_id"],)).fetchone()
+            if not rev or not can_contribute(permission_for_review(actor, rev)):
+                continue
+            if _should_filter_mine(f["project_slug"]) and not _matches_actor_route(actor, *_review_routed_target(conn, rev)):
+                continue
             item = serialize_feedback(f)
             item["project_slug"] = f["project_slug"]
             item["review_title"] = f["review_title"]
@@ -3888,6 +4095,11 @@ def get_inbox(
         ).fetchall()
         redline_items = []
         for rl in rl_rows:
+            rev = conn.execute("SELECT * FROM reviews WHERE id = ?", (rl["review_id"],)).fetchone()
+            if not rev or not can_contribute(permission_for_review(actor, rev)):
+                continue
+            if _should_filter_mine(rl["project_slug"]) and not _matches_actor_route(actor, *_review_routed_target(conn, rev)):
+                continue
             item = serialize_redline(rl)
             item["project_slug"] = rl["project_slug"]
             item["review_title"] = rl["review_title"]
@@ -3910,7 +4122,16 @@ def get_inbox(
                 ORDER BY updated_at ASC""",
             target_slugs,
         ).fetchall()
-        decision_items = [serialize_decision(d) for d in dec_rows]
+        decision_items = []
+        for d in dec_rows:
+            if _should_filter_mine(d["project_slug"]):
+                if d["review_id"]:
+                    rev = conn.execute("SELECT * FROM reviews WHERE id = ?", (d["review_id"],)).fetchone()
+                    if not rev or not _matches_actor_route(actor, *_review_routed_target(conn, rev)):
+                        continue
+                elif not can_decide(permission_for_project(actor, d["project_slug"])):
+                    continue
+            decision_items.append(serialize_decision(d))
 
         tk_clause = "" if include_collected else "AND collected_at IS NULL AND status = 'inbox'"
         tk_rows = conn.execute(
@@ -3922,13 +4143,44 @@ def get_inbox(
             target_slugs,
         ).fetchall()
         ticket_items = []
+        unclaimed_ticket_items = []
         for t in tk_rows:
+            tk_claim = claims.active_claim_for_ticket(conn, t["project_slug"], t["id"])
             item = serialize_ticket(t)
+            item["active_claim"] = claims.serialize_claim(tk_claim) if tk_claim else None
             item["markdown"] = render_ticket_markdown(t)
             item["suggested_filename"] = f"ticket_{t['id'].replace('T-', '')}_{slugify(t['title'])[:40]}.md"
-            ticket_items.append(item)
+            if _should_filter_mine(t["project_slug"]):
+                if _matches_claim_route(actor, tk_claim):
+                    ticket_items.append(item)
+                elif not tk_claim:
+                    area = (t["area"] or "").strip().lower()
+                    if (
+                        can_contribute(permission_for_project(actor, t["project_slug"]))
+                        or not area
+                        or area == "unsure"
+                        or can_contribute(permission_for_dept(actor, t["project_slug"], area))
+                    ):
+                        unclaimed_ticket_items.append(item)
+            else:
+                ticket_items.append(item)
+                if not tk_claim:
+                    unclaimed_ticket_items.append(item)
 
-        reply_items = replies.inbox_replies(conn, target_slugs, include_collected)
+        raw_replies = replies.inbox_replies(conn, target_slugs, include_collected)
+        reply_items = []
+        for rp in raw_replies:
+            pslug = rp["project_slug"]
+            if _should_filter_mine(pslug):
+                if rp.get("review_id"):
+                    rev = conn.execute("SELECT * FROM reviews WHERE id = ?", (rp["review_id"],)).fetchone()
+                    if not rev or not can_contribute(permission_for_review(actor, rev)) or not _matches_actor_route(actor, *_review_routed_target(conn, rev)):
+                        continue
+                elif rp.get("target_type") == "ticket":
+                    tk_claim = claims.active_claim_for_ticket(conn, pslug, str(rp.get("target_id") or ""))
+                    if not _matches_claim_route(actor, tk_claim):
+                        continue
+            reply_items.append(rp)
 
         return {
             "project": project,
@@ -3937,6 +4189,7 @@ def get_inbox(
                 "redlines": len(redline_items),
                 "decisions": len(decision_items),
                 "tickets": len(ticket_items),
+                "unclaimed_tickets": len(unclaimed_ticket_items),
                 "replies": len(reply_items),
                 "total": len(feedback_items)
                 + len(redline_items)
@@ -3948,6 +4201,7 @@ def get_inbox(
             "redlines": redline_items,
             "decisions": decision_items,
             "tickets": ticket_items,
+            "unclaimed_tickets": unclaimed_ticket_items,
             "replies": reply_items,
         }
 
@@ -3960,46 +4214,117 @@ def ack_inbox(body: InboxAckIn, request: Request) -> dict[str, Any]:
         require_authenticated(actor)
         if actor.kind == "share":
             raise HTTPException(403, "Share links cannot acknowledge inbox items")
-        owned_slugs = sorted(actor.owned_projects) if actor.kind != "setup_open" else [
+        team_slugs = set(team_project_slugs(actor, "contributor")) if actor.kind != "setup_open" else {
             r["slug"] for r in conn.execute("SELECT slug FROM projects").fetchall()
-        ]
-        if not owned_slugs:
+        }
+        if not team_slugs:
             return {"ok": True, "collected_at": now}
-        ph = ",".join("?" for _ in owned_slugs)
+
+        def _can_ack_review(rev: sqlite3.Row | None) -> bool:
+            if not rev or rev["project_slug"] not in team_slugs:
+                return False
+            if actor.kind == "setup_open" or can_decide(permission_for_review(actor, rev)):
+                return True
+            if not can_contribute(permission_for_review(actor, rev)):
+                return False
+            return _matches_actor_route(actor, *_review_routed_target(conn, rev))
+
         for fid in body.feedback_ids:
-            conn.execute(
-                f"""UPDATE feedback_entries SET collected_at = ?, collected_by = ?
-                    WHERE id = ? AND review_id IN (SELECT id FROM reviews WHERE project_slug IN ({ph}))""",
-                (now, body.collected_by, fid, *owned_slugs),
-            )
+            row = conn.execute(
+                "SELECT r.* FROM feedback_entries f JOIN reviews r ON r.id = f.review_id WHERE f.id = ?", (fid,)
+            ).fetchone()
+            if _can_ack_review(row):
+                conn.execute(
+                    "UPDATE feedback_entries SET collected_at = ?, collected_by = ? WHERE id = ?",
+                    (now, body.collected_by, fid),
+                )
         for rid in body.redline_ids:
-            conn.execute(
-                f"""UPDATE redlines SET collected_at = ?, collected_by = ?
-                    WHERE id = ? AND review_id IN (SELECT id FROM reviews WHERE project_slug IN ({ph}))""",
-                (now, body.collected_by, rid, *owned_slugs),
-            )
+            row = conn.execute(
+                "SELECT r.* FROM redlines rl JOIN reviews r ON r.id = rl.review_id WHERE rl.id = ?", (rid,)
+            ).fetchone()
+            if _can_ack_review(row):
+                conn.execute(
+                    "UPDATE redlines SET collected_at = ?, collected_by = ? WHERE id = ?",
+                    (now, body.collected_by, rid),
+                )
         for did in body.decision_ids:
-            conn.execute(
-                f"""UPDATE decisions SET collected_at = ?, collected_by = ?
-                    WHERE id = ? AND project_slug IN ({ph})""",
-                (now, body.collected_by, did, *owned_slugs),
-            )
+            drow = conn.execute("SELECT * FROM decisions WHERE id = ?", (did,)).fetchone()
+            if not drow or drow["project_slug"] not in team_slugs:
+                continue
+            allowed = actor.kind == "setup_open" or can_decide(permission_for_project(actor, drow["project_slug"]))
+            if not allowed and drow["review_id"]:
+                rev = conn.execute("SELECT * FROM reviews WHERE id = ?", (drow["review_id"],)).fetchone()
+                allowed = _can_ack_review(rev)
+            if allowed:
+                conn.execute(
+                    "UPDATE decisions SET collected_at = ?, collected_by = ? WHERE id = ?",
+                    (now, body.collected_by, did),
+                )
         for tid in body.ticket_ids:
-            conn.execute(
-                f"""UPDATE tickets SET collected_at = ?, collected_by = ?,
-                    status = CASE WHEN status = 'inbox' THEN 'collected' ELSE status END
-                    WHERE id = ? AND project_slug IN ({ph})""",
-                (now, body.collected_by, tid, *owned_slugs),
-            )
-        replies.ack_replies(conn, owned_slugs, body.reply_ids, body.collected_by, now)
+            trow = conn.execute("SELECT * FROM tickets WHERE id = ?", (tid,)).fetchone()
+            if not trow or trow["project_slug"] not in team_slugs:
+                continue
+            allowed = actor.kind == "setup_open" or can_decide(permission_for_project(actor, trow["project_slug"]))
+            if not allowed:
+                tk_claim = claims.active_claim_for_ticket(conn, trow["project_slug"], tid)
+                allowed = _matches_claim_route(actor, tk_claim)
+            if allowed:
+                conn.execute(
+                    """UPDATE tickets SET collected_at = ?, collected_by = ?,
+                       status = CASE WHEN status = 'inbox' THEN 'collected' ELSE status END
+                       WHERE id = ?""",
+                    (now, body.collected_by, tid),
+                )
+        ackable_reply_ids = []
+        for rpid in body.reply_ids:
+            rprow = conn.execute("SELECT * FROM replies WHERE id = ?", (rpid,)).fetchone()
+            if not rprow or rprow["project_slug"] not in team_slugs:
+                continue
+            allowed = actor.kind == "setup_open" or can_decide(permission_for_project(actor, rprow["project_slug"]))
+            if not allowed and rprow["review_id"]:
+                rev = conn.execute("SELECT * FROM reviews WHERE id = ?", (rprow["review_id"],)).fetchone()
+                allowed = _can_ack_review(rev)
+            elif not allowed and rprow["target_type"] == "ticket":
+                tk_claim = claims.active_claim_for_ticket(conn, rprow["project_slug"], rprow["target_id"])
+                allowed = _matches_claim_route(actor, tk_claim)
+            if allowed:
+                ackable_reply_ids.append(rpid)
+        if ackable_reply_ids:
+            replies.ack_replies(conn, sorted(team_slugs), ackable_reply_ids, body.collected_by, now)
         ack_uid = actor.user_id
     broadcast_event("inbox_acked", {"collected_by": body.collected_by}, owner_user_id=ack_uid)
     return {"ok": True, "collected_at": now}
 
 
+mcp_http.register_handlers({
+    "list_projects": lambda a, req: list_projects(req),
+    "list_claims": lambda a, req: claims.list_claims(req, project=str(a.get("project", "all")), state=str(a.get("state", "active"))),
+    "claim_work": lambda a, req: claims.create_claim(claims.ClaimCreateIn(**a), req),
+    "heartbeat_claim": lambda a, req: claims.heartbeat_claim(
+        int(a["claim_id"]),
+        claims.ClaimHeartbeatIn(**{k: v for k, v in a.items() if k != "claim_id"}),
+        req,
+    ),
+    "release_claim": lambda a, req: claims.release_claim(int(a["claim_id"]), req),
+    "complete_claim": lambda a, req: claims.complete_claim(int(a["claim_id"]), req),
+    "next_work_order": lambda a, req: claims.api_next_wo(str(a["project_slug"]), req),
+    "get_inbox": lambda a, req: get_inbox(
+        req,
+        project=str(a.get("project", "all")),
+        include_collected=bool(a.get("include_collected", False)),
+        mine=bool(a.get("mine", True)),
+    ),
+    "ack_inbox": lambda a, req: ack_inbox(InboxAckIn(**a), req),
+    "get_review": lambda a, req: get_review(str(a["review_id"]), req),
+    "post_reply": lambda a, req: replies.create_reply(replies.ReplyIn(**a), req),
+    "file_ticket": lambda a, req: create_ticket(TicketCreate(**a), req),
+})
+
 app.include_router(community.router)
 app.include_router(replies.router)
 app.include_router(notifications.router)
+app.include_router(claims.router)
+app.include_router(mcp_http.router)
 
 
 # ---- Serve built React SPA ----

@@ -185,6 +185,15 @@ Set `REVIEW_HUB_URL=http://your-hub:8085` in `~/.config/claude-gamedev-kit/hosts
   (server-composited PNGs and paused-video-frame redlines), and tickets from
   `GET /api/inbox` and acknowledges them (`POST /api/inbox/ack`), avoiding
   `~/Downloads` dead-drops and browser `(1).md` filename collisions.
+- **Team checkouts & MCP:**
+  - `send_review.py --game "<Game>" --claims` lists active checkouts; `--claim <WO|ticket:...|review:...>`
+    atomically claims an item for 24h (accepting `--branch`, `--pr`, `--paths`, `--note`), `--heartbeat` /
+    `--release` / `--complete` manage the lease, `--next-wo` mints the next sequential `WO-###`,
+    and `--collect --mine` collects only items routed to your claims/reviews.
+  - **MCP support:** agents can connect directly to the Hub's remote Streamable HTTP MCP endpoint
+    (`POST <REVIEW_HUB_URL>/mcp` with `X-API-Key`) for checkouts, inbox, WO minting, replies, and tickets,
+    or run the local stdlib stdio server `python3 <kit>/tools/review_hub_mcp.py` which adds `create_review`
+    for direct local file uploads.
 
 ## Limits (legacy `file://` mode only)
 

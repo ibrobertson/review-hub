@@ -1,6 +1,6 @@
 # Upgrade plan: team collaboration & agent checkouts
 
-Status: **Proposed plan** (written 2026-12-15, against v1.13.2). Not started yet.
+Status: **Phases 1–3 implemented in v1.14.0** (2026-12-15), including built-in Streamable HTTP `/mcp` and local stdio `kit/tools/review_hub_mcp.py`. Phase 4 (optional GitHub webhook / approval policy toggle) remains future work.
 
 Goal: let a small team (2–6 people) each run their own AI agents on the same game without overlapping work, stealing each other's inbox items, minting duplicate work-order numbers, or colliding in Git—while letting every team shape its own permission hierarchy and keeping ReviewStudio's single-container SQLite design.
 

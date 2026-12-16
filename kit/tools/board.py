@@ -23,6 +23,7 @@ Stdlib only.
 from __future__ import annotations
 
 import argparse
+import os
 import re
 import subprocess
 import sys
@@ -472,11 +473,13 @@ def main() -> int:
     p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     p.add_argument("--root", help="game repo (default: git root of cwd)")
     p.add_argument("--write", action="store_true")
+    p.add_argument("--force", action="store_true", help="allow --write on non-main branches in team repos")
     p.add_argument("--next", action="store_true")
+    p.add_argument("--hub", default="", help="optional Review Hub URL for server-minted --next WO numbers")
     p.add_argument("--check", action="store_true")
     p.add_argument("--attention", action="store_true")
     p.add_argument("--html", help="write the board as an HTML page here")
-    p.add_argument("--game", help="title for --html (default: repo folder name)")
+    p.add_argument("--game", help="title for --html or hub --next (default: repo folder name)")
     a = p.parse_args()
     global ROOT
     root = ROOT = Path(a.root) if a.root else repo_root()
@@ -485,6 +488,13 @@ def main() -> int:
         return 2
     orders, backlog = read_orders(root), read_backlog(root)
     if a.next:
+        hub_url = (a.hub or os.environ.get("REVIEW_HUB_URL", "")).strip()
+        if hub_url and a.game:
+            sr = Path(__file__).with_name("send_review.py")
+            if sr.is_file():
+                r = subprocess.run([sys.executable, str(sr), "--game", a.game, "--hub", hub_url, "--next-wo"])
+                if r.returncode == 0:
+                    return 0
         n = max([int(re.sub(r"\D", "", o["id"]) or 0) for o in orders] + [0]) + 1
         print(f"WO-{n:03d}")
         return 0
@@ -513,6 +523,20 @@ def main() -> int:
         return 0
     print(text)
     if a.write:
+        branch = ""
+        try:
+            branch = subprocess.run(
+                ["git", "-C", str(root), "rev-parse", "--abbrev-ref", "HEAD"],
+                capture_output=True, text=True, check=True,
+            ).stdout.strip()
+        except Exception:
+            pass
+        if branch and branch not in ("main", "master", "HEAD") and not a.force:
+            print(
+                f"note: on branch '{branch}' — in team repos, avoid committing docs/studio/BOARD.md on feature branches "
+                "(regenerate on main after merge, or pass --force)",
+                file=sys.stderr,
+            )
         (root / "docs/studio/BOARD.md").write_text(text + "\n", encoding="utf-8")
         print(f"wrote docs/studio/BOARD.md", file=sys.stderr)
     return 0

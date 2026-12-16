@@ -1,7 +1,7 @@
-import { useEffect, useMemo, useState } from 'react'
-import { ArrowRight, ExternalLink, Plus } from 'lucide-react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
+import { ArrowRight, CheckCircle2, ExternalLink, GitBranch, Lock, Plus, Unlock } from 'lucide-react'
 import type { BoardPayload, DeptBoardData } from '../types'
-import { api, formatRelativeTime, normReviewId, statusPillClass } from '../api'
+import { api, formatLeaseRemaining, formatRelativeTime, normReviewId, statusPillClass } from '../api'
 
 interface BoardViewProps {
   projectSlug: string
@@ -17,15 +17,21 @@ export function BoardView({ projectSlug, refreshKey = 0, onOpenDept, onOpenRevie
   const [woStatusFilter, setWoStatusFilter] = useState('all')
   const [woDeptFilter, setWoDeptFilter] = useState('')
   const [expandAllBacklogs, setExpandAllBacklogs] = useState(false)
+  const [claimErr, setClaimErr] = useState('')
+  const [busyClaimKey, setBusyClaimKey] = useState('')
 
-  useEffect(() => {
-    if (!data) setLoading(true)
+  const reload = useCallback(() => {
     api
       .getBoard(projectSlug)
       .then(setData)
       .catch(() => setData(null))
       .finally(() => setLoading(false))
-  }, [projectSlug, refreshKey]) // eslint-disable-line react-hooks/exhaustive-deps
+  }, [projectSlug])
+
+  useEffect(() => {
+    if (!data) setLoading(true)
+    reload()
+  }, [projectSlug, refreshKey, reload]) // eslint-disable-line react-hooks/exhaustive-deps
 
   const depts = data?.board?.depts
   const deptEntries = useMemo(
@@ -57,19 +63,99 @@ export function BoardView({ projectSlug, refreshKey = 0, onOpenDept, onOpenRevie
     [uniqueOrders, woStatusFilter, woDeptFilter],
   )
 
+  const activeClaims = data?.active_claims || []
+  const claimByWo = useMemo(() => {
+    const m = new Map<string, (typeof activeClaims)[number]>()
+    for (const c of activeClaims) {
+      if (c.work_order) m.set(c.work_order.toUpperCase(), c)
+      if (c.target_type === 'wo') m.set(c.target_id.toUpperCase(), c)
+    }
+    return m
+  }, [activeClaims])
+
+  const quickCheckout = async (targetType: 'wo' | 'ticket', targetId: string, dept = '') => {
+    const key = `${targetType}:${targetId}`
+    setBusyClaimKey(key)
+    setClaimErr('')
+    try {
+      await api.createClaim({
+        project_slug: data?.project_slug || projectSlug,
+        target_type: targetType,
+        target_id: targetId,
+        work_order: targetType === 'wo' ? targetId : '',
+        dept,
+        branch: targetType === 'wo' ? targetId.toLowerCase() : '',
+      })
+      reload()
+    } catch (ex) {
+      setClaimErr(String(ex).replace(/^Error:\s*\d+:\s*/, ''))
+    } finally {
+      setBusyClaimKey('')
+    }
+  }
+
+  const releaseClaim = async (claimId: number) => {
+    setBusyClaimKey(`rel:${claimId}`)
+    setClaimErr('')
+    try {
+      await api.releaseClaim(claimId)
+      reload()
+    } catch (ex) {
+      setClaimErr(String(ex).replace(/^Error:\s*\d+:\s*/, ''))
+    } finally {
+      setBusyClaimKey('')
+    }
+  }
+
+  const completeClaim = async (claimId: number) => {
+    setBusyClaimKey(`done:${claimId}`)
+    setClaimErr('')
+    try {
+      await api.completeClaim(claimId)
+      reload()
+    } catch (ex) {
+      setClaimErr(String(ex).replace(/^Error:\s*\d+:\s*/, ''))
+    } finally {
+      setBusyClaimKey('')
+    }
+  }
+
   if (loading && !data) {
     return <p className="muted">Loading studio board…</p>
   }
   if (!data || !data.board || !data.board.depts) {
     return (
-      <div className="panel" style={{ padding: 28 }}>
-        <h2 style={{ marginBottom: 8 }}>No Studio Board Published Yet</h2>
-        <p className="subtitle">
-          Push a board snapshot with <code>send_review.py --game "&lt;Game&gt;" --board</code> (or{' '}
-          <code>POST /api/projects/{projectSlug}/board</code>) to display milestones, department backlogs, work orders,
-          and the roadmap here.
-        </p>
-      </div>
+      <>
+        {activeClaims.length > 0 && (
+          <div className="panel" style={{ padding: 16, marginBottom: 18 }}>
+            <div className="eyebrow" style={{ marginBottom: 8 }}>Active Checkouts ({activeClaims.length})</div>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+              {activeClaims.map((c) => (
+                <div key={c.id} style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap', fontSize: 12 }}>
+                  <Lock size={12} color="var(--amber)" />
+                  <strong className="mono">{c.work_order || `${c.target_type}:${c.target_id}`}</strong>
+                  <span>by <strong>{c.claimed_by_name}</strong></span>
+                  {c.branch && <span className="pill mono"><GitBranch size={10} /> {c.branch}</span>}
+                  {c.pr_url && (
+                    <a className="btn sm" href={c.pr_url} target="_blank" rel="noreferrer">
+                      <ExternalLink size={10} /> PR
+                    </a>
+                  )}
+                  <span className="muted mono" style={{ fontSize: 11 }}>{c.state === 'in_review' ? 'in review' : formatLeaseRemaining(c.remaining_seconds)}</span>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+        <div className="panel" style={{ padding: 28 }}>
+          <h2 style={{ marginBottom: 8 }}>No Studio Board Published Yet</h2>
+          <p className="subtitle">
+            Push a board snapshot with <code>send_review.py --game "&lt;Game&gt;" --board</code> (or{' '}
+            <code>POST /api/projects/{projectSlug}/board</code>) to display milestones, department backlogs, work orders,
+            and the roadmap here.
+          </p>
+        </div>
+      </>
     )
   }
 
@@ -116,6 +202,7 @@ export function BoardView({ projectSlug, refreshKey = 0, onOpenDept, onOpenRevie
         <div className="kpi">{ms} Open<b className="mono">{totals.cur_open}</b></div>
         <div className="kpi">In Progress<b className="mono">{totals.in_progress}</b></div>
         <div className={`kpi ${totals.waiting ? 'warn' : ''}`}>Waiting on You<b className="mono">{totals.waiting}</b></div>
+        <div className="kpi">Checked Out<b className="mono">{activeClaims.length}</b></div>
         <div className="kpi">
           Done ({pctDone}%)
           <b className="mono">{totals.done}</b>
@@ -124,6 +211,95 @@ export function BoardView({ projectSlug, refreshKey = 0, onOpenDept, onOpenRevie
           </div>
         </div>
       </div>
+
+      {claimErr && (
+        <div style={{ marginBottom: 14, padding: '8px 12px', borderRadius: 6, background: '#4a2626', color: '#f6a09a', fontSize: 12 }}>
+          {claimErr}
+        </div>
+      )}
+
+      {activeClaims.length > 0 && (
+        <>
+          <div className="section-head">
+            <h2>Active Checkouts (Live Team Work)</h2>
+            <span className="subcount mono">{activeClaims.length} active</span>
+          </div>
+          <div className="panel" style={{ marginBottom: 26, overflowX: 'auto' }}>
+            <table className="table">
+              <thead>
+                <tr>
+                  <th>Target</th>
+                  <th>Held By</th>
+                  <th>Branch / PR</th>
+                  <th>Paths</th>
+                  <th>Lease</th>
+                  <th></th>
+                </tr>
+              </thead>
+              <tbody>
+                {activeClaims.map((c) => (
+                  <tr key={c.id}>
+                    <td>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                        <Lock size={12} color={c.state === 'in_review' ? 'var(--green)' : 'var(--amber)'} />
+                        <strong className="mono">{c.work_order || c.target_id}</strong>
+                        <span className={`pill ${c.state === 'in_review' ? 'green' : 'amber'}`}>
+                          {c.state === 'in_review' ? 'in review' : c.target_type}
+                        </span>
+                      </div>
+                      {c.note && <div className="muted" style={{ fontSize: 11, marginTop: 2 }}>{c.note}</div>}
+                    </td>
+                    <td>
+                      <strong>{c.claimed_by_name}</strong>
+                      {c.agent_name && <div className="muted" style={{ fontSize: 11 }}>{c.agent_name}</div>}
+                    </td>
+                    <td>
+                      <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
+                        {c.branch ? <span className="pill mono"><GitBranch size={10} /> {c.branch}</span> : <span className="muted">—</span>}
+                        {c.pr_url && (
+                          <a className="btn sm" href={c.pr_url} target="_blank" rel="noreferrer">
+                            <ExternalLink size={10} /> PR
+                          </a>
+                        )}
+                      </div>
+                    </td>
+                    <td className="mono muted" style={{ fontSize: 11 }}>
+                      {c.paths.length > 0 ? c.paths.join(', ') : '—'}
+                    </td>
+                    <td className="mono muted" style={{ fontSize: 11 }}>
+                      {c.state === 'in_review' ? 'awaiting approval' : formatLeaseRemaining(c.remaining_seconds)}
+                    </td>
+                    <td style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
+                      {c.target_type === 'review' && (
+                        <button className="btn ghost sm" style={{ marginRight: 4 }} onClick={() => onOpenReview(c.target_id)}>
+                          Open
+                        </button>
+                      )}
+                      <button
+                        className="btn ghost sm"
+                        style={{ marginRight: 4 }}
+                        disabled={busyClaimKey === `done:${c.id}`}
+                        onClick={() => completeClaim(c.id)}
+                        title="Mark merged/completed"
+                      >
+                        <CheckCircle2 size={12} />
+                      </button>
+                      <button
+                        className="btn ghost sm"
+                        disabled={busyClaimKey === `rel:${c.id}`}
+                        onClick={() => releaseClaim(c.id)}
+                        title="Release checkout"
+                      >
+                        <Unlock size={12} />
+                      </button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </>
+      )}
 
       <div className="section-head">
         <h2>Backlog Summary by Department</h2>
@@ -217,6 +393,7 @@ export function BoardView({ projectSlug, refreshKey = 0, onOpenDept, onOpenRevie
                 <th>WO</th>
                 <th>Title</th>
                 <th>Status</th>
+                <th>Checked Out</th>
                 <th>Owner</th>
                 <th>Dept</th>
                 <th></th>
@@ -225,6 +402,7 @@ export function BoardView({ projectSlug, refreshKey = 0, onOpenDept, onOpenRevie
             <tbody>
               {filteredOrders.map((o) => {
                 const normalizedReview = normReviewId(o.review)
+                const claim = claimByWo.get(o.id.toUpperCase())
                 return (
                   <tr key={o.id}>
                     <td className="mono"><strong>{o.id}</strong></td>
@@ -243,6 +421,21 @@ export function BoardView({ projectSlug, refreshKey = 0, onOpenDept, onOpenRevie
                       >
                         {o.status}
                       </span>
+                    </td>
+                    <td>
+                      {claim ? (
+                        <span className={`pill ${claim.state === 'in_review' ? 'green' : 'amber'}`}>
+                          <Lock size={10} /> {claim.claimed_by_name}
+                        </span>
+                      ) : (
+                        <button
+                          className="btn ghost sm"
+                          disabled={busyClaimKey === `wo:${o.id}`}
+                          onClick={() => quickCheckout('wo', o.id, o.dept)}
+                        >
+                          <Lock size={11} /> Check Out
+                        </button>
+                      )}
                     </td>
                     <td className="muted">{o.owner || '—'}</td>
                     <td className="muted">{deptName(o.dept)}</td>
@@ -325,6 +518,22 @@ export function BoardView({ projectSlug, refreshKey = 0, onOpenDept, onOpenRevie
                     <span className={`pill ${t.advisory && !t.forwarded_at ? 'amber' : statusPillClass(t.status)}`}>
                       {t.advisory && !t.forwarded_at ? 'friend idea' : t.status}
                     </span>
+                    {t.active_claim ? (
+                      <span className="pill blue" style={{ marginLeft: 5 }}>
+                        <Lock size={10} /> {t.active_claim.claimed_by_name}
+                      </span>
+                    ) : (
+                      t.status === 'inbox' && (
+                        <button
+                          className="btn ghost sm"
+                          style={{ marginLeft: 5 }}
+                          disabled={busyClaimKey === `ticket:${t.id}`}
+                          onClick={() => quickCheckout('ticket', t.id, t.area)}
+                        >
+                          <Lock size={10} /> Check Out
+                        </button>
+                      )
+                    )}
                   </td>
                   <td className="mono">{t.filed_as || '—'}</td>
                 </tr>

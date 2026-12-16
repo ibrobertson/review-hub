@@ -20,6 +20,7 @@ import {
   Layers,
   LayoutDashboard,
   List,
+  Lock,
   LogOut,
   MonitorSmartphone,
   Menu,
@@ -45,7 +46,16 @@ import type {
   ReviewSummary,
   TicketItem,
 } from './types'
-import { api, formatBytes, formatRelativeTime, formatStatusLabel, statusPillClass } from './api'
+import {
+  api,
+  canContributePerm,
+  canDecidePerm,
+  formatBytes,
+  formatRelativeTime,
+  formatRoleLabel,
+  formatStatusLabel,
+  statusPillClass,
+} from './api'
 import { ReviewDetail } from './components/ReviewDetail'
 import { communitySeedFor, shareablesFor } from './communityShare'
 import { CommunityComposer, CommunityView } from './components/CommunityView'
@@ -400,33 +410,45 @@ export default function App() {
   const ownedProjects = useMemo(() => projects.filter((p) => p.my_permission === 'owner'), [projects])
   const sharedProjects = useMemo(() => projects.filter((p) => p.my_permission !== 'owner'), [projects])
   const hasOwnedProjects = ownedProjects.length > 0 || (auth?.owned_projects?.length || 0) > 0 || isSiteAdmin
-  const canManageAccess = isSiteAdmin || canCreateProjects || hasOwnedProjects
+  const hasTeamProjects =
+    hasOwnedProjects ||
+    projects.some((p) => canContributePerm(p.my_permission)) ||
+    (auth?.team_projects?.length || 0) > 0
+  const canManageAccess =
+    isSiteAdmin ||
+    canCreateProjects ||
+    hasOwnedProjects ||
+    Boolean(auth?.can_use_api_keys) ||
+    (auth?.manageable_projects?.length || 0) > 0 ||
+    hasTeamProjects
 
   const activeProject = projects.find((p) => p.slug === projectSlug)
-  const isActiveProjectOwner =
+  const activePerm =
     projectSlug === 'all'
       ? hasOwnedProjects
-      : activeProject
-        ? activeProject.my_permission === 'owner'
-        : overview?.project.my_permission === 'owner' || isSiteAdmin
+        ? 'owner'
+        : hasTeamProjects
+          ? 'contributor'
+          : 'viewer'
+      : activeProject?.my_permission || overview?.project.my_permission || (isSiteAdmin ? 'owner' : 'viewer')
+  const isActiveProjectOwner = canDecidePerm(activePerm) || (projectSlug === 'all' && hasOwnedProjects)
+  const isActiveProjectTeam = canContributePerm(activePerm) || isActiveProjectOwner
   const canSubmitTicketOnActiveProject =
-    isActiveProjectOwner ||
-    activeProject?.my_permission === 'commenter' ||
-    activeProject?.my_permission === 'trusted' ||
-    overview?.project.my_permission === 'commenter' ||
-    overview?.project.my_permission === 'trusted' ||
+    isActiveProjectTeam ||
+    activePerm === 'commenter' ||
+    activePerm === 'trusted' ||
     (auth?.kind === 'share' && auth.share?.permission === 'commenter')
 
-  // If user switches to a friend's game while on an owner-only view, switch cleanly to reviews
+  // If user switches to a friend's game while on a team-only view, switch cleanly to reviews
   useEffect(() => {
     if (!isSignedIn || !projectSlug) return
-    if (!isActiveProjectOwner && (view === 'needs' || view === 'board')) {
+    if (!isActiveProjectTeam && (view === 'needs' || view === 'board')) {
       setView('reviews')
     }
     if (!canManageAccess && view === 'admin') {
       setView('reviews')
     }
-  }, [isSignedIn, projectSlug, isActiveProjectOwner, canManageAccess, view])
+  }, [isSignedIn, projectSlug, isActiveProjectTeam, canManageAccess, view])
 
   // Real browser history (pushState + popstate so Back/Forward work naturally!)
   useEffect(() => {
@@ -868,13 +890,13 @@ export default function App() {
               {projects.length === 0 && <option value="">No games yet</option>}
             </select>
             <small>
-              {isActiveProjectOwner
+              {activePerm === 'owner'
                 ? overview?.project.milestone
                   ? `Milestone ${overview.project.milestone}`
                   : 'Game Owner'
                 : auth.kind === 'share'
                   ? `Shared link (${auth.share?.permission || 'viewer'})`
-                  : `${activeProject?.owner_display_name ? `${activeProject.owner_display_name}'s game · ` : ''}${activeProject?.my_permission || 'viewer'}`}
+                  : `${activeProject?.owner_display_name ? `${activeProject.owner_display_name}'s game · ` : ''}${formatRoleLabel(activePerm)}`}
             </small>
             {isActiveProjectOwner && activeStorageQuotaMb > 0 && (
               <div style={{ marginTop: 5 }} title={`Storage used: ${formatBytes(activeStorageUsed)} of ${activeStorageQuotaMb} MB limit`}>
@@ -897,11 +919,11 @@ export default function App() {
 
         <div className="sidebar-section">
           <div className="sidebar-label">Workspace</div>
-          {(isActiveProjectOwner
+          {(isActiveProjectTeam
             ? ([
                 ['needs', 'Needs You', Inbox, needsCount],
                 ['reviews', 'All Reviews', Grid2X2, overview?.counts.total_reviews || reviews.length],
-                ['board', 'Roadmap & Board', LayoutDashboard, 0],
+                ['board', 'Roadmap & Board', LayoutDashboard, activeProject?.active_claims_count || 0],
                 ['tickets', 'Tickets & Ideas', Ticket, tickets.filter((t) => t.status === 'inbox').length],
               ] as const)
             : ([
@@ -929,7 +951,7 @@ export default function App() {
               onClick={() => navigateView('admin')}
             >
               <Shield />
-              <span>{isSiteAdmin ? 'Admin & Sharing' : 'My Games & Keys'}</span>
+              <span>{isSiteAdmin ? 'Admin & Sharing' : hasOwnedProjects || (auth?.manageable_projects?.length || 0) > 0 ? 'My Games & Keys' : 'Agent API Keys'}</span>
             </button>
           )}
         </div>
@@ -1324,6 +1346,11 @@ export default function App() {
                               {r.work_order && <span className="pill mono">{r.work_order}</span>}
                               <span className="pill">{deptName(r.dept)}</span>
                               {r.agent && <span className="pill">{r.agent}</span>}
+                              {r.active_claim && (
+                                <span className={`pill ${r.active_claim.state === 'in_review' ? 'green' : 'amber'}`}>
+                                  <Lock size={10} /> {r.active_claim.claimed_by_name}
+                                </span>
+                              )}
                               <span>{r.question_count} question{r.question_count === 1 ? '' : 's'}</span>
                               <span>· {r.media_count} file{r.media_count === 1 ? '' : 's'}</span>
                               <span>· {formatRelativeTime(r.created_at)}</span>
@@ -1640,6 +1667,11 @@ export default function App() {
                             {lead.work_order && <span className="pill mono">{lead.work_order}</span>}
                             <span className={`pill ${statusPillClass(lead.status)}`}>{formatStatusLabel(lead.status)}</span>
                             <span className="pill">{deptName(lead.dept)}</span>
+                            {lead.active_claim && (
+                              <span className={`pill ${lead.active_claim.state === 'in_review' ? 'green' : 'amber'}`}>
+                                <Lock size={10} /> {lead.active_claim.claimed_by_name}
+                              </span>
+                            )}
                             {rounds.length > 1 && <span className="pill blue">{rounds.length} rounds</span>}
                           </div>
                           <h3>{lead.title}</h3>

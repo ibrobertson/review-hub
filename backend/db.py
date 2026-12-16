@@ -263,6 +263,38 @@ CREATE TABLE IF NOT EXISTS login_failures (
     at REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_login_failures ON login_failures(scope, key, at);
+
+-- Team checkouts / renewable work leases (v1.15.0, see claims.py)
+CREATE TABLE IF NOT EXISTS claims (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_slug TEXT NOT NULL REFERENCES projects(slug) ON DELETE CASCADE,
+    target_type TEXT NOT NULL,
+    target_id TEXT NOT NULL,
+    work_order TEXT NOT NULL DEFAULT '',
+    dept TEXT NOT NULL DEFAULT '',
+    claimed_by_user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    claimed_by_key_id INTEGER,
+    claimed_by_name TEXT NOT NULL DEFAULT '',
+    agent_name TEXT NOT NULL DEFAULT '',
+    branch TEXT NOT NULL DEFAULT '',
+    pr_url TEXT NOT NULL DEFAULT '',
+    paths_json TEXT NOT NULL DEFAULT '[]',
+    note TEXT NOT NULL DEFAULT '',
+    state TEXT NOT NULL DEFAULT 'active',
+    claimed_at TEXT NOT NULL,
+    heartbeat_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    closed_at TEXT,
+    closed_by_user_id INTEGER
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_claims_active_target
+    ON claims(project_slug, target_type, target_id)
+    WHERE state IN ('active', 'in_review');
+CREATE UNIQUE INDEX IF NOT EXISTS idx_claims_active_wo
+    ON claims(project_slug, work_order)
+    WHERE work_order != '' AND state IN ('active', 'in_review');
+CREATE INDEX IF NOT EXISTS idx_claims_project_state
+    ON claims(project_slug, state, claimed_at DESC);
 """
 
 
@@ -288,6 +320,13 @@ def init_db() -> None:
         _ensure_column(conn, "media_items", "size_bytes", "INTEGER NOT NULL DEFAULT 0")
         # v1.13.0: subject galleries (several images of one subject open as one full-screen gallery)
         _ensure_column(conn, "media_items", "subject", "TEXT NOT NULL DEFAULT ''")
+        # v1.14.0 / v1.15.0: team collaboration, authorship, branch/PR metadata, server WO counter
+        _ensure_column(conn, "reviews", "created_by_user_id", "INTEGER REFERENCES users(id) ON DELETE SET NULL")
+        _ensure_column(conn, "reviews", "created_by_key_id", "INTEGER")
+        _ensure_column(conn, "reviews", "branch", "TEXT NOT NULL DEFAULT ''")
+        _ensure_column(conn, "reviews", "pr_url", "TEXT NOT NULL DEFAULT ''")
+        _ensure_column(conn, "projects", "next_wo_number", "INTEGER NOT NULL DEFAULT 1")
+        _ensure_column(conn, "claims", "claimed_by_key_id", "INTEGER")
         # Multi-creator & quota columns (v1.3.0)
         _ensure_column(conn, "users", "can_create_projects", "INTEGER NOT NULL DEFAULT 0")
         _ensure_column(conn, "projects", "owner_user_id", "INTEGER REFERENCES users(id) ON DELETE SET NULL")

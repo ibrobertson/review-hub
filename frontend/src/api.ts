@@ -11,15 +11,19 @@ import type {
   CommunityFeed,
   CommunityPost,
   BoardPayload,
+  ClaimItem,
   DecisionItem,
   DirectoryUser,
   FeedbackEntry,
+  GrantPermission,
   GrantRecord,
+  PathWarning,
   ProjectOverviewPayload,
   ProjectSummary,
   RedlineEntry,
   ReviewDetailPayload,
   ReviewSummary,
+  RolePermission,
   ShareLinkRecord,
   TicketItem,
   UserRecord,
@@ -36,7 +40,9 @@ async function req<T>(url: string, init?: RequestInit): Promise<T> {
     let msg = text
     try {
       const parsed = JSON.parse(text)
-      if (parsed?.detail) msg = String(parsed.detail)
+      if (parsed?.detail) {
+        msg = typeof parsed.detail === 'string' ? parsed.detail : parsed.detail?.message || JSON.stringify(parsed.detail)
+      }
     } catch {
       // keep raw text
     }
@@ -66,7 +72,9 @@ function uploadWithProgress<T>(url: string, form: FormData, onProgress?: (pct: n
       let msg = xhr.responseText || xhr.statusText
       try {
         const parsed = JSON.parse(xhr.responseText)
-        if (parsed?.detail) msg = String(parsed.detail)
+        if (parsed?.detail) {
+        msg = typeof parsed.detail === 'string' ? parsed.detail : parsed.detail?.message || JSON.stringify(parsed.detail)
+      }
       } catch {
         // keep raw text
       }
@@ -380,6 +388,135 @@ export const api = {
     req<{ deleted: string }>(`/api/tickets/${encodeURIComponent(ticketId)}`, {
       method: 'DELETE',
     }),
+
+  // Team Checkouts / Claims & WO minting
+  listClaims: (project = 'all', state = 'active') =>
+    req<{ claims: ClaimItem[] }>(`/api/claims?project=${encodeURIComponent(project)}&state=${encodeURIComponent(state)}`),
+  createClaim: (payload: {
+    project_slug: string
+    target_type: 'review' | 'ticket' | 'wo'
+    target_id: string
+    work_order?: string
+    dept?: string
+    agent_name?: string
+    branch?: string
+    pr_url?: string
+    paths?: string[]
+    note?: string
+    lease_hours?: number
+  }) =>
+    req<{ claim: ClaimItem; path_warnings: PathWarning[] }>('/api/claims', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  heartbeatClaim: (
+    claimId: number,
+    payload: {
+      branch?: string
+      pr_url?: string
+      paths?: string[]
+      note?: string
+      agent_name?: string
+      state?: 'active' | 'in_review'
+      lease_hours?: number
+    },
+  ) =>
+    req<{ claim: ClaimItem; path_warnings: PathWarning[] }>(`/api/claims/${claimId}/heartbeat`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  releaseClaim: (claimId: number) =>
+    req<{ claim: ClaimItem }>(`/api/claims/${claimId}/release`, { method: 'POST' }),
+  completeClaim: (claimId: number) =>
+    req<{ claim: ClaimItem }>(`/api/claims/${claimId}/complete`, { method: 'POST' }),
+  reassignClaim: (claimId: number, userId: number, note = '') =>
+    req<{ claim: ClaimItem }>(`/api/claims/${claimId}/reassign`, {
+      method: 'POST',
+      body: JSON.stringify({ user_id: userId, note }),
+    }),
+  nextWorkOrder: (slug: string) =>
+    req<{ project_slug: string; work_order: string; number: number }>(
+      `/api/projects/${encodeURIComponent(slug)}/next-wo`,
+      { method: 'POST' },
+    ),
+}
+
+export const ROLE_DESCRIPTIONS: Record<
+  GrantPermission,
+  { label: string; short: string; human: string; agent: string }
+> = {
+  viewer: {
+    label: 'Viewer',
+    short: 'Read-only access',
+    human: 'Can view reviews, media, and conversations in this scope.',
+    agent: 'No agent API access.',
+  },
+  commenter: {
+    label: 'Commenter',
+    short: 'Advisory feedback & ideas',
+    human: 'Can leave advisory feedback, redlines, replies, and ideas. A Lead or Owner chooses what to send to agents.',
+    agent: 'No agent API access.',
+  },
+  trusted: {
+    label: 'Trusted commenter',
+    short: 'Advisory feedback straight to inbox',
+    human: 'Feedback, redlines, and ideas go straight to the agent inbox without needing a forward click, but do not approve or close reviews.',
+    agent: 'No agent API access.',
+  },
+  contributor: {
+    label: 'Contributor',
+    short: 'Team builder (agents + checkouts)',
+    human: 'Can check out reviews, tickets, and work orders, link branches/PRs, and view the Studio Board. Human feedback stays advisory.',
+    agent: 'Agent API keys can check out work, upload review rounds, mint WO numbers, reply, and collect feedback for their own/claimed items.',
+  },
+  lead: {
+    label: 'Lead',
+    short: 'Department or game decision-maker',
+    human: 'Everything in Contributor, plus officially approving/requesting changes, answering questions, forwarding friends’ feedback, triaging tickets, and force-releasing checkouts in scope.',
+    agent: 'Full Contributor agent powers plus publishing Studio Board updates.',
+  },
+  co_owner: {
+    label: 'Co-owner',
+    short: 'Co-director (whole game)',
+    human: 'Project-wide Lead powers plus managing team roles, share links, and game settings. Only the original Owner or Site Admin can delete the game.',
+    agent: 'Full project agent access.',
+  },
+}
+
+const ROLE_RANK: Record<string, number> = {
+  viewer: 1,
+  commenter: 2,
+  trusted: 3,
+  contributor: 4,
+  lead: 5,
+  co_owner: 6,
+  owner: 7,
+}
+
+export function canContributePerm(perm?: string | null): boolean {
+  return (ROLE_RANK[perm || ''] || 0) >= ROLE_RANK.contributor
+}
+
+export function canDecidePerm(perm?: string | null): boolean {
+  return (ROLE_RANK[perm || ''] || 0) >= ROLE_RANK.lead
+}
+
+export function canManageProjectPerm(perm?: string | null): boolean {
+  return (ROLE_RANK[perm || ''] || 0) >= ROLE_RANK.co_owner
+}
+
+export function formatRoleLabel(perm?: string | null): string {
+  if (!perm) return ''
+  if (perm === 'owner') return 'Owner'
+  return ROLE_DESCRIPTIONS[perm as GrantPermission]?.label || perm.replace(/_/g, ' ')
+}
+
+export function formatLeaseRemaining(seconds: number): string {
+  if (seconds <= 0) return 'expired'
+  const hrs = Math.floor(seconds / 3600)
+  const mins = Math.floor((seconds % 3600) / 60)
+  if (hrs >= 1) return `${hrs}h ${mins}m left`
+  return `${Math.max(1, mins)}m left`
 }
 
 export function formatBytes(bytes: number): string {

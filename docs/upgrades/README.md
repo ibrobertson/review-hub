@@ -27,7 +27,7 @@ Ground rules every item keeps to: self-hosted, no subscriptions, no outside serv
 | Next | [24. Download or delete your own data](#24-download-or-delete-your-own-data) | Security | M |
 | Later | [25. Search for everyone](#25-search-for-everyone) | Reviewing | M |
 | Later | [26. "Seen by" on reviews](#26-seen-by-on-reviews) | Friends | S |
-| Next | [27. Team collaboration & agent checkouts](team-collaboration.md) | Teams & Agents | L |
+| Done (v1.14.0) | [27. Team collaboration & agent checkouts](team-collaboration.md) | Teams & Agents | L |
 | Later | [12. Friend voting and reactions](#12-friend-voting-and-reactions) | Friends | M |
 | Later | [13. Blind A/B comparisons](#13-blind-ab-comparisons) | Reviewing | M |
 | Later | [14. Review checklists from the art bible](#14-review-checklists-from-the-art-bible) | Reviewing | M |

@@ -1,9 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
+  AlertTriangle,
   ArrowLeft,
   ArrowLeftRight,
   Box,
   Check,
+  CheckCircle2,
   ChevronLeft,
   ChevronRight,
   ClipboardCopy,
@@ -11,13 +13,16 @@ import {
   Columns2,
   Download,
   Edit3,
+  ExternalLink,
   FileText,
   Film,
+  GitBranch,
   Grid2X2,
   History,
   Image as ImageIcon,
   Layers,
   Link2,
+  Lock,
   MessageSquare,
   Music,
   Paperclip,
@@ -29,11 +34,21 @@ import {
   Sparkles,
   Ticket,
   Trash2,
+  Unlock,
   Users,
   X,
 } from 'lucide-react'
 import type { AnswerItem, AuthState, MediaItem, RedlineEntry, ReviewDetailPayload, ShareableMedia, CommunitySeed } from '../types'
-import { api, formatRelativeTime, formatStatusLabel, statusPillClass } from '../api'
+import {
+  api,
+  canContributePerm,
+  canDecidePerm,
+  canManageProjectPerm,
+  formatLeaseRemaining,
+  formatRelativeTime,
+  formatStatusLabel,
+  statusPillClass,
+} from '../api'
 import { extractMarkdownHeadings, MarkdownView } from './MarkdownView'
 import { RedlineStudio, type CapturedFrameInput } from './RedlineStudio'
 import { ModelViewerCard } from './ModelViewerCard'
@@ -138,6 +153,12 @@ export function ReviewDetail({
   const [loadError, setLoadError] = useState('')
   const [submitError, setSubmitError] = useState('')
   const [shareOpen, setShareOpen] = useState(false)
+  const [claimFormOpen, setClaimFormOpen] = useState(false)
+  const [claimBranch, setClaimBranch] = useState('')
+  const [claimPrUrl, setClaimPrUrl] = useState('')
+  const [claimPaths, setClaimPaths] = useState('')
+  const [claimNote, setClaimNote] = useState('')
+  const [claimBusy, setClaimBusy] = useState(false)
   const [guestName, setGuestName] = useState(() => {
     try {
       return window.localStorage.getItem('rh-guest-name') || ''
@@ -228,7 +249,7 @@ export function ReviewDetail({
 
         if (!preserveDraft) {
           const officialHistory = res.feedback_history.filter((f) => !f.advisory)
-          const latest = res.my_permission === 'owner' ? officialHistory[0] : undefined
+          const latest = (res.can_decide ?? canDecidePerm(res.my_permission)) ? officialHistory[0] : undefined
           const qs = res.review.questions || []
           const stored = loadStoredDraft(reviewId)
 
@@ -396,7 +417,7 @@ export function ReviewDetail({
   const submit = useCallback(
     async (decision: 'approved' | 'changes_requested' | 'answered', advance = false) => {
       if (!data || submitting) return
-      const isAdvisoryActor = (data.my_permission || 'owner') !== 'owner'
+      const isAdvisoryActor = !(data.can_decide ?? canDecidePerm(data.my_permission || 'owner'))
       if (isAdvisoryActor && auth?.kind === 'share' && !guestName.trim()) {
         setSubmitError('Please enter your name above so the creator knows who left this feedback.')
         return
@@ -422,8 +443,8 @@ export function ReviewDetail({
         setRestoredDraft(false)
         onMutated(
           isAdvisoryActor
-            ? data.my_permission === 'trusted'
-              ? "Feedback sent to the creator and their agents"
+            ? data.my_permission === 'trusted' || data.my_permission === 'contributor'
+              ? 'Feedback sent to the team inbox'
               : 'Advisory feedback shared with creator'
             : decision === 'approved'
               ? 'Approved & saved'
@@ -621,9 +642,80 @@ export function ReviewDetail({
 
   const { review, media, attachments, feedback_history, redlines, tickets, thread_rounds, nav } = data
   const myPerm = data.my_permission || (auth?.is_privileged ? 'owner' : 'viewer')
-  const isOwner = myPerm === 'owner'
-  const canComment = myPerm === 'owner' || myPerm === 'commenter' || myPerm === 'trusted'
+  const isOwner = data.can_decide ?? canDecidePerm(myPerm)
+  const canContribute = data.can_contribute ?? canContributePerm(myPerm)
+  const canManage = canManageProjectPerm(myPerm)
+  const canComment = myPerm !== 'viewer'
   const canReply = data.can_reply ?? canComment
+  const activeClaim = data.active_claim || null
+  const pathWarnings = data.path_warnings || []
+  const isClaimHolder = Boolean(activeClaim && auth?.user?.id && activeClaim.claimed_by_user_id === auth.user.id)
+
+  const handleCheckout = async (e: React.FormEvent) => {
+    e.preventDefault()
+    if (claimBusy) return
+    setClaimBusy(true)
+    try {
+      const paths = claimPaths
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean)
+      const res = await api.createClaim({
+        project_slug: review.project_slug,
+        target_type: 'review',
+        target_id: review.id,
+        work_order: review.work_order || '',
+        dept: review.dept || '',
+        branch: claimBranch.trim(),
+        pr_url: claimPrUrl.trim(),
+        paths,
+        note: claimNote.trim(),
+      })
+      setClaimFormOpen(false)
+      setClaimBranch('')
+      setClaimPrUrl('')
+      setClaimPaths('')
+      setClaimNote('')
+      if (res.path_warnings?.length) {
+        onMutated(`Checked out (warning: ${res.path_warnings.length} path overlap${res.path_warnings.length > 1 ? 's' : ''})`)
+      } else {
+        onMutated('Checked out for 24h')
+      }
+      await load(true)
+    } catch (ex) {
+      setSubmitError(String(ex).replace(/^Error:\s*\d+:\s*/, ''))
+    } finally {
+      setClaimBusy(false)
+    }
+  }
+
+  const handleReleaseClaim = async () => {
+    if (!activeClaim || claimBusy) return
+    setClaimBusy(true)
+    try {
+      await api.releaseClaim(activeClaim.id)
+      onMutated('Checkout released')
+      await load(true)
+    } catch (ex) {
+      setSubmitError(String(ex).replace(/^Error:\s*\d+:\s*/, ''))
+    } finally {
+      setClaimBusy(false)
+    }
+  }
+
+  const handleCompleteClaim = async () => {
+    if (!activeClaim || claimBusy) return
+    setClaimBusy(true)
+    try {
+      await api.completeClaim(activeClaim.id)
+      onMutated('Checkout marked merged/completed')
+      await load(true)
+    } catch (ex) {
+      setSubmitError(String(ex).replace(/^Error:\s*\d+:\s*/, ''))
+    } finally {
+      setClaimBusy(false)
+    }
+  }
   const replyProps = {
     isOwner,
     currentUserId: auth?.user?.id ?? null,
@@ -759,20 +851,38 @@ export function ReviewDetail({
                 <option value="superseded">Superseded</option>
               </select>
             ) : (
-              <span className={`pill ${myPerm === 'trusted' ? 'green' : myPerm === 'commenter' ? 'amber' : 'blue'}`}>
-                {myPerm === 'trusted'
-                  ? 'Shared · Trusted Commenter (goes straight to agents)'
-                  : myPerm === 'commenter'
-                    ? 'Shared · Advisory Commenter'
-                    : 'Shared · Read-Only Viewer'}
+              <span className={`pill ${myPerm === 'contributor' ? 'blue' : myPerm === 'trusted' ? 'green' : myPerm === 'commenter' ? 'amber' : 'blue'}`}>
+                {myPerm === 'contributor'
+                  ? 'Team · Contributor (can check out & upload rounds)'
+                  : myPerm === 'trusted'
+                    ? 'Shared · Trusted Commenter (goes straight to agents)'
+                    : myPerm === 'commenter'
+                      ? 'Shared · Advisory Commenter'
+                      : 'Shared · Read-Only Viewer'}
               </span>
             )}
             {review.agent && <span className="pill">{review.agent}</span>}
             {review.round_label && <span className="pill blue">{review.round_label}</span>}
+            {review.branch && (
+              <span className="pill mono" title="Git branch for this review">
+                <GitBranch size={11} /> {review.branch}
+              </span>
+            )}
+            {review.pr_url && (
+              <a
+                className="btn sm"
+                href={review.pr_url}
+                target="_blank"
+                rel="noreferrer"
+                title="Open linked Pull Request"
+              >
+                <ExternalLink size={11} /> Open PR
+              </a>
+            )}
             <span className="muted mono" style={{ fontSize: 11 }} title={review.created_at}>
               {formatRelativeTime(review.created_at)} · {review.created_at.replace('T', ' ').slice(0, 16)}
             </span>
-            {isOwner && (
+            {canManage && (
               <button className="btn sm" onClick={() => setShareOpen(true)} title="Share this review or thread with friends">
                 <Share2 size={12} /> Share
               </button>
@@ -800,6 +910,158 @@ export function ReviewDetail({
             )}
             {copiedMsg && <span className="pill green">{copiedMsg}</span>}
           </div>
+
+          {/* Team Checkout / Claim Strip */}
+          {(activeClaim || canContribute) && (
+            <div style={{ marginTop: 10, display: 'flex', flexDirection: 'column', gap: 6 }}>
+              {activeClaim ? (
+                <div
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: 8,
+                    flexWrap: 'wrap',
+                    padding: '7px 10px',
+                    borderRadius: 6,
+                    background: '#191c22',
+                    border: '1px solid var(--line)',
+                    fontSize: 12,
+                  }}
+                >
+                  <Lock size={13} color={review.status === 'approved' ? 'var(--green)' : 'var(--amber)'} />
+                  <span>
+                    <strong>
+                      {review.status === 'approved'
+                        ? 'Ready to merge'
+                        : activeClaim.state === 'in_review'
+                          ? 'In review'
+                          : 'Checked out'}
+                    </strong>{' '}
+                    by <strong>{activeClaim.claimed_by_name}</strong>
+                    {activeClaim.agent_name && <span className="muted"> ({activeClaim.agent_name})</span>}
+                  </span>
+                  {activeClaim.branch && (
+                    <span className="pill mono">
+                      <GitBranch size={10} /> {activeClaim.branch}
+                    </span>
+                  )}
+                  {activeClaim.pr_url && (
+                    <a className="btn sm" href={activeClaim.pr_url} target="_blank" rel="noreferrer">
+                      <ExternalLink size={11} /> PR
+                    </a>
+                  )}
+                  {activeClaim.state === 'active' && (
+                    <span className="muted mono" style={{ fontSize: 11 }}>
+                      {formatLeaseRemaining(activeClaim.remaining_seconds)}
+                    </span>
+                  )}
+                  {activeClaim.paths.length > 0 && (
+                    <span className="muted mono" style={{ fontSize: 11 }} title="Declared paths">
+                      paths: {activeClaim.paths.join(', ')}
+                    </span>
+                  )}
+                  {(isClaimHolder || isOwner) && (
+                    <div style={{ marginLeft: 'auto', display: 'flex', gap: 6 }}>
+                      {(review.status === 'approved' || activeClaim.state === 'in_review') && (
+                        <button
+                          className="btn green sm"
+                          disabled={claimBusy}
+                          onClick={handleCompleteClaim}
+                          title="Mark branch merged and close checkout"
+                        >
+                          <CheckCircle2 size={12} /> Mark Merged
+                        </button>
+                      )}
+                      <button
+                        className="btn ghost sm"
+                        disabled={claimBusy}
+                        onClick={handleReleaseClaim}
+                        title="Release checkout back to the team pool"
+                      >
+                        <Unlock size={12} /> Release
+                      </button>
+                    </div>
+                  )}
+                </div>
+              ) : (
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                  <button
+                    className="btn sm"
+                    onClick={() => {
+                      setClaimBranch(review.branch || (review.work_order ? review.work_order.toLowerCase() : ''))
+                      setClaimPrUrl(review.pr_url || '')
+                      setClaimFormOpen((v) => !v)
+                    }}
+                  >
+                    <Lock size={12} /> {claimFormOpen ? 'Cancel Check Out' : 'Check Out'}
+                  </button>
+                  <span className="muted" style={{ fontSize: 11.5 }}>
+                    Check out to lock this review/WO for your agent (24h lease) so teammates don&apos;t duplicate work.
+                  </span>
+                </div>
+              )}
+
+              {pathWarnings.length > 0 && (
+                <div
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: 8,
+                    padding: '6px 10px',
+                    borderRadius: 6,
+                    background: '#2b2416',
+                    border: '1px solid #5f4b23',
+                    color: '#f0cf7b',
+                    fontSize: 11.5,
+                  }}
+                >
+                  <AlertTriangle size={13} />
+                  <span>
+                    Path overlap warning:{' '}
+                    {pathWarnings
+                      .map((w) => `${w.claimed_by_name} (${w.work_order || w.target_id}: ${w.overlapping_paths.join(', ')})`)
+                      .join(' · ')}
+                  </span>
+                </div>
+              )}
+
+              {claimFormOpen && !activeClaim && (
+                <form
+                  onSubmit={handleCheckout}
+                  className="share-box"
+                  style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}
+                >
+                  <input
+                    placeholder="Branch (e.g. wo-130)"
+                    value={claimBranch}
+                    onChange={(e) => setClaimBranch(e.target.value)}
+                    style={{ padding: '6px 8px', width: 140 }}
+                  />
+                  <input
+                    placeholder="PR URL (optional)"
+                    value={claimPrUrl}
+                    onChange={(e) => setClaimPrUrl(e.target.value)}
+                    style={{ padding: '6px 8px', minWidth: 180, flex: 1 }}
+                  />
+                  <input
+                    placeholder="Paths (comma-separated, e.g. scenes/river.tscn)"
+                    value={claimPaths}
+                    onChange={(e) => setClaimPaths(e.target.value)}
+                    style={{ padding: '6px 8px', minWidth: 200, flex: 1 }}
+                  />
+                  <input
+                    placeholder="Note (optional)"
+                    value={claimNote}
+                    onChange={(e) => setClaimNote(e.target.value)}
+                    style={{ padding: '6px 8px', width: 160 }}
+                  />
+                  <button type="submit" className="btn primary sm" disabled={claimBusy}>
+                    <Lock size={12} /> Confirm Check Out
+                  </button>
+                </form>
+              )}
+            </div>
+          )}
         </div>
 
         <div className="detail-nav">
@@ -2050,7 +2312,7 @@ export function ReviewDetail({
       )}
 
       {/* Share Modal (Owner only) */}
-      {isOwner && (
+      {canManage && (
         <ShareModal
           open={shareOpen}
           projectSlug={review.project_slug}
