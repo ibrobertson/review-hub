@@ -2,6 +2,7 @@ import { Fragment, useState } from 'react'
 import { Bot, MessageCircle, Send, Trash2 } from 'lucide-react'
 import { api, formatRelativeTime } from '../api'
 import type { ReplyItem, ReplyTargetType } from '../types'
+import { errorMessage } from '../utils'
 
 interface Props {
   targetType: ReplyTargetType
@@ -35,7 +36,7 @@ function ReplyBody({ text, mentions }: { text: string; mentions: string[] }) {
     parts.push(text.slice(last, at))
     parts.push(
       <span key={at} className="mention">
-        @{name}
+        {text.slice(at, at + 1 + name.length)}
       </span>,
     )
     last = at + 1 + name.length
@@ -91,7 +92,35 @@ export function ReplyThread({
       setText('')
       onChanged('Reply posted')
     } catch (ex) {
-      setErr(ex instanceof Error ? ex.message.replace(/^\d{3}: /, '') : 'Could not post the reply.')
+      setErr(errorMessage(ex, 'Could not post the reply.'))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const handleForward = async (r: ReplyItem) => {
+    if (busy) return
+    setBusy(true)
+    setErr('')
+    try {
+      await api.forwardReply(r.id)
+      onChanged(`Sent ${r.author_name}'s reply to agent inbox`)
+    } catch (ex) {
+      setErr(errorMessage(ex, 'Could not forward the reply.'))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const handleDelete = async (r: ReplyItem) => {
+    if (busy || !window.confirm('Delete this reply?')) return
+    setBusy(true)
+    setErr('')
+    try {
+      await api.deleteReply(r.id)
+      onChanged('Reply deleted')
+    } catch (ex) {
+      setErr(errorMessage(ex, 'Could not delete the reply.'))
     } finally {
       setBusy(false)
     }
@@ -123,10 +152,8 @@ export function ReplyThread({
                     type="button"
                     className="btn ghost sm"
                     title="Send this reply to your AI agents"
-                    onClick={async () => {
-                      await api.forwardReply(r.id)
-                      onChanged(`Sent ${r.author_name}'s reply to agent inbox`)
-                    }}
+                    disabled={busy}
+                    onClick={() => handleForward(r)}
                   >
                     <Send size={11} />
                   </button>
@@ -136,11 +163,8 @@ export function ReplyThread({
                     type="button"
                     className="btn ghost sm"
                     title="Delete reply"
-                    onClick={async () => {
-                      if (!window.confirm('Delete this reply?')) return
-                      await api.deleteReply(r.id)
-                      onChanged('Reply deleted')
-                    }}
+                    disabled={busy}
+                    onClick={() => handleDelete(r)}
                   >
                     <Trash2 size={11} />
                   </button>
@@ -185,9 +209,16 @@ export function ReplyThread({
           </div>
         </div>
       ) : (
-        <button type="button" className="btn ghost sm" onClick={() => setOpen(false)}>
-          Hide
-        </button>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+          {err && (
+            <span role="alert" style={{ color: 'var(--red)', fontSize: 11.5 }}>
+              {err}
+            </span>
+          )}
+          <button type="button" className="btn ghost sm" onClick={() => setOpen(false)}>
+            Hide
+          </button>
+        </div>
       )}
     </div>
   )

@@ -1,7 +1,8 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { ArrowRight, CheckCircle2, ExternalLink, GitBranch, Lock, Plus, Unlock } from 'lucide-react'
 import type { BoardPayload, DeptBoardData } from '../types'
 import { api, formatLeaseRemaining, formatRelativeTime, normReviewId, statusPillClass } from '../api'
+import { errorMessage, safeHttpUrl, sanitizeHtml } from '../utils'
 
 interface BoardViewProps {
   projectSlug: string
@@ -14,24 +15,42 @@ interface BoardViewProps {
 export function BoardView({ projectSlug, refreshKey = 0, onOpenDept, onOpenReview, onNewTicket }: BoardViewProps) {
   const [data, setData] = useState<BoardPayload | null>(null)
   const [loading, setLoading] = useState(true)
+  const [loadErr, setLoadErr] = useState('')
   const [woStatusFilter, setWoStatusFilter] = useState('all')
   const [woDeptFilter, setWoDeptFilter] = useState('')
   const [expandAllBacklogs, setExpandAllBacklogs] = useState(false)
   const [claimErr, setClaimErr] = useState('')
   const [busyClaimKey, setBusyClaimKey] = useState('')
+  const reqSeqRef = useRef(0)
 
   const reload = useCallback(() => {
+    const seq = ++reqSeqRef.current
+    setLoadErr('')
     api
       .getBoard(projectSlug)
-      .then(setData)
-      .catch(() => setData(null))
-      .finally(() => setLoading(false))
+      .then((res) => {
+        if (seq !== reqSeqRef.current) return
+        setData(res)
+      })
+      .catch((ex) => {
+        if (seq !== reqSeqRef.current) return
+        setData(null)
+        setLoadErr(errorMessage(ex, 'Failed to load studio board.'))
+      })
+      .finally(() => {
+        if (seq === reqSeqRef.current) setLoading(false)
+      })
   }, [projectSlug])
 
   useEffect(() => {
-    if (!data) setLoading(true)
+    setData(null)
+    setLoading(true)
     reload()
-  }, [projectSlug, refreshKey, reload]) // eslint-disable-line react-hooks/exhaustive-deps
+  }, [projectSlug, reload])
+
+  useEffect(() => {
+    if (refreshKey > 0) reload()
+  }, [refreshKey, reload])
 
   const depts = data?.board?.depts
   const deptEntries = useMemo(
@@ -88,7 +107,7 @@ export function BoardView({ projectSlug, refreshKey = 0, onOpenDept, onOpenRevie
       })
       reload()
     } catch (ex) {
-      setClaimErr(String(ex).replace(/^Error:\s*\d+:\s*/, ''))
+      setClaimErr(errorMessage(ex))
     } finally {
       setBusyClaimKey('')
     }
@@ -101,7 +120,7 @@ export function BoardView({ projectSlug, refreshKey = 0, onOpenDept, onOpenRevie
       await api.releaseClaim(claimId)
       reload()
     } catch (ex) {
-      setClaimErr(String(ex).replace(/^Error:\s*\d+:\s*/, ''))
+      setClaimErr(errorMessage(ex))
     } finally {
       setBusyClaimKey('')
     }
@@ -114,7 +133,7 @@ export function BoardView({ projectSlug, refreshKey = 0, onOpenDept, onOpenRevie
       await api.completeClaim(claimId)
       reload()
     } catch (ex) {
-      setClaimErr(String(ex).replace(/^Error:\s*\d+:\s*/, ''))
+      setClaimErr(errorMessage(ex))
     } finally {
       setBusyClaimKey('')
     }
@@ -123,6 +142,14 @@ export function BoardView({ projectSlug, refreshKey = 0, onOpenDept, onOpenRevie
   if (loading && !data) {
     return <p className="muted">Loading studio board…</p>
   }
+  if (loadErr) {
+    return (
+      <div className="panel" style={{ padding: 24 }}>
+        <div className="community-error" style={{ marginBottom: 12 }}>{loadErr}</div>
+        <button type="button" className="btn" onClick={reload}>Retry</button>
+      </div>
+    )
+  }
   if (!data || !data.board || !data.board.depts) {
     return (
       <>
@@ -130,20 +157,23 @@ export function BoardView({ projectSlug, refreshKey = 0, onOpenDept, onOpenRevie
           <div className="panel" style={{ padding: 16, marginBottom: 18 }}>
             <div className="eyebrow" style={{ marginBottom: 8 }}>Active Checkouts ({activeClaims.length})</div>
             <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-              {activeClaims.map((c) => (
+              {activeClaims.map((c) => {
+                const prHref = safeHttpUrl(c.pr_url)
+                return (
                 <div key={c.id} style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap', fontSize: 12 }}>
                   <Lock size={12} color="var(--amber)" />
                   <strong className="mono">{c.work_order || `${c.target_type}:${c.target_id}`}</strong>
                   <span>by <strong>{c.claimed_by_name}</strong></span>
                   {c.branch && <span className="pill mono"><GitBranch size={10} /> {c.branch}</span>}
-                  {c.pr_url && (
-                    <a className="btn sm" href={c.pr_url} target="_blank" rel="noreferrer">
+                  {prHref && (
+                    <a className="btn sm" href={prHref} target="_blank" rel="noopener noreferrer">
                       <ExternalLink size={10} /> PR
                     </a>
                   )}
                   <span className="muted mono" style={{ fontSize: 11 }}>{c.state === 'in_review' ? 'in review' : formatLeaseRemaining(c.remaining_seconds)}</span>
                 </div>
-              ))}
+                )
+              })}
             </div>
           </div>
         )}
@@ -163,14 +193,13 @@ export function BoardView({ projectSlug, refreshKey = 0, onOpenDept, onOpenRevie
   const ms = data.board.milestone || 'M1'
   const allMilestones = Array.from(
     new Set(deptEntries.flatMap(([, d]) => Object.keys(d.by_milestone || {}))),
-  ).sort()
+  ).sort((a, b) => a.localeCompare(b, undefined, { numeric: true, sensitivity: 'base' }))
 
   const totals = deptEntries.reduce(
     (acc, [, d]) => {
       acc.open += d.open || 0
       acc.cur_open += d.cur_open || 0
       acc.in_progress += d.in_progress || 0
-      acc.waiting += d.waiting || 0
       acc.done += d.done || 0
       acc.total += d.total || 0
       return acc
@@ -256,8 +285,8 @@ export function BoardView({ projectSlug, refreshKey = 0, onOpenDept, onOpenRevie
                     <td>
                       <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
                         {c.branch ? <span className="pill mono"><GitBranch size={10} /> {c.branch}</span> : <span className="muted">—</span>}
-                        {c.pr_url && (
-                          <a className="btn sm" href={c.pr_url} target="_blank" rel="noreferrer">
+                        {safeHttpUrl(c.pr_url) && (
+                          <a className="btn sm" href={safeHttpUrl(c.pr_url)} target="_blank" rel="noopener noreferrer">
                             <ExternalLink size={10} /> PR
                           </a>
                         )}
@@ -271,22 +300,24 @@ export function BoardView({ projectSlug, refreshKey = 0, onOpenDept, onOpenRevie
                     </td>
                     <td style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
                       {c.target_type === 'review' && (
-                        <button className="btn ghost sm" style={{ marginRight: 4 }} onClick={() => onOpenReview(c.target_id)}>
+                        <button type="button" className="btn ghost sm" style={{ marginRight: 4 }} onClick={() => onOpenReview(c.target_id)}>
                           Open
                         </button>
                       )}
                       <button
+                        type="button"
                         className="btn ghost sm"
                         style={{ marginRight: 4 }}
-                        disabled={busyClaimKey === `done:${c.id}`}
+                        disabled={Boolean(busyClaimKey)}
                         onClick={() => completeClaim(c.id)}
                         title="Mark merged/completed"
                       >
                         <CheckCircle2 size={12} />
                       </button>
                       <button
+                        type="button"
                         className="btn ghost sm"
-                        disabled={busyClaimKey === `rel:${c.id}`}
+                        disabled={Boolean(busyClaimKey)}
                         onClick={() => releaseClaim(c.id)}
                         title="Release checkout"
                       >
@@ -471,7 +502,7 @@ export function BoardView({ projectSlug, refreshKey = 0, onOpenDept, onOpenRevie
                   {d.open} open / {d.total} total
                 </span>
               </summary>
-              <div className="md-body" style={{ marginTop: 8, overflowX: 'auto' }} dangerouslySetInnerHTML={{ __html: d.backlog_html }} />
+              <div className="md-body" style={{ marginTop: 8, overflowX: 'auto' }} dangerouslySetInnerHTML={{ __html: sanitizeHtml(d.backlog_html) }} />
             </details>
           ) : null,
         )}
@@ -547,10 +578,9 @@ export function BoardView({ projectSlug, refreshKey = 0, onOpenDept, onOpenRevie
         <>
           <div className="section-head">
             <h2>The Plan (ROADMAP.md)</h2>
-            <ExternalLink size={13} className="muted" />
           </div>
           <div className="panel" style={{ padding: '16px 20px' }}>
-            <div className="md-body" dangerouslySetInnerHTML={{ __html: data.roadmap_html }} />
+            <div className="md-body" dangerouslySetInnerHTML={{ __html: sanitizeHtml(data.roadmap_html) }} />
           </div>
         </>
       )}

@@ -41,6 +41,7 @@ import {
 import type { AnswerItem, AuthState, MediaItem, RedlineEntry, ReviewDetailPayload, ShareableMedia, CommunitySeed } from '../types'
 import {
   api,
+  canCommentPerm,
   canContributePerm,
   canDecidePerm,
   canManageProjectPerm,
@@ -49,6 +50,7 @@ import {
   formatStatusLabel,
   statusPillClass,
 } from '../api'
+import { copyTextToClipboard, errorMessage, safeHttpUrl } from '../utils'
 import { extractMarkdownHeadings, MarkdownView } from './MarkdownView'
 import { RedlineStudio, type CapturedFrameInput } from './RedlineStudio'
 import { ModelViewerCard } from './ModelViewerCard'
@@ -132,6 +134,29 @@ function pairAudioGraphs(audio: MediaItem[], images: MediaItem[]): Map<number, M
   return out
 }
 
+function ShareChip({
+  show,
+  onClick,
+}: {
+  show: boolean
+  onClick: () => void
+}) {
+  if (!show) return null
+  return (
+    <button
+      type="button"
+      className="share-chip"
+      title="Share to the Community Hub"
+      onClick={(e) => {
+        e.stopPropagation()
+        onClick()
+      }}
+    >
+      <Users size={10} /> Share
+    </button>
+  )
+}
+
 export function ReviewDetail({
   reviewId,
   projectName,
@@ -206,6 +231,9 @@ export function ReviewDetail({
   const [activeQIdx, setActiveQIdx] = useState(0)
   const [submitting, setSubmitting] = useState(false)
   const [copiedMsg, setCopiedMsg] = useState('')
+  const [redlineRev, setRedlineRev] = useState(0)
+  const loadSeqRef = useRef(0)
+  const loadAbortRef = useRef<AbortController | null>(null)
 
   const flashCopied = (msg: string) => {
     setCopiedMsg(msg)
@@ -241,13 +269,21 @@ export function ReviewDetail({
 
   const load = useCallback(
     async (preserveDraft = false) => {
+      const seq = ++loadSeqRef.current
+      loadAbortRef.current?.abort()
+      const ctrl = new AbortController()
+      loadAbortRef.current = ctrl
       if (!preserveDraft) setLoading(true)
       setLoadError('')
       try {
-        const res = await api.getReview(reviewId)
+        const res = await api.getReview(reviewId, ctrl.signal)
+        if (seq !== loadSeqRef.current) return
         setData(res)
+        setRedlineRev((v) => v + 1)
 
         if (!preserveDraft) {
+          setRoundCache({})
+          setAttTexts({})
           const officialHistory = res.feedback_history.filter((f) => !f.advisory)
           const latest = (res.can_decide ?? canDecidePerm(res.my_permission)) ? officialHistory[0] : undefined
           const qs = res.review.questions || []
@@ -325,9 +361,10 @@ export function ReviewDetail({
           }
         }
       } catch (ex) {
-        setLoadError(String(ex))
+        if (ctrl.signal.aborted || seq !== loadSeqRef.current) return
+        setLoadError(errorMessage(ex, 'Could not load review.'))
       } finally {
-        setLoading(false)
+        if (seq === loadSeqRef.current) setLoading(false)
       }
     },
     [reviewId, loadAttachmentText],
@@ -335,6 +372,9 @@ export function ReviewDetail({
 
   useEffect(() => {
     load(false)
+    return () => {
+      loadAbortRef.current?.abort()
+    }
   }, [reviewId]) // eslint-disable-line react-hooks/exhaustive-deps
 
   // Silent refresh on external SSE events without clobbering active draft edits
@@ -342,9 +382,9 @@ export function ReviewDetail({
     if (refreshKey > 0) load(true)
   }, [refreshKey]) // eslint-disable-line react-hooks/exhaustive-deps
 
-  // Persist dirty drafts to localStorage
+  // Persist dirty drafts to localStorage (only when data matches current reviewId)
   useEffect(() => {
-    if (!data || !hasUnsavedDraft) return
+    if (!data || data.review.id !== reviewId || !hasUnsavedDraft) return
     saveStoredDraft(reviewId, { drafts, generalComment, savedAt: Date.now() })
   }, [reviewId, data, drafts, generalComment, hasUnsavedDraft])
 
@@ -356,7 +396,7 @@ export function ReviewDetail({
     })
     obs.observe(wipeRef.current)
     return () => obs.disconnect()
-  }, [mode, data, leftSourceRoundId])
+  }, [mode, data, leftSourceRoundId, roundCache])
 
   // Load sibling round when user selects it for cross-round compare or opens Previous Round drawer
   const prevRound = useMemo(() => {
@@ -488,15 +528,30 @@ export function ReviewDetail({
 
   // Multi-question keyboard shortcuts (works in both Triage and normal mode!)
   useEffect(() => {
-    if (!data || studioState !== null) return
+    if (!data || studioState !== null || shareOpen) return
+    const perm = data.my_permission || (auth?.is_privileged ? 'owner' : 'viewer')
+    const canDec = data.can_decide ?? canDecidePerm(perm)
+    const canComm = canCommentPerm(perm)
     const onKey = (e: KeyboardEvent) => {
-      const t = e.target as HTMLElement
-      if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
-        e.preventDefault()
-        submit(data.review.questions.length ? 'answered' : 'approved', triage)
+      if (previewRedline) {
+        if (e.key === 'Escape') {
+          e.preventDefault()
+          setPreviewRedline(null)
+        }
         return
       }
-      if (['INPUT', 'TEXTAREA', 'SELECT'].includes(t.tagName)) return
+      if (document.querySelector('.modal-backdrop')) return
+      const t = e.target as HTMLElement | null
+      const tag = t?.tagName || ''
+      if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+        if (canComm && (editing || !canDec)) {
+          e.preventDefault()
+          submit(data.review.questions.length ? 'answered' : 'approved', triage)
+        }
+        return
+      }
+      if (['INPUT', 'TEXTAREA', 'SELECT'].includes(tag)) return
+      if (e.metaKey || e.ctrlKey || e.altKey) return
       const qCount = data.review.questions.length
       if (qCount > 0 && e.key.toLowerCase() === 'j') {
         e.preventDefault()
@@ -504,7 +559,7 @@ export function ReviewDetail({
       } else if (qCount > 0 && e.key.toLowerCase() === 'k') {
         e.preventDefault()
         setActiveQIdx((i) => Math.max(0, i - 1))
-      } else if (/^[1-5]$/.test(e.key) && qCount > 0) {
+      } else if (canComm && /^[1-5]$/.test(e.key) && qCount > 0) {
         const q = data.review.questions[activeQIdx]
         const opt = q?.options[Number(e.key) - 1]
         if (opt) {
@@ -512,7 +567,7 @@ export function ReviewDetail({
           setHasUnsavedDraft(true)
           setDrafts((prev) => prev.map((d, i) => (i === activeQIdx ? { ...d, choice: opt, powWow: false } : d)))
         }
-      } else if (e.key.toLowerCase() === 'p' && qCount > 0) {
+      } else if (canDec && e.key.toLowerCase() === 'p' && qCount > 0) {
         setEditing(true)
         setHasUnsavedDraft(true)
         setDrafts((prev) => prev.map((d, i) => (i === activeQIdx ? { ...d, powWow: !d.powWow } : d)))
@@ -527,7 +582,7 @@ export function ReviewDetail({
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [data, studioState, triage, submit, onOpenReview, onTriageSkip, activeQIdx, confirmLeaveIfDirty])
+  }, [data, auth, studioState, shareOpen, previewRedline, editing, triage, submit, onOpenReview, onTriageSkip, activeQIdx, confirmLeaveIfDirty])
 
   const toggleAttachment = async (att: MediaItem) => {
     if (openAttId === att.id) {
@@ -542,16 +597,26 @@ export function ReviewDetail({
 
   const handleDeleteRedline = async (rlId: number) => {
     if (!data || !window.confirm('Delete this redline?')) return
-    await api.deleteRedline(data.review.id, rlId)
-    onMutated('Redline deleted')
-    await load(true)
+    setSubmitError('')
+    try {
+      await api.deleteRedline(data.review.id, rlId)
+      onMutated('Redline deleted')
+      await load(true)
+    } catch (ex) {
+      setSubmitError(errorMessage(ex, 'Could not delete redline.'))
+    }
   }
 
   const handleStatusChange = async (newStatus: string) => {
     if (!data || newStatus === data.review.status) return
-    await api.updateReview(data.review.id, { status: newStatus })
-    onMutated(`Status changed to ${formatStatusLabel(newStatus)}`)
-    await load(true)
+    setSubmitError('')
+    try {
+      await api.updateReview(data.review.id, { status: newStatus })
+      onMutated(`Status changed to ${formatStatusLabel(newStatus)}`)
+      await load(true)
+    } catch (ex) {
+      setSubmitError(errorMessage(ex, 'Could not update review status.'))
+    }
   }
 
   const quoteSelectionToComment = () => {
@@ -571,34 +636,27 @@ export function ReviewDetail({
   }
 
   const copyReviewLink = async () => {
-    try {
-      await navigator.clipboard.writeText(window.location.href)
-      flashCopied('Link copied')
-    } catch {
-      flashCopied('Copy failed')
-    }
+    const ok = await copyTextToClipboard(window.location.href)
+    flashCopied(ok ? 'Link copied' : 'Copy failed')
   }
 
   const copyPowWowPrompt = async () => {
     if (!data) return
-    const latest = data.feedback_history[0]
+    const latest = data.feedback_history.filter((f) => !f.advisory)[0]
     const pwQs = latest?.answers.filter((a) => a.pow_wow).map((a) => `- ${a.question}${a.comment ? ` (${a.comment})` : ''}`) || []
     const text = [
       `Pow wow on review ${data.review.id} (${data.review.title}):`,
       ...(pwQs.length ? pwQs : ['(Flagged for discussion)']),
     ].join('\n')
-    try {
-      await navigator.clipboard.writeText(text)
-      flashCopied('Pow Wow prompt copied')
-    } catch {
-      flashCopied('Copy failed')
-    }
+    const ok = await copyTextToClipboard(text)
+    flashCopied(ok ? 'Pow Wow prompt copied' : 'Copy failed')
   }
 
   const updateWipeFromPointer = (clientX: number) => {
     const el = wipeRef.current
     if (!el) return
     const rect = el.getBoundingClientRect()
+    if (rect.width <= 0) return
     const pct = Math.max(2, Math.min(98, ((clientX - rect.left) / rect.width) * 100))
     setWipePos(Math.round(pct))
   }
@@ -617,7 +675,7 @@ export function ReviewDetail({
     [activeDocAtt, activeDocLoaded],
   )
 
-  if (loading && !data) {
+  if ((loading && !data) || (data && data.review.id !== reviewId && loading)) {
     return (
       <div className="content detail-content">
         <p className="muted">Loading review…</p>
@@ -773,29 +831,16 @@ export function ReviewDetail({
     if (!onShareToCommunity) return
     onShareToCommunity(communitySeedFor(data, projectName, selected, caption))
   }
-
-  const ShareChip = ({ k, caption = '' }: { k: string; caption?: string }) =>
-    canShare && shareKeys.has(k) ? (
-      <span
-        role="button"
-        tabIndex={0}
-        className="share-chip"
-        title="Share to the Community Hub"
-        onClick={(e) => {
-          e.stopPropagation()
-          shareToCommunity([k], caption)
-        }}
-        onKeyDown={(e) => {
-          if (e.key === 'Enter' || e.key === ' ') {
-            e.preventDefault()
-            e.stopPropagation()
-            shareToCommunity([k], caption)
-          }
-        }}
-      >
-        <Users size={10} /> Share
-      </span>
-    ) : null
+  const canEditRedline = (rl: RedlineEntry) =>
+    rl.review_id === review.id &&
+    !rl.collected_at &&
+    rl.kind !== 'audio_comments' &&
+    (isOwner || (auth?.kind === 'friend' && rl.author_user_id === auth.user?.id && rl.advisory))
+  const canDeleteRedline = (rl: RedlineEntry) =>
+    rl.review_id === review.id &&
+    (isOwner || (auth?.kind === 'friend' && rl.author_user_id === auth.user?.id && rl.advisory))
+  const safeReviewPrUrl = safeHttpUrl(review.pr_url)
+  const safeClaimPrUrl = safeHttpUrl(activeClaim?.pr_url)
   const nonDocMedia = media.filter((m) => m.kind !== 'markdown' && m.kind !== 'code')
   const isDocReviewMode = nonDocMedia.length === 0 && docAttachments.length > 0
   const latestFb = officialFeedback[0]
@@ -868,12 +913,12 @@ export function ReviewDetail({
                 <GitBranch size={11} /> {review.branch}
               </span>
             )}
-            {review.pr_url && (
+            {safeReviewPrUrl && (
               <a
                 className="btn sm"
-                href={review.pr_url}
+                href={safeReviewPrUrl}
                 target="_blank"
-                rel="noreferrer"
+                rel="noopener noreferrer"
                 title="Open linked Pull Request"
               >
                 <ExternalLink size={11} /> Open PR
@@ -945,8 +990,8 @@ export function ReviewDetail({
                       <GitBranch size={10} /> {activeClaim.branch}
                     </span>
                   )}
-                  {activeClaim.pr_url && (
-                    <a className="btn sm" href={activeClaim.pr_url} target="_blank" rel="noreferrer">
+                  {safeClaimPrUrl && (
+                    <a className="btn sm" href={safeClaimPrUrl} target="_blank" rel="noopener noreferrer">
                       <ExternalLink size={11} /> PR
                     </a>
                   )}
@@ -1216,7 +1261,10 @@ export function ReviewDetail({
               <div className="panel-heading">
                 <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                   <FileText size={15} color="var(--blue)" />
-                  <ShareChip k={`media:${activeDocAtt.id}`} caption={activeDocAtt.caption} />
+                  <ShareChip
+                    show={canShare && shareKeys.has(`media:${activeDocAtt.id}`)}
+                    onClick={() => shareToCommunity([`media:${activeDocAtt.id}`], activeDocAtt.caption)}
+                  />
                   {docAttachments.length === 1 ? (
                     <span>{activeDocAtt.filename}</span>
                   ) : (
@@ -1414,6 +1462,7 @@ export function ReviewDetail({
                           if (wiping) updateWipeFromPointer(e.clientX)
                         }}
                         onPointerUp={() => setWiping(false)}
+                        onPointerCancel={() => setWiping(false)}
                         title="Drag anywhere across the image to compare"
                       >
                         <img src={rightImg.url} alt="Right comparison" draggable={false} />
@@ -1484,11 +1533,16 @@ export function ReviewDetail({
                     <div style={{ padding: 13, display: 'flex', flexDirection: 'column', gap: 10 }}>
                       {audioMedia.map((a) => (
                         <div className="share-float" key={a.id}>
-                          <ShareChip k={`media:${a.id}`} caption={a.caption} />
+                          <ShareChip
+                            show={canShare && shareKeys.has(`media:${a.id}`)}
+                            onClick={() => shareToCommunity([`media:${a.id}`], a.caption)}
+                          />
                           <AudioPlayerCard
                             reviewId={review.id}
                             media={a}
                             graph={audioGraphs.get(a.id)}
+                            canComment={canComment}
+                            authorName={auth?.kind === 'share' ? guestName.trim() : undefined}
                             onSaved={(msg) => {
                               onMutated(msg)
                               load(true)
@@ -1565,31 +1619,36 @@ export function ReviewDetail({
                         const { m, idx: idxInVisual } = entry
                         const rlCount = redlineCountFor(m.id)
                         return (
-
-                          <button
-                            key={m.id}
-                            className="media-card"
-                            onClick={() => setStudioState({ index: idxInVisual })}
-                            title="Click to inspect, zoom, or annotate"
-                          >
-                            {m.kind === 'video' ? (
-                              <video src={m.url} loop muted autoPlay playsInline preload="metadata" />
-                            ) : (
-                              <img src={m.url} alt={m.caption || m.filename} loading="lazy" />
-                            )}
-                            <div className="media-caption">
-                              <span>{m.caption || m.filename}</span>
-                              <span style={{ display: 'flex', gap: 5, flex: 'none' }}>
-                                <ShareChip k={`media:${m.id}`} caption={m.caption} />
-                                {m.kind === 'video' && (
-                                  <span className="pill blue"><Film size={10} /> Clip</span>
-                                )}
-                                {rlCount > 0 && (
-                                  <span className="pill red">{rlCount} redline{rlCount > 1 ? 's' : ''}</span>
-                                )}
-                              </span>
-                            </div>
-                          </button>
+                          <div key={m.id} className="share-float">
+                            <ShareChip
+                              show={canShare && shareKeys.has(`media:${m.id}`)}
+                              onClick={() => shareToCommunity([`media:${m.id}`], m.caption)}
+                            />
+                            <button
+                              type="button"
+                              className="media-card"
+                              style={{ width: '100%' }}
+                              onClick={() => setStudioState({ index: idxInVisual })}
+                              title="Click to inspect, zoom, or annotate"
+                            >
+                              {m.kind === 'video' ? (
+                                <video src={m.url} loop muted autoPlay playsInline preload="metadata" />
+                              ) : (
+                                <img src={m.url} alt={m.caption || m.filename} loading="lazy" />
+                              )}
+                              <div className="media-caption">
+                                <span>{m.caption || m.filename}</span>
+                                <span style={{ display: 'flex', gap: 5, flex: 'none' }}>
+                                  {m.kind === 'video' && (
+                                    <span className="pill blue"><Film size={10} /> Clip</span>
+                                  )}
+                                  {rlCount > 0 && (
+                                    <span className="pill red">{rlCount} redline{rlCount > 1 ? 's' : ''}</span>
+                                  )}
+                                </span>
+                              </div>
+                            </button>
+                          </div>
                         )
                       })}
                     </div>
@@ -1600,7 +1659,10 @@ export function ReviewDetail({
                     <div style={{ padding: 13, display: 'flex', flexDirection: 'column', gap: 12 }}>
                       {model3dMedia.map((m) => (
                         <div className="share-float" key={m.id}>
-                        <ShareChip k={`media:${m.id}`} caption={m.caption} />
+                        <ShareChip
+                          show={canShare && shareKeys.has(`media:${m.id}`)}
+                          onClick={() => shareToCommunity([`media:${m.id}`], m.caption)}
+                        />
                         <ModelViewerCard
                           media={m}
                           onCaptureRedline={(dataUrl, med) =>
@@ -1656,7 +1718,10 @@ export function ReviewDetail({
                                 {canPreview && (
                                   <span className="muted" style={{ fontSize: 11 }}>{isOpen ? 'Hide' : 'Preview'}</span>
                                 )}
-                                <ShareChip k={`media:${m.id}`} caption={m.caption} />
+                                <ShareChip
+                                  show={canShare && shareKeys.has(`media:${m.id}`)}
+                                  onClick={() => shareToCommunity([`media:${m.id}`], m.caption)}
+                                />
                                 <a
                                   className="btn sm"
                                   style={{ textDecoration: 'none' }}
@@ -1728,7 +1793,10 @@ export function ReviewDetail({
                           {canPreview && (
                             <span className="muted" style={{ fontSize: 11 }}>{isOpen ? 'Hide' : 'Preview'}</span>
                           )}
-                          <ShareChip k={`media:${att.id}`} caption={att.caption} />
+                          <ShareChip
+                            show={canShare && shareKeys.has(`media:${att.id}`)}
+                            onClick={() => shareToCommunity([`media:${att.id}`], att.caption)}
+                          />
                           <a
                             className="btn ghost sm"
                             href={att.url}
@@ -1745,6 +1813,8 @@ export function ReviewDetail({
                               <AudioPlayerCard
                                 reviewId={review.id}
                                 media={att}
+                                canComment={canComment}
+                                authorName={auth?.kind === 'share' ? guestName.trim() : undefined}
                                 onSaved={(msg) => {
                                   onMutated(msg)
                                   load(true)
@@ -1779,7 +1849,7 @@ export function ReviewDetail({
                     <div className="redline-thumb-card" key={rl.id}>
                       {rl.image_url ? (
                         <img
-                          src={`${rl.image_url}?t=${encodeURIComponent(rl.created_at)}`}
+                          src={`${rl.image_url}?t=${encodeURIComponent(rl.created_at)}&v=${redlineRev}`}
                           alt={rl.media_filename}
                           onClick={() => setPreviewRedline(rl)}
                         />
@@ -1814,24 +1884,32 @@ export function ReviewDetail({
                               : 'Waiting for agent'}
                         </span>
                         <div style={{ display: 'flex', gap: 3, alignItems: 'center' }}>
-                          <ShareChip k={`redline:${rl.id}`} caption={rl.overall_comment} />
+                          <ShareChip
+                            show={canShare && shareKeys.has(`redline:${rl.id}`)}
+                            onClick={() => shareToCommunity([`redline:${rl.id}`], rl.overall_comment)}
+                          />
                           {isOwner && rl.advisory && !rl.forwarded_at && (
                             <button
+                              type="button"
                               className="btn primary sm"
                               onClick={async () => {
-                                await api.forwardRedline(review.id, rl.id)
-                                onMutated(`Sent ${rl.author_name || 'friend'}'s redline to agent inbox`)
-                                load(true)
+                                setSubmitError('')
+                                try {
+                                  await api.forwardRedline(review.id, rl.id)
+                                  onMutated(`Sent ${rl.author_name || 'friend'}'s redline to agent inbox`)
+                                  load(true)
+                                } catch (ex) {
+                                  setSubmitError(errorMessage(ex, 'Could not forward redline.'))
+                                }
                               }}
                               title="Forward this friend's redline to your AI agents"
                             >
                               <Send size={11} /> Send to Agent
                             </button>
                           )}
-                          {!rl.collected_at &&
-                            rl.kind !== 'audio_comments' &&
-                            (isOwner || (auth?.kind === 'friend' && rl.author_user_id === auth.user?.id && rl.advisory)) && (
+                          {canEditRedline(rl) && (
                               <button
+                                type="button"
                                 className="btn ghost sm"
                                 onClick={() => {
                                   const mIdx = Math.max(0, visualMedia.findIndex((m) => m.id === rl.media_id))
@@ -1842,8 +1920,8 @@ export function ReviewDetail({
                                 <Edit3 size={12} />
                               </button>
                             )}
-                          {(isOwner || (auth?.kind === 'friend' && rl.author_user_id === auth.user?.id && rl.advisory)) && (
-                            <button className="btn ghost sm" onClick={() => handleDeleteRedline(rl.id)} title="Delete">
+                          {canDeleteRedline(rl) && (
+                            <button type="button" className="btn ghost sm" onClick={() => handleDeleteRedline(rl.id)} title="Delete">
                               <Trash2 size={12} />
                             </button>
                           )}
@@ -1915,11 +1993,17 @@ export function ReviewDetail({
                       </div>
                       {isOwner && t.advisory && !t.forwarded_at && (
                         <button
+                          type="button"
                           className="btn sm primary"
                           onClick={async () => {
-                            await api.forwardTicket(t.id)
-                            onMutated('Idea sent to AI agent inbox')
-                            load(true)
+                            setSubmitError('')
+                            try {
+                              await api.forwardTicket(t.id)
+                              onMutated('Idea sent to AI agent inbox')
+                              load(true)
+                            } catch (ex) {
+                              setSubmitError(errorMessage(ex, 'Could not forward idea.'))
+                            }
                           }}
                           title="Approve and send this friend's idea to your AI agents"
                         >
@@ -2038,12 +2122,18 @@ export function ReviewDetail({
                     )}
                     {isOwner && !fb.forwarded_at && (
                       <button
+                        type="button"
                         className="btn primary sm"
                         style={{ marginTop: 9 }}
                         onClick={async () => {
-                          await api.forwardFeedback(review.id, fb.id)
-                          onMutated(`Sent ${fb.author_name || 'friend'}'s feedback to agent inbox`)
-                          load(true)
+                          setSubmitError('')
+                          try {
+                            await api.forwardFeedback(review.id, fb.id)
+                            onMutated(`Sent ${fb.author_name || 'friend'}'s feedback to agent inbox`)
+                            load(true)
+                          } catch (ex) {
+                            setSubmitError(errorMessage(ex, 'Could not forward feedback.'))
+                          }
                         }}
                       >
                         <Send size={11} /> Send to Agent
@@ -2121,7 +2211,7 @@ export function ReviewDetail({
                       onClick={() => setActiveQIdx(i)}
                     >
                       <h3>
-                        <span className="muted mono">0{i + 1} </span>
+                        <span className="muted mono">{String(i + 1).padStart(2, '0')} </span>
                         {q.q}
                       </h3>
                       <div style={{ opacity: d.powWow ? 0.38 : 1, pointerEvents: d.powWow ? 'none' : 'auto' }}>
@@ -2273,7 +2363,7 @@ export function ReviewDetail({
       </div>
 
       {/* Full-screen Redline & Video Studio */}
-      {studioState !== null && (studioMedia.length > 0 || studioState.capturedFrame) && (
+      {studioState !== null && (studioMedia.length > 0 || studioState.capturedFrame || studioState.editingRedline) && (
         <RedlineStudio
           reviewId={review.id}
           key={studioSubject ?? ''}
@@ -2326,13 +2416,14 @@ export function ReviewDetail({
 
       {/* Full-size saved redline viewer */}
       {previewRedline && (
-        <div className="modal-backdrop" onClick={() => setPreviewRedline(null)}>
+        <div className="modal-backdrop" onClick={() => setPreviewRedline(null)} role="dialog" aria-modal="true" aria-label="Saved redline preview">
           <div className="studio" style={{ height: 'auto', maxHeight: '92vh' }} onClick={(e) => e.stopPropagation()}>
             <div className="studio-bar">
               <strong>Saved Redline: {previewRedline.media_filename}</strong>
               <div style={{ marginLeft: 'auto', display: 'flex', gap: 6 }}>
-                {!previewRedline.collected_at && previewRedline.kind !== 'audio_comments' && (
+                {canEditRedline(previewRedline) && (
                   <button
+                    type="button"
                     className="btn sm"
                     onClick={() => {
                       const rl = previewRedline
@@ -2344,14 +2435,14 @@ export function ReviewDetail({
                     <Edit3 size={12} /> Edit
                   </button>
                 )}
-                <button className="btn ghost sm" onClick={() => setPreviewRedline(null)}>
+                <button type="button" className="btn ghost sm" onClick={() => setPreviewRedline(null)} aria-label="Close">
                   <X size={15} />
                 </button>
               </div>
             </div>
             <div style={{ overflow: 'auto', padding: 14, textAlign: 'center', background: '#141517' }}>
               <img
-                src={`${previewRedline.image_url}?t=${encodeURIComponent(previewRedline.created_at)}`}
+                src={`${previewRedline.image_url}?t=${encodeURIComponent(previewRedline.created_at)}&v=${redlineRev}`}
                 alt={previewRedline.media_filename}
                 style={{ maxWidth: '100%', maxHeight: '78vh' }}
               />

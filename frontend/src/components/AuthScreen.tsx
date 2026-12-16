@@ -1,7 +1,8 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { Check, ClipboardCopy, KeyRound, Lock, ShieldCheck, UserPlus } from 'lucide-react'
 import type { AuthState } from '../types'
 import { api } from '../api'
+import { copyTextToClipboard, errorMessage, MAX_PASSWORD_LEN, MIN_PASSWORD_LEN } from '../utils'
 
 interface AuthScreenProps {
   needsSetup: boolean
@@ -10,7 +11,7 @@ interface AuthScreenProps {
 }
 
 export function AuthScreen({ needsSetup, shareError, onAuthenticated }: AuthScreenProps) {
-  const [username, setUsername] = useState(needsSetup ? 'ian' : '')
+  const [username, setUsername] = useState('')
   const [displayName, setDisplayName] = useState('')
   const [password, setPassword] = useState('')
   const [confirmPw, setConfirmPw] = useState('')
@@ -19,11 +20,15 @@ export function AuthScreen({ needsSetup, shareError, onAuthenticated }: AuthScre
   const [createdResult, setCreatedResult] = useState<{ actor: AuthState; apiKey: string } | null>(null)
   const [copied, setCopied] = useState(false)
 
+  useEffect(() => {
+    if (shareError) setErr(shareError)
+  }, [shareError])
+
   const handleSetup = async (e: React.FormEvent) => {
     e.preventDefault()
     if (busy) return
-    if (password.length < 15) {
-      setErr('Password must be at least 15 characters. A few random words work well.')
+    if (password.length < MIN_PASSWORD_LEN) {
+      setErr(`Password must be at least ${MIN_PASSWORD_LEN} characters. A few random words work well.`)
       return
     }
     if (password !== confirmPw) {
@@ -40,7 +45,7 @@ export function AuthScreen({ needsSetup, shareError, onAuthenticated }: AuthScre
       })
       setCreatedResult({ actor: res.actor, apiKey: res.api_key })
     } catch (ex) {
-      setErr(String(ex).replace(/^Error:\s*\d+:\s*/, ''))
+      setErr(errorMessage(ex, 'Setup failed.'))
     } finally {
       setBusy(false)
     }
@@ -55,7 +60,7 @@ export function AuthScreen({ needsSetup, shareError, onAuthenticated }: AuthScre
       const res = await api.login({ username: username.trim().toLowerCase(), password })
       onAuthenticated(res.actor)
     } catch (ex) {
-      setErr(String(ex).replace(/^Error:\s*\d+:\s*/, ''))
+      setErr(errorMessage(ex, 'Sign in failed.'))
     } finally {
       setBusy(false)
     }
@@ -87,10 +92,11 @@ export function AuthScreen({ needsSetup, shareError, onAuthenticated }: AuthScre
             </div>
             <div style={{ display: 'flex', gap: 8, marginTop: 10 }}>
               <button
+                type="button"
                 className="btn sm"
                 onClick={async () => {
-                  await navigator.clipboard.writeText(envSnippet).catch(() => {})
-                  setCopied(true)
+                  const ok = await copyTextToClipboard(envSnippet)
+                  if (ok) setCopied(true)
                 }}
               >
                 {copied ? <Check size={12} /> : <ClipboardCopy size={12} />}
@@ -133,7 +139,7 @@ export function AuthScreen({ needsSetup, shareError, onAuthenticated }: AuthScre
             autoComplete="username"
             value={username}
             onChange={(e) => setUsername(e.target.value)}
-            placeholder={needsSetup ? 'e.g. ian' : 'username'}
+            placeholder={needsSetup ? 'e.g. admin' : 'username'}
           />
         </label>
 
@@ -143,7 +149,7 @@ export function AuthScreen({ needsSetup, shareError, onAuthenticated }: AuthScre
             <input
               value={displayName}
               onChange={(e) => setDisplayName(e.target.value)}
-              placeholder="e.g. Ian"
+              placeholder="e.g. Alex"
             />
           </label>
         )}
@@ -153,10 +159,11 @@ export function AuthScreen({ needsSetup, shareError, onAuthenticated }: AuthScre
           <input
             required
             type="password"
+            maxLength={MAX_PASSWORD_LEN}
             autoComplete={needsSetup ? 'new-password' : 'current-password'}
             value={password}
             onChange={(e) => setPassword(e.target.value)}
-            placeholder={needsSetup ? 'At least 15 characters' : 'Password'}
+            placeholder={needsSetup ? `At least ${MIN_PASSWORD_LEN} characters` : 'Password'}
           />
         </label>
 

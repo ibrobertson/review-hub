@@ -6,9 +6,22 @@ import os
 import secrets
 import sqlite3
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Iterator
+from typing import Any, Iterable, Iterator
+
+def env_int(name: str, default: int, lo: int = 0, hi: int | None = None) -> int:
+    raw = os.environ.get(name, "").strip()
+    try:
+        val = int(raw) if raw else default
+    except ValueError:
+        val = default
+    if val < lo:
+        val = lo
+    if hi is not None and val > hi:
+        val = hi
+    return val
+
 
 DATA_DIR = Path(os.environ.get("REVIEW_HUB_DATA", "/data"))
 DB_PATH = DATA_DIR / "review_hub.db"
@@ -16,10 +29,10 @@ UPLOADS_DIR = DATA_DIR / "uploads"
 REDLINES_DIR = DATA_DIR / "redlines"
 TICKETS_DIR = DATA_DIR / "tickets"
 
-DEFAULT_QUOTA_MB = max(0, int(os.environ.get("REVIEW_HUB_DEFAULT_QUOTA_MB", "500")))
-MAX_FILE_MB = max(1, int(os.environ.get("REVIEW_HUB_MAX_FILE_MB", "100")))
+DEFAULT_QUOTA_MB = env_int("REVIEW_HUB_DEFAULT_QUOTA_MB", 500, lo=0)
+MAX_FILE_MB = env_int("REVIEW_HUB_MAX_FILE_MB", 100, lo=1)
 MAX_FILE_BYTES = MAX_FILE_MB * 1024 * 1024
-MAX_DATA_URL_BYTES = max(1, int(os.environ.get("REVIEW_HUB_MAX_DATA_URL_MB", "15"))) * 1024 * 1024
+MAX_DATA_URL_BYTES = env_int("REVIEW_HUB_MAX_DATA_URL_MB", 15, lo=1) * 1024 * 1024
 
 DEFAULT_DEPARTMENTS = [
     {"id": "design", "name": "Design", "agents": ["designer"]},
@@ -111,6 +124,7 @@ CREATE TABLE IF NOT EXISTS redlines (
     created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_redlines_review ON redlines(review_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_redlines_media ON redlines(media_id);
 
 CREATE TABLE IF NOT EXISTS decisions (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -133,6 +147,7 @@ CREATE TABLE IF NOT EXISTS decisions (
     UNIQUE(project_slug, item_key)
 );
 CREATE INDEX IF NOT EXISTS idx_decisions_project ON decisions(project_slug, status);
+CREATE INDEX IF NOT EXISTS idx_decisions_review ON decisions(project_slug, review_id);
 
 CREATE TABLE IF NOT EXISTS tickets (
     id TEXT PRIMARY KEY,
@@ -153,6 +168,7 @@ CREATE TABLE IF NOT EXISTS tickets (
     created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_tickets_project ON tickets(project_slug, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_tickets_review ON tickets(review_id);
 
 CREATE TABLE IF NOT EXISTS users (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -193,6 +209,7 @@ CREATE TABLE IF NOT EXISTS replies (
 );
 CREATE INDEX IF NOT EXISTS idx_replies_target ON replies(target_type, target_id);
 CREATE INDEX IF NOT EXISTS idx_replies_project ON replies(project_slug);
+CREATE INDEX IF NOT EXISTS idx_replies_review ON replies(review_id);
 
 -- In-app notifications and each person's choice of kinds (v1.11.0, see notifications.py)
 CREATE TABLE IF NOT EXISTS notifications (
@@ -239,6 +256,7 @@ CREATE TABLE IF NOT EXISTS user_grants (
     UNIQUE(user_id, scope_type, project_slug, scope_value)
 );
 CREATE INDEX IF NOT EXISTS idx_grants_user ON user_grants(user_id);
+CREATE INDEX IF NOT EXISTS idx_grants_project ON user_grants(project_slug);
 
 CREATE TABLE IF NOT EXISTS share_links (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -302,6 +320,30 @@ def utc_now() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def utc_offset(**kwargs: Any) -> str:
+    return (datetime.now(timezone.utc) + timedelta(**kwargs)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def parse_utc(ts: str | None) -> datetime | None:
+    if not ts:
+        return None
+    try:
+        return datetime.fromisoformat(ts.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+def in_chunks(values: Iterable[Any], size: int = 450) -> Iterator[list[Any]]:
+    buf: list[Any] = []
+    for v in values:
+        buf.append(v)
+        if len(buf) >= size:
+            yield buf
+            buf = []
+    if buf:
+        yield buf
+
+
 def _ensure_column(conn: sqlite3.Connection, table: str, column: str, definition: str) -> None:
     cols = {r["name"] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
     if column not in cols:
@@ -354,7 +396,7 @@ def init_db() -> None:
             _ensure_column(conn, tbl, "author_role", "TEXT NOT NULL DEFAULT 'owner'")
             _ensure_column(conn, tbl, "advisory", "INTEGER NOT NULL DEFAULT 0")
             _ensure_column(conn, tbl, "forwarded_at", "TEXT")
-        # Backfill legacy owner permissions, project ownership, and API key ownership
+        # Backfill legacy owner permissions and unowned projects (never reassign orphaned api_keys)
         conn.execute("UPDATE users SET can_create_projects = 1 WHERE role = 'owner'")
         primary_owner = conn.execute(
             "SELECT id FROM users WHERE role = 'owner' ORDER BY id ASC LIMIT 1"
@@ -363,10 +405,6 @@ def init_db() -> None:
             oid = primary_owner["id"]
             conn.execute(
                 "UPDATE projects SET owner_user_id = ?, storage_quota_mb = 0 WHERE owner_user_id IS NULL",
-                (oid,),
-            )
-            conn.execute(
-                "UPDATE api_keys SET created_by = ? WHERE created_by IS NULL",
                 (oid,),
             )
 
@@ -396,15 +434,25 @@ def project_storage_bytes(slug: str) -> int:
 
 
 @contextmanager
-def get_conn() -> Iterator[sqlite3.Connection]:
-    conn = sqlite3.connect(str(DB_PATH), timeout=15)
+def get_conn(immediate: bool = False) -> Iterator[sqlite3.Connection]:
+    conn = sqlite3.connect(str(DB_PATH), timeout=15, isolation_level=None if immediate else "")
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
+    if immediate:
+        conn.execute("BEGIN IMMEDIATE")
     try:
         yield conn
-        conn.commit()
+        if immediate:
+            if conn.in_transaction:
+                conn.execute("COMMIT")
+        else:
+            conn.commit()
     except Exception:
-        conn.rollback()
+        if immediate:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+        else:
+            conn.rollback()
         raise
     finally:
         conn.close()
@@ -417,17 +465,20 @@ def ensure_project(
     departments: list[dict] | None = None,
     owner_user_id: int | None = None,
     storage_quota_mb: int | None = None,
+    allow_update: bool = False,
 ) -> sqlite3.Row:
     row = conn.execute("SELECT * FROM projects WHERE slug = ?", (slug,)).fetchone()
     if row:
-        if name and name != row["name"]:
-            conn.execute("UPDATE projects SET name = ? WHERE slug = ?", (name, slug))
-        if departments:
-            conn.execute(
-                "UPDATE projects SET departments_json = ? WHERE slug = ?",
-                (json.dumps(departments), slug),
-            )
-        return conn.execute("SELECT * FROM projects WHERE slug = ?", (slug,)).fetchone()
+        if allow_update:
+            if name and name != row["name"]:
+                conn.execute("UPDATE projects SET name = ? WHERE slug = ?", (name, slug))
+            if departments:
+                conn.execute(
+                    "UPDATE projects SET departments_json = ? WHERE slug = ?",
+                    (json.dumps(departments), slug),
+                )
+            return conn.execute("SELECT * FROM projects WHERE slug = ?", (slug,)).fetchone()
+        return row
     display = name or slug.replace("-", " ").title()
     depts = departments or DEFAULT_DEPARTMENTS
     quota = DEFAULT_QUOTA_MB if storage_quota_mb is None else max(0, int(storage_quota_mb))

@@ -42,9 +42,21 @@ def _load_config() -> tuple[str, str]:
     if not url or not key:
         hosts = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "claude-gamedev-kit/hosts.env"
         if hosts.is_file():
-            for line in hosts.read_text(encoding="utf-8").splitlines():
-                k, _, v = line.split("#")[0].partition("=")
-                k, v = k.strip(), v.strip().strip('"').strip("'")
+            for raw in hosts.read_text(encoding="utf-8").splitlines():
+                line = raw.strip()
+                if not line or line.startswith("#"):
+                    continue
+                if line.startswith("export "):
+                    line = line[len("export "):].strip()
+                k, sep, v = line.partition("=")
+                if not sep:
+                    continue
+                k = k.strip()
+                v = v.strip()
+                if len(v) >= 2 and v[0] == v[-1] and v[0] in ("'", '"'):
+                    v = v[1:-1]
+                else:
+                    v = v.split("#", 1)[0].strip()
                 if k == "REVIEW_HUB_URL" and not url:
                     url = v
                 elif k == "REVIEW_HUB_API_KEY" and not key:
@@ -81,7 +93,7 @@ def _encode_multipart(fields: dict[str, str], files: list[tuple[str, str, bytes,
             f"--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{val}\r\n".encode("utf-8")
         )
     for field_name, fname, data, ctype in files:
-        safe = fname.replace('"', "_")
+        safe = fname.replace("\r", "").replace("\n", "").replace('"', "_")
         chunks.append(
             f"--{boundary}\r\nContent-Disposition: form-data; name=\"{field_name}\"; filename=\"{safe}\"\r\n"
             f"Content-Type: {ctype}\r\n\r\n".encode("utf-8")
@@ -92,12 +104,13 @@ def _encode_multipart(fields: dict[str, str], files: list[tuple[str, str, bytes,
     return b"".join(chunks), f"multipart/form-data; boundary={boundary}"
 
 
-def _detect_branch_and_pr() -> tuple[str, str]:
+def _detect_branch_and_pr(cwd: Path | None = None) -> tuple[str, str]:
     branch, pr_url = "", ""
+    run_cwd = str(cwd) if cwd else None
     try:
         out = subprocess.run(
             ["git", "rev-parse", "--abbrev-ref", "HEAD"],
-            capture_output=True, text=True, check=True, timeout=5,
+            capture_output=True, text=True, check=True, timeout=5, cwd=run_cwd,
         ).stdout.strip()
         if out not in ("HEAD", "main", "master"):
             branch = out
@@ -105,7 +118,10 @@ def _detect_branch_and_pr() -> tuple[str, str]:
         pass
     if shutil.which("gh"):
         try:
-            r = subprocess.run(["gh", "pr", "view", "--json", "url", "-q", ".url"], capture_output=True, text=True, timeout=10)
+            r = subprocess.run(
+                ["gh", "pr", "view", "--json", "url", "-q", ".url"],
+                capture_output=True, text=True, timeout=10, cwd=run_cwd,
+            )
             if r.returncode == 0 and r.stdout.strip().startswith("http"):
                 pr_url = r.stdout.strip()
         except Exception:
@@ -131,6 +147,7 @@ LOCAL_CREATE_REVIEW_TOOL: dict[str, Any] = {
             "supersede_previous": {"type": "boolean", "default": False},
             "branch": {"type": "string", "default": ""},
             "pr_url": {"type": "string", "default": ""},
+            "repo_dir": {"type": "string", "default": "", "description": "Optional local git repo path for auto-detecting branch/PR."},
             "files": {
                 "type": "array",
                 "items": {"type": "string"},
@@ -160,6 +177,9 @@ LOCAL_CREATE_REVIEW_TOOL: dict[str, Any] = {
 
 
 def _handle_local_create_review(hub: str, api_key: str, args: dict[str, Any]) -> dict[str, Any]:
+    for req_field in ("project", "title", "dept"):
+        if not str(args.get(req_field) or "").strip():
+            raise ValueError(f"Missing required argument: {req_field}")
     upload_files: list[tuple[str, str, bytes, str]] = []
     for field_name, key in (("files", "files"), ("attachments", "attachments")):
         for raw_path in args.get(key) or []:
@@ -168,11 +188,12 @@ def _handle_local_create_review(hub: str, api_key: str, args: dict[str, Any]) ->
                 raise FileNotFoundError(f"File not found: {p}")
             ctype = mimetypes.guess_type(p.name)[0] or "application/octet-stream"
             upload_files.append((field_name, p.name, p.read_bytes(), ctype))
-    auto_branch, auto_pr = _detect_branch_and_pr()
+    repo_dir = Path(str(args["repo_dir"])).expanduser() if args.get("repo_dir") else None
+    auto_branch, auto_pr = _detect_branch_and_pr(repo_dir)
     meta = {
-        "project": args["project"],
-        "title": args["title"],
-        "dept": args["dept"],
+        "project": str(args["project"]).strip(),
+        "title": str(args["title"]).strip(),
+        "dept": str(args["dept"]).strip(),
         "note": args.get("note", ""),
         "agent": args.get("agent", ""),
         "work_order": args.get("work_order", ""),
@@ -210,11 +231,19 @@ def main() -> int:
         try:
             payload = json.loads(line)
         except Exception:
+            _write_msg({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}})
             continue
+        if not isinstance(payload, dict):
+            _write_msg({"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Request"}})
+            continue
+        is_notification = "id" not in payload
         req_id = payload.get("id")
         method = str(payload.get("method") or "")
         params = payload.get("params") if isinstance(payload.get("params"), dict) else {}
 
+        if is_notification or method.startswith("notifications/"):
+            # JSON-RPC 2.0 notifications MUST NOT receive a response.
+            continue
         if method == "initialize":
             _write_msg({
                 "jsonrpc": "2.0",
@@ -225,8 +254,6 @@ def main() -> int:
                     "serverInfo": {"name": "review-studio-local", "version": "1.14.0"},
                 },
             })
-            continue
-        if method == "notifications/initialized":
             continue
         if method == "ping":
             _write_msg({"jsonrpc": "2.0", "id": req_id, "result": {}})
@@ -242,9 +269,13 @@ def main() -> int:
         try:
             if method == "tools/list":
                 remote = _post_remote_mcp(hub, hub_key, "tools/list", {}, req_id=req_id)
-                tools = list((remote.get("result") or {}).get("tools") or [])
-                tools.append(LOCAL_CREATE_REVIEW_TOOL)
-                _write_msg({"jsonrpc": "2.0", "id": req_id, "result": {"tools": tools}})
+                if "error" in remote:
+                    remote["id"] = req_id
+                    _write_msg(remote)
+                else:
+                    tools = list((remote.get("result") or {}).get("tools") or [])
+                    tools.append(LOCAL_CREATE_REVIEW_TOOL)
+                    _write_msg({"jsonrpc": "2.0", "id": req_id, "result": {"tools": tools}})
             elif method == "tools/call":
                 name = str(params.get("name") or "")
                 args = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
@@ -267,23 +298,37 @@ def main() -> int:
                 _write_msg({"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": f"Method not found: {method}"}})
         except urllib.error.HTTPError as exc:
             err_body = exc.read().decode("utf-8", "replace")
-            _write_msg({
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "result": {
-                    "content": [{"type": "text", "text": f"HTTP {exc.code}: {err_body}"}],
-                    "isError": True,
-                },
-            })
+            if method == "tools/call":
+                _write_msg({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "content": [{"type": "text", "text": f"HTTP {exc.code}: {err_body}"}],
+                        "isError": True,
+                    },
+                })
+            else:
+                _write_msg({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {"code": -32000, "message": f"HTTP {exc.code}: {err_body[:300]}"},
+                })
         except Exception as exc:
-            _write_msg({
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "result": {
-                    "content": [{"type": "text", "text": f"Error: {exc}"}],
-                    "isError": True,
-                },
-            })
+            if method == "tools/call":
+                _write_msg({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "content": [{"type": "text", "text": f"Error: {exc}"}],
+                        "isError": True,
+                    },
+                })
+            else:
+                _write_msg({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {"code": -32000, "message": f"Error: {exc}"},
+                })
     return 0
 
 

@@ -492,7 +492,8 @@ def main() -> int:
         if hub_url and a.game:
             sr = Path(__file__).with_name("send_review.py")
             if sr.is_file():
-                r = subprocess.run([sys.executable, str(sr), "--game", a.game, "--hub", hub_url, "--next-wo"])
+                env = {**os.environ, "REVIEW_HUB_NO_LOCAL_FALLBACK": "1"}
+                r = subprocess.run([sys.executable, str(sr), "--game", a.game, "--hub", hub_url, "--next-wo"], env=env)
                 if r.returncode == 0:
                     return 0
         n = max([int(re.sub(r"\D", "", o["id"]) or 0) for o in orders] + [0]) + 1

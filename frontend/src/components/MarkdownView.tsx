@@ -1,19 +1,32 @@
 import { useMemo } from 'react'
 
 function escapeHtml(s: string): string {
-  return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+  return s
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;')
 }
 
 function inlineMd(s: string): string {
-  let out = escapeHtml(s)
-  out = out.replace(/`([^`]+)`/g, '<code>$1</code>')
+  // Protect inline code spans before running bold/italic/link regexes so code content is never mangled
+  const codeSpans: string[] = []
+  let out = escapeHtml(s).replace(/`([^`]+)`/g, (_m, code: string) => {
+    const idx = codeSpans.push(`<code>${code}</code>`) - 1
+    return `\u0000CODE${idx}\u0000`
+  })
+  // Protect markdown links before emphasis regexes so underscores/asterisks inside URLs stay intact
+  const linkSpans: string[] = []
+  out = out.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)"'<>]+)\)/g, (_m, label: string, url: string) => {
+    const idx = linkSpans.push(`<a href="${url}" target="_blank" rel="noopener noreferrer">${label}</a>`) - 1
+    return `\u0000LINK${idx}\u0000`
+  })
   out = out.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
   out = out.replace(/~~([^~]+)~~/g, '<del>$1</del>')
   out = out.replace(/(^|[^*])\*([^*]+)\*/g, '$1<em>$2</em>')
-  out = out.replace(
-    /\[([^\]]+)\]\((https?:\/\/[^)]+)\)/g,
-    '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>',
-  )
+  out = out.replace(/\u0000LINK(\d+)\u0000/g, (_m, idx: string) => linkSpans[Number(idx)] || '')
+  out = out.replace(/\u0000CODE(\d+)\u0000/g, (_m, idx: string) => codeSpans[Number(idx)] || '')
   return out
 }
 
@@ -41,7 +54,7 @@ export function extractMarkdownHeadings(md: string): MarkdownHeading[] {
       continue
     }
     if (inCode) continue
-    const hm = line.match(/^(#{1,4})\s+(.*)$/)
+    const hm = line.match(/^(#{1,6})\s+(.*)$/)
     if (hm) {
       const base = slugifyHeading(hm[2])
       const count = seen.get(base) || 0
@@ -140,10 +153,10 @@ function renderMarkdown(md: string): string {
     }
     if (quote.length) flush()
 
-    const hm = line.match(/^(#{1,4})\s+(.*)$/)
+    const hm = line.match(/^(#{1,6})\s+(.*)$/)
     if (hm) {
       flush()
-      const lvl = Math.min(4, hm[1].length + 1)
+      const lvl = Math.min(6, hm[1].length + 1)
       const base = slugifyHeading(hm[2])
       const count = seenHeadings.get(base) || 0
       seenHeadings.set(base, count + 1)

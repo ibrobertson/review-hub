@@ -1,15 +1,21 @@
 """Built-in Streamable HTTP MCP endpoint (/mcp) for ReviewStudio agents (zero extra dependencies)."""
 from __future__ import annotations
 
+import asyncio
 import json
+import logging
+import os
 from typing import Any, Callable
+from urllib.parse import urlparse
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
+from pydantic import ValidationError
 
 from auth import require_authenticated, resolve_actor
 from db import get_conn
 
+logger = logging.getLogger("review_hub.mcp")
 router = APIRouter()
 
 MCP_PROTOCOL_VERSION = "2025-03-26"
@@ -34,7 +40,7 @@ TOOLS: list[dict[str, Any]] = [
             "type": "object",
             "properties": {
                 "project": {"type": "string", "description": "Project slug (or 'all').", "default": "all"},
-                "state": {"type": "string", "enum": ["active", "in_review", "completed", "released", "expired"], "default": "active"},
+                "state": {"type": "string", "enum": ["active", "in_review", "completed", "released", "expired", "all"], "default": "active"},
             },
         },
     },
@@ -186,12 +192,34 @@ def _rpc_err(req_id: Any, code: int, message: str, data: Any = None) -> JSONResp
     return JSONResponse({"jsonrpc": "2.0", "id": req_id, "error": err})
 
 
+def _check_mcp_origin(request: Request) -> None:
+    """Validate Origin header on cookie-authenticated requests to prevent DNS rebinding / CSRF."""
+    origin = request.headers.get("origin", "").strip()
+    if not origin:
+        return
+    origin_host = (urlparse(origin).netloc or "").lower()
+    req_host = (request.headers.get("host") or request.url.netloc or "").lower()
+    if not origin_host or origin_host != req_host:
+        raise HTTPException(403, "Cross-origin MCP requests are not permitted")
+
+
 @router.post("/mcp")
-async def mcp_endpoint(request: Request) -> JSONResponse:
+async def mcp_endpoint(request: Request) -> Response:
     """Streamable HTTP JSON-RPC 2.0 endpoint for MCP-capable agents (uses X-API-Key auth)."""
-    with get_conn() as conn:
-        actor = resolve_actor(request, conn)
-        require_authenticated(actor)
+    def _auth() -> Any:
+        with get_conn() as conn:
+            actor = resolve_actor(request, conn)
+            require_authenticated(actor)
+            return actor
+
+    actor = await asyncio.to_thread(_auth)
+    if actor.kind == "share":
+        raise HTTPException(403, "Share links cannot access the MCP endpoint")
+    if actor.kind in ("owner", "friend"):
+        _check_mcp_origin(request)
+        ctype = (request.headers.get("content-type") or "").split(";")[0].strip().lower()
+        if ctype and ctype != "application/json":
+            raise HTTPException(415, "Content-Type must be application/json")
 
     try:
         payload = await request.json()
@@ -201,9 +229,19 @@ async def mcp_endpoint(request: Request) -> JSONResponse:
     if not isinstance(payload, dict) or payload.get("jsonrpc") != "2.0":
         return _rpc_err(payload.get("id") if isinstance(payload, dict) else None, -32600, "Invalid JSON-RPC request")
 
+    has_id = "id" in payload and payload.get("id") is not None
     req_id = payload.get("id")
     method = str(payload.get("method") or "")
-    params = payload.get("params") if isinstance(payload.get("params"), dict) else {}
+    raw_params = payload.get("params")
+    if raw_params is not None and not isinstance(raw_params, dict):
+        if not has_id:
+            return Response(status_code=202)
+        return _rpc_err(req_id, -32602, "params must be an object")
+    params = raw_params or {}
+
+    # JSON-RPC 2.0 notifications have no id and MUST NOT receive a response body
+    if not has_id or method.startswith("notifications/"):
+        return Response(status_code=202)
 
     if method == "initialize":
         return _rpc_ok(
@@ -211,23 +249,24 @@ async def mcp_endpoint(request: Request) -> JSONResponse:
             {
                 "protocolVersion": MCP_PROTOCOL_VERSION,
                 "capabilities": {"tools": {}},
-                "serverInfo": {"name": "review-studio", "version": "1.14.0"},
+                "serverInfo": {"name": "review-studio", "version": os.environ.get("REVIEW_HUB_VERSION", "1.14.0")},
             },
         )
-    if method == "notifications/initialized":
-        return JSONResponse({}, status_code=202)
     if method == "ping":
         return _rpc_ok(req_id, {})
     if method == "tools/list":
         return _rpc_ok(req_id, {"tools": TOOLS})
     if method == "tools/call":
         name = str(params.get("name") or "")
-        args = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
+        raw_args = params.get("arguments")
+        if raw_args is not None and not isinstance(raw_args, dict):
+            return _rpc_err(req_id, -32602, "arguments must be an object")
+        args = raw_args or {}
         fn = _handlers.get(name)
         if not fn:
             return _rpc_err(req_id, -32601, f"Unknown tool: {name}")
         try:
-            res = fn(args, request)
+            res = await asyncio.to_thread(fn, args, request)
             return _rpc_ok(
                 req_id,
                 {
@@ -246,13 +285,10 @@ async def mcp_endpoint(request: Request) -> JSONResponse:
                     "isError": True,
                 },
             )
-        except Exception as exc:
-            return _rpc_ok(
-                req_id,
-                {
-                    "content": [{"type": "text", "text": f"Error: {exc}"}],
-                    "isError": True,
-                },
-            )
+        except (KeyError, ValueError, TypeError, ValidationError) as exc:
+            return _rpc_err(req_id, -32602, f"Invalid arguments: {exc}")
+        except Exception:
+            logger.exception("Unhandled error in MCP tool %r", name)
+            return _rpc_err(req_id, -32603, "Internal server error")
 
     return _rpc_err(req_id, -32601, f"Method not found: {method}")

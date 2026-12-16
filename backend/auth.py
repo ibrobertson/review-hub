@@ -1,28 +1,20 @@
 """Authentication, session management, scoped API keys, project ownership & share links for Review Hub."""
 from __future__ import annotations
 
-import base64
 import hashlib
-import hmac
 import os
 import re
 import secrets
 import sqlite3
-import time
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from fastapi import HTTPException, Request, Response
 
-from db import DEFAULT_QUOTA_MB, MAX_FILE_MB, utc_now
-from security import (  # noqa: F401  (re-exported for app.py)
-    check_login_rate_limit,
-    clear_login_failures,
-    hash_password,
-    record_login_failure,
-    verify_password,
-)
+import db
+from db import utc_now
+from security import _parse_ip, is_trusted_proxy_peer
 
 SESSION_COOKIE = "rh_session"
 SHARE_COOKIE = "rh_share"
@@ -63,18 +55,8 @@ class Actor:
         return self.kind in ("owner", "setup_open")
 
     @property
-    def is_owner(self) -> bool:
-        """True for the global site admin (or pre-setup bootstrap)."""
-        return self.is_site_admin
-
-    @property
     def is_admin_agent(self) -> bool:
-        return self.kind == "agent" and self.creator_role == "owner"
-
-    @property
-    def is_privileged(self) -> bool:
-        """True for site admin or site-admin agent (legacy global helper; prefer per-project checks)."""
-        return self.kind in ("owner", "setup_open") or self.is_admin_agent
+        return self.kind == "agent" and self.creator_role == "owner" and not self.scoped_project_slug
 
     @property
     def is_authenticated(self) -> bool:
@@ -98,23 +80,25 @@ def normalize_username(raw: str) -> str:
 def get_client_ip(request: Request) -> str:
     """Proxy-aware client IP for login rate limiting.
 
-    Clients can send any X-Forwarded-For they like, so only the entry the
-    nearest proxy appended (the last one) is used. Tailscale Funnel/Serve,
-    Caddy and Nginx all set it. CF-Connecting-IP is trusted only with
-    REVIEW_HUB_TRUST_PROXY=cloudflare, since anyone can send that header too.
+    Proxy headers (X-Forwarded-For / CF-Connecting-IP) are only honored when the
+    direct TCP peer is a trusted proxy (localhost, private/tailnet, or
+    REVIEW_HUB_TRUSTED_NETWORKS) and REVIEW_HUB_TRUST_PROXY != 'false'.
     """
+    peer = request.client.host if request.client else "unknown"
     trust_proxy = os.environ.get("REVIEW_HUB_TRUST_PROXY", "auto").strip().lower()
-    if trust_proxy != "false":
+    if trust_proxy != "false" and is_trusted_proxy_peer(peer):
         if trust_proxy == "cloudflare":
             cf_ip = request.headers.get("cf-connecting-ip", "").strip()
-            if cf_ip:
+            if cf_ip and _parse_ip(cf_ip) is not None:
                 return cf_ip
         xff = request.headers.get("x-forwarded-for", "").strip()
         if xff:
-            last = xff.split(",")[-1].strip()
-            if last:
-                return last
-    return request.client.host if request.client else "unknown"
+            # Walk right-to-left, picking the nearest valid IP entry added by the proxy
+            parts = [p.strip() for p in xff.split(",") if p.strip()]
+            for entry in reversed(parts):
+                if _parse_ip(entry) is not None:
+                    return entry
+    return peer
 
 
 def is_https_request(request: Request) -> bool:
@@ -123,8 +107,17 @@ def is_https_request(request: Request) -> bool:
         return True
     if override == "false":
         return False
-    proto = request.headers.get("x-forwarded-proto", "").split(",")[0].strip().lower()
-    return proto == "https" or request.url.scheme == "https"
+    if request.url.scheme == "https":
+        return True
+    peer = request.client.host if request.client else ""
+    trust_proxy = os.environ.get("REVIEW_HUB_TRUST_PROXY", "auto").strip().lower()
+    if trust_proxy != "false" and is_trusted_proxy_peer(peer):
+        xff_proto = request.headers.get("x-forwarded-proto", "").strip()
+        if xff_proto:
+            # Rightmost value is set by the nearest trusted proxy
+            proto = xff_proto.split(",")[-1].strip().lower()
+            return proto == "https"
+    return False
 
 
 def set_session_cookie(response: Response, request: Request, raw_token: str) -> None:
@@ -151,9 +144,10 @@ def set_share_cookie(response: Response, request: Request, share_token: str) -> 
     )
 
 
-def clear_auth_cookies(response: Response) -> None:
-    response.delete_cookie(SESSION_COOKIE, path="/")
-    response.delete_cookie(SHARE_COOKIE, path="/")
+def clear_auth_cookies(response: Response, request: Request | None = None) -> None:
+    secure = is_https_request(request) if request is not None else False
+    response.delete_cookie(SESSION_COOKIE, path="/", httponly=True, samesite="lax", secure=secure)
+    response.delete_cookie(SHARE_COOKIE, path="/", httponly=True, samesite="lax", secure=secure)
 
 
 # How often a session's "last active" time and address are refreshed (avoids a write on every request).
@@ -202,7 +196,9 @@ def create_api_key(
     raw = f"rhk_{secrets.token_urlsafe(28)}"
     prefix = raw[:12]
     expires_at = ""
-    if expires_in_days:
+    if expires_in_days is not None:
+        if expires_in_days <= 0:
+            raise HTTPException(400, "expires_in_days must be a positive number of days")
         expires_at = (datetime.now(timezone.utc) + timedelta(days=expires_in_days)).strftime("%Y-%m-%dT%H:%M:%SZ")
     cur = conn.execute(
         """INSERT INTO api_keys (name, key_prefix, key_hash, created_by, project_slug, created_at, expires_at)
@@ -257,7 +253,7 @@ def _resolve_share_link(conn: sqlite3.Connection, token: str) -> sqlite3.Row | N
     ).fetchone()
     if not row:
         return None
-    if row["expires_at"] and row["expires_at"] < utc_now():
+    if row["expires_at"] and row["expires_at"] <= utc_now():
         return None
     return row
 
@@ -301,22 +297,16 @@ def resolve_actor(request: Request, conn: sqlite3.Connection) -> Actor:
         drow = dict(row)
         created_by = drow.get("created_by")
         scoped_slug = (drow.get("project_slug") or "").strip()
-        creator_role = "owner"
-        creator_username = ""
-        can_create = True
-        if created_by is not None:
-            creator = conn.execute("SELECT * FROM users WHERE id = ?", (created_by,)).fetchone()
-            if not creator or not creator["active"]:
-                raise HTTPException(401, "API key owner account is disabled or deleted")
-            creator_role = creator["role"]
-            creator_username = creator["username"]
-            can_create = bool(creator_role == "owner" or dict(creator).get("can_create_projects", 0))
+        if created_by is None:
+            raise HTTPException(401, "API key owner account is disabled or deleted")
+        creator = conn.execute("SELECT * FROM users WHERE id = ?", (created_by,)).fetchone()
+        if not creator or not creator["active"]:
+            raise HTTPException(401, "API key owner account is disabled or deleted")
+        creator_role = creator["role"]
+        creator_username = creator["username"]
+        can_create = bool(creator_role == "owner" or dict(creator).get("can_create_projects", 0))
         owned = _load_owned_projects(conn, created_by, include_unowned=(creator_role == "owner"))
-        agent_grants = (
-            [g for g in _load_user_grants(conn, created_by) if can_contribute(g.permission)]
-            if created_by is not None
-            else []
-        )
+        agent_grants = [g for g in _load_user_grants(conn, created_by) if can_contribute(g.permission)]
         if scoped_slug:
             owned = {s for s in owned if s == scoped_slug}
             agent_grants = [
@@ -324,7 +314,12 @@ def resolve_actor(request: Request, conn: sqlite3.Connection) -> Actor:
                 if (g.scope_type == "project" and g.scope_value == scoped_slug)
                 or (g.scope_type != "project" and g.project_slug == scoped_slug)
             ]
-        conn.execute("UPDATE api_keys SET last_used_at = ? WHERE id = ?", (utc_now(), row["id"]))
+        # Throttle last_used_at writes (same 5-min window as touch_session) to avoid write locks on every GET
+        now_dt = datetime.now(timezone.utc)
+        now_str = now_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+        threshold = (now_dt - timedelta(seconds=SESSION_TOUCH_SECONDS)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        if not drow.get("last_used_at") or drow["last_used_at"] <= threshold:
+            conn.execute("UPDATE api_keys SET last_used_at = ? WHERE id = ?", (now_str, row["id"]))
         return Actor(
             kind="agent",
             user_id=created_by,
@@ -405,15 +400,10 @@ def require_site_admin(actor: Actor) -> None:
         raise HTTPException(403, "Site admin permission required")
 
 
-# Backwards-compatible aliases
-require_owner = require_site_admin
-
-
-def require_privileged(actor: Actor) -> None:
-    if not actor.is_authenticated:
-        raise HTTPException(401, "Authentication required")
-    if not actor.is_privileged:
-        raise HTTPException(403, "Admin or agent permission required")
+def require_browser_user(actor: Actor, action: str = "this action") -> None:
+    require_authenticated(actor)
+    if actor.kind not in ("owner", "friend", "setup_open"):
+        raise HTTPException(403, f"Browser login required for {action}")
 
 
 def owns_project(actor: Actor, project_slug: str) -> bool:
@@ -424,12 +414,6 @@ def owns_project(actor: Actor, project_slug: str) -> bool:
     return project_slug in actor.owned_projects
 
 
-def require_project_owner(actor: Actor, project_slug: str) -> None:
-    require_authenticated(actor)
-    if not owns_project(actor, project_slug):
-        raise HTTPException(403, f"Project owner permission required for '{project_slug}'")
-
-
 def can_create_project(actor: Actor, slug: str = "") -> bool:
     if not actor.is_authenticated:
         return False
@@ -438,8 +422,9 @@ def can_create_project(actor: Actor, slug: str = "") -> bool:
     if actor.kind == "share":
         return False
     if actor.kind == "agent":
-        if actor.scoped_project_slug and slug and actor.scoped_project_slug != slug:
-            return False
+        if actor.scoped_project_slug:
+            if not slug or actor.scoped_project_slug != slug:
+                return False
         return actor.can_create_projects or actor.is_admin_agent
     return actor.is_site_admin or actor.can_create_projects
 
@@ -485,10 +470,11 @@ def can_manage_project(perm: str | None) -> bool:
     return permission_rank(perm) >= PERMISSION_RANK["co_owner"]
 
 
-def _stronger(current: str | None, candidate: str) -> str:
-    cand = candidate if candidate in PERMISSION_RANK else "viewer"
-    if current is None or PERMISSION_RANK[cand] > PERMISSION_RANK.get(current, 0):
-        return cand
+def _stronger(current: str | None, candidate: str) -> str | None:
+    if candidate not in PERMISSION_RANK:
+        return current
+    if current is None or PERMISSION_RANK[candidate] > PERMISSION_RANK.get(current, 0):
+        return candidate
     return current
 
 
@@ -539,7 +525,7 @@ def permission_for_review(actor: Actor, review_row: sqlite3.Row | dict[str, Any]
             matched = True
         elif g.scope_type == "thread" and g.project_slug == proj and tk and g.scope_value == tk:
             matched = True
-        elif g.scope_type == "review" and g.scope_value == rid:
+        elif g.scope_type == "review" and g.scope_value == rid and (not g.project_slug or g.project_slug == proj):
             matched = True
         if matched:
             best = _stronger(best, g.permission)
@@ -571,8 +557,14 @@ def manageable_project_slugs(actor: Actor) -> set[str]:
     return slugs
 
 
-def team_project_slugs(actor: Actor, min_perm: str = "contributor") -> set[str]:
+def team_project_slugs(
+    actor: Actor,
+    min_perm: str = "contributor",
+    conn: sqlite3.Connection | None = None,
+) -> set[str]:
     """Projects where the actor has at least `min_perm` (project-wide or on any dept)."""
+    if actor.kind == "setup_open" and conn is not None:
+        return {r["slug"] for r in conn.execute("SELECT slug FROM projects").fetchall()}
     slugs = set(actor.owned_projects)
     min_r = permission_rank(min_perm)
     for g in actor.grants:
@@ -583,6 +575,79 @@ def team_project_slugs(actor: Actor, min_perm: str = "contributor") -> set[str]:
         elif g.scope_type == "dept" and g.project_slug:
             slugs.add(g.project_slug)
     return slugs
+
+
+def project_owner_id(conn: sqlite3.Connection, project_slug: str) -> int | None:
+    row = conn.execute("SELECT owner_user_id FROM projects WHERE slug = ?", (project_slug,)).fetchone()
+    return row["owner_user_id"] if row else None
+
+
+def review_audience_user_ids(conn: sqlite3.Connection, review: sqlite3.Row | dict[str, Any]) -> set[int]:
+    """Active user IDs who can view a review: project owner + project/dept/thread/review grantees."""
+    proj = review["project_slug"]
+    tk = review["thread_key"] or ""
+    dept = (review["dept"] or "").strip().lower()
+    rid = review["id"]
+    ids: set[int] = set()
+    oid = project_owner_id(conn, proj)
+    if oid:
+        ids.add(oid)
+    rows = conn.execute(
+        """SELECT g.user_id FROM user_grants g
+           JOIN users u ON u.id = g.user_id AND u.active = 1
+           WHERE (g.scope_type = 'project' AND g.scope_value = ?)
+              OR (g.scope_type = 'dept' AND g.project_slug = ? AND LOWER(g.scope_value) = ? AND ? != '')
+              OR (g.scope_type = 'thread' AND g.project_slug = ? AND g.scope_value = ? AND ? != '')
+              OR (g.scope_type = 'review' AND g.scope_value = ? AND (g.project_slug = '' OR g.project_slug = ?))""",
+        (proj, proj, dept, dept, proj, tk, tk, rid, proj),
+    ).fetchall()
+    ids.update(r["user_id"] for r in rows)
+    if oid:
+        ok = conn.execute("SELECT 1 FROM users WHERE id = ? AND active = 1", (oid,)).fetchone()
+        if not ok:
+            ids.discard(oid)
+    return ids
+
+
+def project_team_user_ids(
+    conn: sqlite3.Connection,
+    project_slug: str,
+    dept: str = "",
+    min_perm: str = "contributor",
+) -> set[int]:
+    """Active user IDs with at least `min_perm` on a project (or specific dept within it)."""
+    min_r = permission_rank(min_perm)
+    allowed_perms = [p for p, r in PERMISSION_RANK.items() if r >= min_r]
+    ids: set[int] = set()
+    oid = project_owner_id(conn, project_slug)
+    if oid:
+        ok = conn.execute("SELECT 1 FROM users WHERE id = ? AND active = 1", (oid,)).fetchone()
+        if ok:
+            ids.add(oid)
+    if not allowed_perms:
+        return ids
+    ph = ",".join("?" for _ in allowed_perms)
+    d = (dept or "").strip().lower()
+    if d and d != "unsure":
+        rows = conn.execute(
+            f"""SELECT g.user_id FROM user_grants g
+                JOIN users u ON u.id = g.user_id AND u.active = 1
+                WHERE g.permission IN ({ph})
+                  AND ((g.scope_type = 'project' AND g.scope_value = ?)
+                    OR (g.scope_type = 'dept' AND g.project_slug = ? AND LOWER(g.scope_value) = ?))""",
+            (*allowed_perms, project_slug, project_slug, d),
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            f"""SELECT g.user_id FROM user_grants g
+                JOIN users u ON u.id = g.user_id AND u.active = 1
+                WHERE g.permission IN ({ph})
+                  AND ((g.scope_type = 'project' AND g.scope_value = ?)
+                    OR (g.scope_type = 'dept' AND g.project_slug = ?))""",
+            (*allowed_perms, project_slug, project_slug),
+        ).fetchall()
+    ids.update(r["user_id"] for r in rows)
+    return ids
 
 
 def can_manage_project_slug(actor: Actor, project_slug: str) -> bool:
@@ -629,8 +694,8 @@ def serialize_actor(actor: Actor, conn: sqlite3.Connection) -> dict[str, Any]:
         "owned_projects": sorted(actor.owned_projects),
         "manageable_projects": manageable,
         "team_projects": team_projs,
-        "default_quota_mb": DEFAULT_QUOTA_MB,
-        "max_file_mb": MAX_FILE_MB,
+        "default_quota_mb": db.DEFAULT_QUOTA_MB,
+        "max_file_mb": db.MAX_FILE_MB,
         "user": {
             "id": actor.user_id,
             "username": actor.username,

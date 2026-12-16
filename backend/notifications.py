@@ -17,8 +17,9 @@ from typing import Any, Callable, Iterable
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field
 
-from auth import Actor, require_authenticated, resolve_actor
-from db import get_conn, utc_now
+from auth import Actor, require_authenticated, resolve_actor, review_audience_user_ids
+from db import get_conn, in_chunks, utc_now
+import events
 
 router = APIRouter()
 
@@ -35,8 +36,7 @@ KINDS: dict[str, tuple[str, str]] = {
 KEEP_DAYS = 90
 KEEP_MAX = 300
 
-# app.py plugs in a function that pings the given users' open browsers.
-_push: Callable[[set[int]], None] = lambda _uids: None
+_push: Callable[[set[int]], None] = events.push_notification_ping
 
 
 def set_pusher(fn: Callable[[set[int]], None]) -> None:
@@ -82,28 +82,18 @@ def wants(conn: sqlite3.Connection, user_id: int, kind: str) -> bool:
 
 def review_audience(conn: sqlite3.Connection, review: sqlite3.Row | dict[str, Any]) -> set[int]:
     """Active users who can open the review: the game's owner and everyone with a grant covering it."""
-    ids: set[int] = set()
-    prow = conn.execute("SELECT owner_user_id FROM projects WHERE slug = ?", (review["project_slug"],)).fetchone()
-    if prow and prow["owner_user_id"]:
-        ids.add(prow["owner_user_id"])
-    tk = review["thread_key"] or ""
-    rows = conn.execute(
-        """SELECT user_id FROM user_grants
-           WHERE (scope_type = 'project' AND scope_value = ?)
-              OR (scope_type = 'thread' AND project_slug = ? AND scope_value = ? AND ? != '')
-              OR (scope_type = 'review' AND scope_value = ?)""",
-        (review["project_slug"], review["project_slug"], tk, tk, review["id"]),
-    ).fetchall()
-    ids.update(r["user_id"] for r in rows)
-    return _active(conn, ids)
+    return review_audience_user_ids(conn, review)
 
 
 def _active(conn: sqlite3.Connection, ids: Iterable[int]) -> set[int]:
-    ids = {i for i in ids if i}
-    if not ids:
+    clean = {i for i in ids if i}
+    if not clean:
         return set()
-    ph = ",".join("?" for _ in ids)
-    return {r["id"] for r in conn.execute(f"SELECT id FROM users WHERE active = 1 AND id IN ({ph})", tuple(ids))}
+    out: set[int] = set()
+    for chunk in in_chunks(clean):
+        ph = ",".join("?" for _ in chunk)
+        out.update(r["id"] for r in conn.execute(f"SELECT id FROM users WHERE active = 1 AND id IN ({ph})", tuple(chunk)))
+    return out
 
 
 # ---- Creating ----
@@ -201,7 +191,7 @@ def list_notifications(request: Request, limit: int = 40) -> dict[str, Any]:
 
 
 class ReadIn(BaseModel):
-    ids: list[int] = Field(default_factory=list)
+    ids: list[int] = Field(default_factory=list, max_length=500)
     all: bool = False
 
 
@@ -214,11 +204,13 @@ def mark_read(body: ReadIn, request: Request) -> dict[str, Any]:
             conn.execute(
                 "UPDATE notifications SET read_at = ? WHERE user_id = ? AND read_at IS NULL", (now, actor.user_id)
             )
-        for nid in body.ids:
-            conn.execute(
-                "UPDATE notifications SET read_at = ? WHERE id = ? AND user_id = ? AND read_at IS NULL",
-                (now, nid, actor.user_id),
-            )
+        elif body.ids:
+            for chunk in in_chunks(body.ids):
+                ph = ",".join("?" for _ in chunk)
+                conn.execute(
+                    f"UPDATE notifications SET read_at = ? WHERE user_id = ? AND read_at IS NULL AND id IN ({ph})",
+                    (now, actor.user_id, *chunk),
+                )
         unread = conn.execute(
             "SELECT COUNT(*) FROM notifications WHERE user_id = ? AND read_at IS NULL", (actor.user_id,)
         ).fetchone()[0]

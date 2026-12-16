@@ -64,7 +64,8 @@ class WS:
         assert url.startswith("ws://")
         hostport, path = url[5:].split("/", 1)
         host, port = hostport.split(":")
-        self.sock = socket.create_connection((host, int(port)))
+        self.sock = socket.create_connection((host, int(port)), timeout=30)
+        self.sock.settimeout(30)
         key = base64.b64encode(os.urandom(16)).decode()
         req = (
             f"GET /{path} HTTP/1.1\r\nHost: {hostport}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
@@ -73,11 +74,20 @@ class WS:
         self.sock.sendall(req.encode())
         resp = b""
         while b"\r\n\r\n" not in resp:
-            resp += self.sock.recv(4096)
+            chunk = self.sock.recv(4096)
+            if not chunk:
+                raise ConnectionError("WebSocket handshake closed by peer")
+            resp += chunk
         if b" 101 " not in resp.split(b"\r\n")[0]:
             raise RuntimeError(resp[:200])
         self.buf = resp.split(b"\r\n\r\n", 1)[1]
         self.next_id = 0
+
+    def close(self) -> None:
+        try:
+            self.sock.close()
+        except OSError:
+            pass
 
     def _recv_exact(self, n: int) -> bytes:
         while len(self.buf) < n:
@@ -88,11 +98,10 @@ class WS:
         out, self.buf = self.buf[:n], self.buf[n:]
         return out
 
-    def send(self, obj: dict) -> None:
-        data = json.dumps(obj).encode()
+    def _send_frame(self, opcode: int, data: bytes) -> None:
         mask = os.urandom(4)
         n = len(data)
-        head = bytes([0x81])
+        head = bytes([0x80 | (opcode & 0x0F)])
         if n < 126:
             head += bytes([0x80 | n])
         elif n < 65536:
@@ -101,16 +110,28 @@ class WS:
             head += bytes([0x80 | 127]) + struct.pack(">Q", n)
         self.sock.sendall(head + mask + bytes(b ^ mask[i % 4] for i, b in enumerate(data)))
 
+    def send(self, obj: dict) -> None:
+        self._send_frame(0x1, json.dumps(obj).encode())
+
     def recv(self) -> dict:
         payload = b""
         while True:
             b1, b2 = self._recv_exact(2)
+            opcode = b1 & 0x0F
             n = b2 & 0x7F
             if n == 126:
                 n = struct.unpack(">H", self._recv_exact(2))[0]
             elif n == 127:
                 n = struct.unpack(">Q", self._recv_exact(8))[0]
-            payload += self._recv_exact(n)
+            frame_data = self._recv_exact(n)
+            if opcode == 0x9:  # Ping -> reply Pong
+                self._send_frame(0xA, frame_data)
+                continue
+            if opcode == 0xA:  # Pong
+                continue
+            if opcode == 0x8:  # Close
+                raise ConnectionError("WebSocket closed by server")
+            payload += frame_data
             if b1 & 0x80:
                 return json.loads(payload)
 
@@ -137,6 +158,15 @@ def main() -> None:
     ap.add_argument("--wait", type=float, default=2.5)
     args = ap.parse_args()
 
+    base = args.base.rstrip("/")
+    chrome_bin = (
+        shutil.which("google-chrome")
+        or shutil.which("chromium")
+        or shutil.which("chromium-browser")
+    )
+    if not chrome_bin:
+        raise RuntimeError("Could not find google-chrome or chromium in PATH")
+
     pages = json.loads(Path(args.pages).read_text())
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
@@ -144,7 +174,7 @@ def main() -> None:
     profile = tempfile.mkdtemp(prefix="rh-shots-")
     chrome = subprocess.Popen(
         [
-            shutil.which("google-chrome") or "google-chrome",
+            chrome_bin,
             "--headless=new",
             f"--remote-debugging-port={port}",
             f"--user-data-dir={profile}",
@@ -155,18 +185,24 @@ def main() -> None:
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     )
+    ws: WS | None = None
     try:
+        page = None
         for _ in range(50):
             try:
-                tabs = json.load(urllib.request.urlopen(f"http://127.0.0.1:{port}/json"))
-                page = next(t for t in tabs if t["type"] == "page")
-                break
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/json", timeout=2) as resp:
+                    tabs = json.load(resp)
+                page = next((t for t in tabs if t.get("type") == "page"), None)
+                if page:
+                    break
             except Exception:
                 time.sleep(0.2)
+        if not page:
+            raise RuntimeError(f"Chrome DevTools page target did not become ready on port {port}")
         ws = WS(page["webSocketDebuggerUrl"])
         ws.call("Page.enable")
         ws.call("Network.enable")
-        ws.call("Network.setCookie", name="rh_session", value=args.cookie, url=args.base, path="/")
+        ws.call("Network.setCookie", name="rh_session", value=args.cookie, url=base, path="/")
         ws.call(
             "Network.setUserAgentOverride",
             userAgent="Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Mobile/15E148 Safari/604.1",
@@ -176,7 +212,8 @@ def main() -> None:
         for w in [int(x) for x in args.widths.split(",")]:
             for p in pages:
                 ws.call("Emulation.setDeviceMetricsOverride", width=w, height=args.height, deviceScaleFactor=2, mobile=True)
-                ws.call("Page.navigate", url=args.base + p["path"])
+                path = p["path"] if str(p["path"]).startswith("/") else f"/{p['path']}"
+                ws.call("Page.navigate", url=base + path)
                 time.sleep(args.wait)
                 for act in p.get("actions", []):
                     ws.call("Runtime.evaluate", expression=act, awaitPromise=True)
@@ -192,6 +229,8 @@ def main() -> None:
                       + (f"; {len(ov['items'])} element(s) stick out, widest: {ov['items'][0]}" if ov["items"] else ""))
         (out / "report.json").write_text(json.dumps(report, indent=1))
     finally:
+        if ws is not None:
+            ws.close()
         chrome.terminate()
         try:
             chrome.wait(5)

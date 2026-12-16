@@ -39,7 +39,7 @@ import {
 } from 'lucide-react'
 import type {
   AuthState,
-  ShareableMedia,
+  CommunitySeed,
   DecisionItem,
   ProjectOverviewPayload,
   ProjectSummary,
@@ -48,6 +48,7 @@ import type {
 } from './types'
 import {
   api,
+  canCommentPerm,
   canContributePerm,
   canDecidePerm,
   formatBytes,
@@ -56,6 +57,7 @@ import {
   formatStatusLabel,
   statusPillClass,
 } from './api'
+import { copyTextToClipboard, errorMessage } from './utils'
 import { ReviewDetail } from './components/ReviewDetail'
 import { communitySeedFor, shareablesFor } from './communityShare'
 import { CommunityComposer, CommunityView } from './components/CommunityView'
@@ -162,6 +164,14 @@ function QuickDecisionCard({
   const [saving, setSaving] = useState(false)
   const [err, setErr] = useState('')
 
+  useEffect(() => {
+    setChoice(initChoice)
+    setOther('')
+    setComment('')
+    setPowWow(false)
+    setErr('')
+  }, [item.id, initChoice])
+
   const submit = async () => {
     const ans = powWow ? 'POW WOW' : choice === '__other' ? other.trim() : choice
     if (!powWow && !ans) return
@@ -171,7 +181,7 @@ function QuickDecisionCard({
       await api.answerDecision(item.id, { answer: ans, comment: comment.trim(), pow_wow: powWow })
       onAnswered(powWow ? 'Moved to Pow Wow queue' : 'Decision saved')
     } catch (ex) {
-      setErr(String(ex))
+      setErr(errorMessage(ex, 'Could not save decision.'))
     } finally {
       setSaving(false)
     }
@@ -270,7 +280,11 @@ function QuickDecisionCard({
           <input type="checkbox" checked={powWow} onChange={(e) => setPowWow(e.target.checked)} />
           Pow Wow
         </label>
-        <button className="btn primary sm" disabled={saving || (!powWow && !choice && !other.trim())} onClick={submit}>
+        <button
+          className="btn primary sm"
+          disabled={saving || (!powWow && (choice === '__other' ? !other.trim() : !choice))}
+          onClick={submit}
+        >
           {saving ? 'Saving…' : 'Save'} <ArrowRight size={12} />
         </button>
       </div>
@@ -294,6 +308,7 @@ export default function App() {
   const [shareError, setShareError] = useState('')
 
   const [projects, setProjects] = useState<ProjectSummary[]>([])
+  const [projectsLoaded, setProjectsLoaded] = useState(false)
   const [projectSlug, setProjectSlug] = useState<string>(initialRoute.projectSlug)
   const [view, setView] = useState<ViewId>(initialRoute.view)
   const [selectedReviewId, setSelectedReviewId] = useState<string | null>(initialRoute.selectedReviewId)
@@ -336,7 +351,7 @@ export default function App() {
   const [communityRefreshKey, setCommunityRefreshKey] = useState(0)
   const [composer, setComposer] = useState<{
     open: boolean
-    seed?: { title?: string; game?: string; reviewMedia?: ShareableMedia[] }
+    seed?: CommunitySeed
   }>({ open: false })
   const [ticketModalCtx, setTicketModalCtx] = useState<{
     open: boolean
@@ -351,6 +366,9 @@ export default function App() {
   projectSlugRef.current = projectSlug
   const isPopStateRef = useRef(false)
   const hasMountedRef = useRef(false)
+  const workspaceSeqRef = useRef(0)
+  const workspaceAbortRef = useRef<AbortController | null>(null)
+  const sseConnectedOnceRef = useRef(false)
 
   const flash = useCallback((msg: string, actionLabel?: string, onAction?: () => void) => {
     const obj = { msg, actionLabel, onAction }
@@ -441,14 +459,14 @@ export default function App() {
 
   // If user switches to a friend's game while on a team-only view, switch cleanly to reviews
   useEffect(() => {
-    if (!isSignedIn || !projectSlug) return
+    if (!isSignedIn || !projectSlug || !projectsLoaded) return
     if (!isActiveProjectTeam && (view === 'needs' || view === 'board')) {
       setView('reviews')
     }
     if (!canManageAccess && view === 'admin') {
       setView('reviews')
     }
-  }, [isSignedIn, projectSlug, isActiveProjectTeam, canManageAccess, view])
+  }, [isSignedIn, projectSlug, projectsLoaded, isActiveProjectTeam, canManageAccess, view])
 
   // Real browser history (pushState + popstate so Back/Forward work naturally!)
   useEffect(() => {
@@ -478,6 +496,10 @@ export default function App() {
       setSelectedReviewId(r.selectedReviewId)
       setDeptFilter(r.deptFilter)
       setTriage(false)
+      // Ensure the flag cannot get stuck true if popped state matched current React state
+      Promise.resolve().then(() => {
+        isPopStateRef.current = false
+      })
     }
     window.addEventListener('popstate', onPop)
     return () => window.removeEventListener('popstate', onPop)
@@ -488,31 +510,38 @@ export default function App() {
     try {
       const res = await api.getProjects()
       setProjects(res.projects)
+      setProjectsLoaded(true)
       setProjectSlug((cur) => {
         if (cur && (cur === 'all' || res.projects.some((p) => p.slug === cur))) return cur
         return res.projects[0]?.slug || (isSiteAdmin ? 'all' : '')
       })
       setConnectionErr('')
     } catch (ex) {
-      setConnectionErr(`Cannot reach Review Hub API: ${ex}`)
+      setConnectionErr(`Cannot reach Review Hub API: ${errorMessage(ex, 'Connection failed')}`)
     }
   }, [isSignedIn, isSiteAdmin])
 
   const loadWorkspace = useCallback(
     async (slug: string) => {
       if (!slug || !isSignedIn) return
+      const seq = ++workspaceSeqRef.current
+      workspaceAbortRef.current?.abort()
+      const ctrl = new AbortController()
+      workspaceAbortRef.current = ctrl
       try {
         const [ov, rv, tk] = await Promise.all([
-          api.getOverview(slug).catch(() => null),
-          api.getReviews({ project: slug }),
+          api.getOverview(slug, ctrl.signal).catch(() => null),
+          api.getReviews({ project: slug }, ctrl.signal),
           api.getTickets(slug).catch(() => ({ tickets: [] as TicketItem[] })),
         ])
-        if (ov) setOverview(ov)
+        if (seq !== workspaceSeqRef.current || ctrl.signal.aborted) return
+        setOverview(ov)
         setReviews(rv.reviews)
         setTickets(tk.tickets)
         setConnectionErr('')
       } catch (ex) {
-        setConnectionErr(`Workspace sync failed: ${ex}`)
+        if (ctrl.signal.aborted || seq !== workspaceSeqRef.current) return
+        setConnectionErr(`Workspace sync failed: ${errorMessage(ex, 'Request failed')}`)
       }
     },
     [isSignedIn],
@@ -524,12 +553,42 @@ export default function App() {
 
   useEffect(() => {
     if (isSignedIn && projectSlug) loadWorkspace(projectSlug)
+    return () => {
+      workspaceAbortRef.current?.abort()
+    }
   }, [isSignedIn, projectSlug, loadWorkspace])
 
-  // Single persistent SSE connection with real connection status & incoming review toast
+  const loadProjectsRef = useRef(loadProjects)
+  loadProjectsRef.current = loadProjects
+  const loadWorkspaceRef = useRef(loadWorkspace)
+  loadWorkspaceRef.current = loadWorkspace
+  const flashRef = useRef(flash)
+  flashRef.current = flash
+
+  // Single persistent SSE connection with debounced reloads & reconnect notification sync
   useEffect(() => {
     if (!isSignedIn) return
     setSseStatus('connecting')
+    sseConnectedOnceRef.current = false
+    let reloadTimer: number | null = null
+    let pendingWorkspaceReload = false
+
+    const scheduleReload = (needsWorkspace: boolean) => {
+      if (needsWorkspace) pendingWorkspaceReload = true
+      if (reloadTimer !== null) return
+      reloadTimer = window.setTimeout(() => {
+        reloadTimer = null
+        const doWorkspace = pendingWorkspaceReload
+        pendingWorkspaceReload = false
+        loadProjectsRef.current()
+        if (doWorkspace) {
+          if (projectSlugRef.current) loadWorkspaceRef.current(projectSlugRef.current)
+          setBoardRefreshKey((n) => n + 1)
+          setDetailRefreshKey((n) => n + 1)
+        }
+      }, 250)
+    }
+
     const es = new EventSource('/api/events')
     es.onopen = () => setSseStatus('connected')
     es.onerror = () => setSseStatus('error')
@@ -538,6 +597,11 @@ export default function App() {
         const msg = JSON.parse(ev.data)
         if (msg.type === 'connected') {
           setSseStatus('connected')
+          if (sseConnectedOnceRef.current) {
+            setNotifRefreshKey((n) => n + 1)
+            scheduleReload(true)
+          }
+          sseConnectedOnceRef.current = true
           return
         }
         if (msg.type === 'community_updated') {
@@ -549,12 +613,14 @@ export default function App() {
           return
         }
         if (msg.type) {
-          loadProjects()
-          if (projectSlugRef.current) loadWorkspace(projectSlugRef.current)
-          setBoardRefreshKey((n) => n + 1)
-          setDetailRefreshKey((n) => n + 1)
+          const relevantToCurrent =
+            !msg.project_slug ||
+            !projectSlugRef.current ||
+            projectSlugRef.current === 'all' ||
+            msg.project_slug === projectSlugRef.current
+          scheduleReload(relevantToCurrent)
           if (msg.type === 'review_created' && msg.review_id) {
-            flash(`New review: ${msg.title || msg.review_id}`, 'Open →', () => {
+            flashRef.current(`New review: ${msg.title || msg.review_id}`, 'Open →', () => {
               if (msg.project_slug && projectSlugRef.current !== 'all') {
                 setProjectSlug(msg.project_slug)
               }
@@ -567,11 +633,15 @@ export default function App() {
         // ignore keepalives
       }
     }
-    return () => es.close()
-  }, [isSignedIn, loadProjects, loadWorkspace, flash])
+    return () => {
+      if (reloadTimer !== null) window.clearTimeout(reloadTimer)
+      es.close()
+    }
+  }, [isSignedIn])
 
-  // Global Cmd+K / Ctrl+K command palette shortcut
+  // Global Cmd+K / Ctrl+K command palette shortcut (only when signed in & owner)
   useEffect(() => {
+    if (!isSignedIn || !isActiveProjectOwner) return
     const onKey = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault()
@@ -580,7 +650,17 @@ export default function App() {
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [])
+  }, [isSignedIn, isActiveProjectOwner])
+
+  // Escape closes ticket screenshot preview modal
+  useEffect(() => {
+    if (!previewTicketShot) return
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setPreviewTicketShot(null)
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [previewTicketShot])
 
   const projectName =
     projectSlug === 'all' ? 'My Games' : activeProject?.name || overview?.project.name || projectSlug || 'Review Hub'
@@ -646,21 +726,25 @@ export default function App() {
 
   const handleTriageNext = async () => {
     if (!projectSlug) return
-    const ov = await api.getOverview(projectSlug)
-    setOverview(ov)
-    const remaining = ov.reviews_waiting.filter((r) => r.id !== selectedReviewId)
-    const unskipped = remaining.filter((r) => !triageSkipped.includes(r.id))
-    const next = unskipped[0] || remaining[0]
-    if (next) {
-      setSelectedReviewId(next.id)
-    } else {
-      setSelectedReviewId(null)
-      setTriage(false)
-      setTriageSkipped([])
-      setView('needs')
-      flash('Triage queue cleared!')
+    try {
+      const ov = await api.getOverview(projectSlug)
+      setOverview(ov)
+      const remaining = ov.reviews_waiting.filter((r) => r.id !== selectedReviewId)
+      const unskipped = remaining.filter((r) => !triageSkipped.includes(r.id))
+      const next = unskipped[0] || remaining[0]
+      if (next) {
+        setSelectedReviewId(next.id)
+      } else {
+        setSelectedReviewId(null)
+        setTriage(false)
+        setTriageSkipped([])
+        setView('needs')
+        flash('Triage queue cleared!')
+      }
+      loadProjects()
+    } catch (ex) {
+      flash(errorMessage(ex, 'Could not load next review.'))
     }
-    loadProjects()
   }
 
   const handleTriageSkip = () => {
@@ -687,12 +771,8 @@ export default function App() {
       `Pow wow on review ${r.id} (${r.title}):`,
       ...(pwQs.length ? pwQs : ['(Flagged for discussion)']),
     ].join('\n')
-    try {
-      await navigator.clipboard.writeText(text)
-      flash('Pow Wow prompt copied to clipboard')
-    } catch {
-      flash('Could not copy to clipboard')
-    }
+    const ok = await copyTextToClipboard(text)
+    flash(ok ? 'Pow Wow prompt copied to clipboard' : 'Could not copy to clipboard')
   }
 
   const agents = useMemo(
@@ -799,12 +879,26 @@ export default function App() {
   }
 
   const handleLogout = async () => {
+    workspaceAbortRef.current?.abort()
     await api.logout().catch(() => {})
     setProjects([])
+    setProjectsLoaded(false)
+    setProjectSlug('')
     setReviews([])
     setTickets([])
     setOverview(null)
     setSelectedReviewId(null)
+    setDeptFilter('')
+    setTriage(false)
+    setTriageSkipped([])
+    setPasswordOpen(false)
+    setPasswordLater(false)
+    setDevicesOpen(false)
+    setPaletteOpen(false)
+    setComposer({ open: false })
+    setTicketModalCtx({ open: false })
+    setPreviewTicketShot(null)
+    setConnectionErr('')
     const me = await api.getMe().catch(() => null)
     setAuth(me)
   }
@@ -1062,7 +1156,7 @@ export default function App() {
                   : view === 'reviews'
                     ? deptFilter
                       ? `Reviews: ${deptName(deptFilter)}`
-                      : isActiveProjectOwner
+                      : isActiveProjectTeam
                         ? 'All Reviews'
                         : 'Shared Reviews'
                     : view === 'community'
@@ -1073,7 +1167,7 @@ export default function App() {
                         ? isSiteAdmin
                           ? 'Admin & Sharing'
                           : 'My Games & Keys'
-                        : isActiveProjectOwner
+                        : isActiveProjectTeam
                           ? 'Tickets & Ideas'
                           : 'My Ideas'}
             </strong>
@@ -1131,6 +1225,7 @@ export default function App() {
 
         {selectedReviewId ? (
           <ReviewDetail
+            key={selectedReviewId}
             reviewId={selectedReviewId}
             projectName={projectName}
             deptName={deptName}
@@ -1233,8 +1328,8 @@ export default function App() {
                             <button
                               className="btn ghost sm"
                               onClick={async () => {
-                                await navigator.clipboard.writeText(`Pow wow on ${d.ref_id || d.title}: ${d.title}`).catch(() => {})
-                                flash('Pow Wow prompt copied')
+                                const ok = await copyTextToClipboard(`Pow wow on ${d.ref_id || d.title}: ${d.title}`)
+                                flash(ok ? 'Pow Wow prompt copied' : 'Could not copy to clipboard')
                               }}
                               title="Copy prompt for chat"
                             >
@@ -1243,8 +1338,12 @@ export default function App() {
                             <button
                               className="btn ghost sm"
                               onClick={async () => {
-                                await api.answerDecision(d.id, { answer: 'Resolved in chat', resolve: true })
-                                refreshAll('Marked Pow Wow resolved')
+                                try {
+                                  await api.answerDecision(d.id, { answer: 'Resolved in chat', resolve: true })
+                                  refreshAll('Marked Pow Wow resolved')
+                                } catch (ex) {
+                                  flash(errorMessage(ex, 'Could not resolve Pow Wow.'))
+                                }
                               }}
                             >
                               Mark resolved
@@ -1281,8 +1380,12 @@ export default function App() {
                             <button
                               className="btn ghost sm"
                               onClick={async () => {
-                                await api.updateReview(r.id, { status: 'approved' })
-                                refreshAll('Marked Pow Wow review resolved')
+                                try {
+                                  await api.updateReview(r.id, { status: 'approved' })
+                                  refreshAll('Marked Pow Wow review resolved')
+                                } catch (ex) {
+                                  flash(errorMessage(ex, 'Could not resolve review.'))
+                                }
                               }}
                             >
                               Mark resolved
@@ -1861,7 +1964,7 @@ export default function App() {
                                   targetType="ticket"
                                   targetId={t.id}
                                   replies={t.replies ?? []}
-                                  canReply={auth.kind === 'owner' || auth.kind === 'friend'}
+                                  canReply={(auth.kind === 'owner' || auth.kind === 'friend') && canCommentPerm(activePerm)}
                                   isOwner={isActiveProjectOwner}
                                   currentUserId={auth.user?.id ?? null}
                                   onChanged={(msg) => refreshAll(msg)}
@@ -1887,8 +1990,12 @@ export default function App() {
                                     className={`inline-select ${t.priority === 'now' ? 'red' : ''}`}
                                     value={t.priority}
                                     onChange={async (e) => {
-                                      await api.updateTicket(t.id, { priority: e.target.value })
-                                      refreshAll('Updated ticket priority')
+                                      try {
+                                        await api.updateTicket(t.id, { priority: e.target.value })
+                                        refreshAll('Updated ticket priority')
+                                      } catch (ex) {
+                                        flash(errorMessage(ex, 'Could not update priority.'))
+                                      }
                                     }}
                                   >
                                     <option value="now">now</option>
@@ -1908,8 +2015,12 @@ export default function App() {
                                       <button
                                         className="btn primary sm"
                                         onClick={async () => {
-                                          await api.forwardTicket(t.id)
-                                          refreshAll('Friend idea sent to AI agent inbox')
+                                          try {
+                                            await api.forwardTicket(t.id)
+                                            refreshAll('Friend idea sent to AI agent inbox')
+                                          } catch (ex) {
+                                            flash(errorMessage(ex, 'Could not forward idea.'))
+                                          }
                                         }}
                                         title="Forward this friend's idea to your AI agents (/api/inbox)"
                                       >
@@ -1923,8 +2034,12 @@ export default function App() {
                                     className={`inline-select ${statusPillClass(t.status)}`}
                                     value={t.status}
                                     onChange={async (e) => {
-                                      await api.updateTicket(t.id, { status: e.target.value })
-                                      refreshAll('Updated ticket status')
+                                      try {
+                                        await api.updateTicket(t.id, { status: e.target.value })
+                                        refreshAll('Updated ticket status')
+                                      } catch (ex) {
+                                        flash(errorMessage(ex, 'Could not update status.'))
+                                      }
                                     }}
                                   >
                                     <option value="inbox">inbox (agent)</option>
@@ -1945,8 +2060,12 @@ export default function App() {
                                     title="Delete ticket"
                                     onClick={async () => {
                                       if (!window.confirm(`Delete ticket ${t.id}?`)) return
-                                      await api.deleteTicket(t.id)
-                                      refreshAll('Ticket deleted')
+                                      try {
+                                        await api.deleteTicket(t.id)
+                                        refreshAll('Ticket deleted')
+                                      } catch (ex) {
+                                        flash(errorMessage(ex, 'Could not delete ticket.'))
+                                      }
                                     }}
                                   >
                                     <Trash2 size={13} />

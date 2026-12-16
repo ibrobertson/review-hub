@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { ArrowLeft, Bell, BellOff, Check, Settings } from 'lucide-react'
 import { api, formatRelativeTime } from '../api'
 import type { NotificationItem, NotificationPrefs } from '../types'
+import { errorMessage } from '../utils'
 
 interface Props {
   /** Bumped when the server says this person has a new notification. */
@@ -17,13 +18,17 @@ export function NotificationBell({ refreshKey, onOpen }: Props) {
   const [enabled, setEnabled] = useState(true)
   const [showSettings, setShowSettings] = useState(false)
   const [prefs, setPrefs] = useState<NotificationPrefs | null>(null)
+  const [savingPrefs, setSavingPrefs] = useState(false)
   const [err, setErr] = useState('')
   const boxRef = useRef<HTMLDivElement>(null)
+  const loadSeqRef = useRef(0)
 
   const load = useCallback(() => {
+    const seq = ++loadSeqRef.current
     api
       .listNotifications()
       .then((r) => {
+        if (seq !== loadSeqRef.current) return
         setItems(r.notifications)
         setUnread(r.unread)
         setEnabled(r.enabled)
@@ -58,35 +63,47 @@ export function NotificationBell({ refreshKey, onOpen }: Props) {
     try {
       setPrefs(await api.getNotificationPrefs())
     } catch (ex) {
-      setErr(ex instanceof Error ? ex.message.replace(/^\d{3}: /, '') : 'Could not load settings.')
+      setErr(errorMessage(ex, 'Could not load settings.'))
     }
   }
 
   const savePrefs = async (change: { enabled?: boolean; kinds?: Record<string, boolean> }) => {
+    if (savingPrefs) return
+    setSavingPrefs(true)
     setErr('')
     try {
       const next = await api.saveNotificationPrefs(change)
       setPrefs(next)
       setEnabled(next.enabled)
     } catch (ex) {
-      setErr(ex instanceof Error ? ex.message.replace(/^\d{3}: /, '') : 'Could not save.')
+      setErr(errorMessage(ex, 'Could not save.'))
+    } finally {
+      setSavingPrefs(false)
     }
   }
 
-  const click = async (n: NotificationItem) => {
-    if (!n.read) {
-      const r = await api.markNotificationsRead({ ids: [n.id] }).catch(() => null)
-      if (r) setUnread(r.unread)
-      setItems((cur) => cur.map((x) => (x.id === n.id ? { ...x, read: true } : x)))
-    }
+  const click = (n: NotificationItem) => {
     setOpen(false)
     onOpen(n)
+    if (!n.read) {
+      api
+        .markNotificationsRead({ ids: [n.id] })
+        .then((r) => {
+          setUnread(r.unread)
+          setItems((cur) => cur.map((x) => (x.id === n.id ? { ...x, read: true } : x)))
+        })
+        .catch(() => {})
+    }
   }
 
   const markAll = async () => {
-    const r = await api.markNotificationsRead({ all: true }).catch(() => null)
-    if (r) setUnread(r.unread)
-    setItems((cur) => cur.map((x) => ({ ...x, read: true })))
+    try {
+      const r = await api.markNotificationsRead({ all: true })
+      setUnread(r.unread)
+      setItems((cur) => cur.map((x) => ({ ...x, read: true })))
+    } catch (ex) {
+      setErr(errorMessage(ex, 'Could not mark notifications read.'))
+    }
   }
 
   return (
@@ -95,9 +112,10 @@ export function NotificationBell({ refreshKey, onOpen }: Props) {
         type="button"
         className="btn ghost notif-bell"
         onClick={() => {
-          setOpen((o) => !o)
+          const next = !open
+          setOpen(next)
           setShowSettings(false)
-          if (!open) load()
+          if (next) load()
         }}
         title={enabled ? 'Notifications' : 'Notifications are off'}
         aria-label={unread ? `Notifications, ${unread} unread` : 'Notifications'}
@@ -125,6 +143,7 @@ export function NotificationBell({ refreshKey, onOpen }: Props) {
                       <input
                         type="checkbox"
                         checked={prefs.enabled}
+                        disabled={savingPrefs}
                         onChange={(e) => savePrefs({ enabled: e.target.checked })}
                       />
                       <span>
@@ -137,7 +156,7 @@ export function NotificationBell({ refreshKey, onOpen }: Props) {
                         <input
                           type="checkbox"
                           checked={k.on}
-                          disabled={!prefs.enabled}
+                          disabled={!prefs.enabled || savingPrefs}
                           onChange={(e) => savePrefs({ kinds: { [k.key]: e.target.checked } })}
                         />
                         <span>
@@ -170,6 +189,11 @@ export function NotificationBell({ refreshKey, onOpen }: Props) {
                   </button>
                 </span>
               </div>
+              {err && (
+                <div role="alert" style={{ color: 'var(--red)', fontSize: 12, padding: '6px 12px' }}>
+                  {err}
+                </div>
+              )}
               {!enabled && (
                 <div className="notif-off">
                   Notifications are off.{' '}

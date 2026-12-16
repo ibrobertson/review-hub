@@ -22,6 +22,7 @@ import {
 } from 'lucide-react'
 import { api, formatBytes, formatRelativeTime } from '../api'
 import type { AuthState, CommunityFeed, CommunityPost, CommunitySeed, ShareableMedia } from '../types'
+import { errorMessage, safeHttpUrl } from '../utils'
 import { MarkdownView } from './MarkdownView'
 import { loadModelViewer } from '../modelViewer'
 
@@ -35,9 +36,6 @@ const KIND_FILTERS: [string, string][] = [
   ['code', 'Code & docs'],
   ['link', 'Links'],
 ]
-
-const errText = (ex: unknown, fallback: string) =>
-  ex instanceof Error ? ex.message.replace(/^\d{3}: /, '') : fallback
 
 function coverOf(post: CommunityPost) {
   return post.files.find((f) => f.thumb_url) || null
@@ -58,10 +56,20 @@ function KindIcon({ kind, size = 30 }: { kind: string; size?: number }) {
 function TextFile({ url, filename, markdown }: { url: string; filename: string; markdown: boolean }) {
   const [text, setText] = useState<string | null>(null)
   useEffect(() => {
+    let active = true
+    setText(null)
     fetch(url, { credentials: 'same-origin' })
       .then((r) => (r.ok ? r.text() : Promise.reject(new Error(String(r.status)))))
-      .then((t) => setText(t.length > 200_000 ? `${t.slice(0, 200_000)}\n…(truncated, open the file for the rest)` : t))
-      .catch(() => setText('Could not load the file.'))
+      .then((t) => {
+        if (!active) return
+        setText(t.length > 200_000 ? `${t.slice(0, 200_000)}\n…(truncated, open the file for the rest)` : t)
+      })
+      .catch(() => {
+        if (active) setText('Could not load the file.')
+      })
+    return () => {
+      active = false
+    }
   }, [url])
   return (
     <div className="community-textfile">
@@ -100,17 +108,22 @@ export function CommunityView({
   const [author, setAuthor] = useState('')
   const [feed, setFeed] = useState<CommunityFeed | null>(null)
   const [more, setMore] = useState<CommunityPost[]>([])
+  const [loadingMore, setLoadingMore] = useState(false)
   const [err, setErr] = useState('')
   const [openId, setOpenId] = useState<string | null>(null)
+  const loadSeqRef = useRef(0)
 
   const load = useCallback(async () => {
+    const seq = ++loadSeqRef.current
     try {
       const res = await api.listCommunity({ kind, author })
+      if (seq !== loadSeqRef.current) return
       setFeed(res)
       setMore([])
       setErr('')
     } catch (ex) {
-      setErr(errText(ex, 'Could not load the Community Hub.'))
+      if (seq !== loadSeqRef.current) return
+      setErr(errorMessage(ex, 'Could not load the Community Hub.'))
     }
   }, [kind, author])
 
@@ -120,11 +133,24 @@ export function CommunityView({
 
   const posts = [...(feed?.posts || []), ...more]
   const loadMore = async () => {
+    if (loadingMore) return
     const last = posts[posts.length - 1]
-    if (!last) return
-    const res = await api.listCommunity({ kind, author, before: last.created_at })
-    setMore((m) => [...m, ...res.posts])
-    setFeed((f) => (f ? { ...f, has_more: res.has_more } : f))
+    const cursor = feed?.next_cursor || last?.created_at
+    if (!cursor) return
+    const seq = loadSeqRef.current
+    setLoadingMore(true)
+    setErr('')
+    try {
+      const res = await api.listCommunity({ kind, author, before: cursor })
+      if (seq !== loadSeqRef.current) return
+      setMore((m) => [...m, ...res.posts])
+      setFeed((f) => (f ? { ...f, has_more: res.has_more, next_cursor: res.next_cursor } : f))
+    } catch (ex) {
+      if (seq !== loadSeqRef.current) return
+      setErr(errorMessage(ex, 'Could not load older posts.'))
+    } finally {
+      if (seq === loadSeqRef.current) setLoadingMore(false)
+    }
   }
 
   return (
@@ -184,49 +210,53 @@ export function CommunityView({
             const cover = coverOf(p)
             const hasDemo = p.files.some((f) => f.kind === 'demo')
             return (
-              <button key={p.id} className="community-card" onClick={() => setOpenId(p.id)}>
-                <div className="community-cover">
-                  {cover ? (
-                    <img src={cover.thumb_url} alt="" loading="lazy" />
-                  ) : hasDemo ? (
-                    <Gamepad2 size={34} />
-                  ) : p.files[0] ? (
-                    <div className="community-cover-file">
-                      <KindIcon kind={p.files[0].kind} />
-                      <span>{p.files[0].filename}</span>
+              <div key={p.id} className="community-card">
+                <button type="button" className="community-card-open" onClick={() => setOpenId(p.id)}>
+                  <div className="community-cover">
+                    {cover ? (
+                      <img src={cover.thumb_url} alt="" loading="lazy" />
+                    ) : hasDemo ? (
+                      <Gamepad2 size={34} />
+                    ) : p.files[0] ? (
+                      <div className="community-cover-file">
+                        <KindIcon kind={p.files[0].kind} />
+                        <span>{p.files[0].filename}</span>
+                      </div>
+                    ) : (
+                      <KindIcon kind="link" />
+                    )}
+                    <div className="community-badges">
+                      {p.kinds.includes('demo') && (
+                        <span className="pill green">
+                          <Play size={10} /> Playable
+                        </span>
+                      )}
+                      {p.kinds.includes('video') && (
+                        <span className="pill blue">
+                          <Film size={10} /> Video
+                        </span>
+                      )}
+                      {p.kinds.includes('audio') && <span className="pill">Audio</span>}
+                      {p.kinds.includes('model') && <span className="pill">3D</span>}
+                      {(p.kinds.includes('code') || p.kinds.includes('doc')) && <span className="pill">Code / doc</span>}
+                      {p.files.length > 1 && <span className="pill">{p.files.length} files</span>}
                     </div>
-                  ) : (
-                    <KindIcon kind="link" />
-                  )}
-                  <div className="community-badges">
-                    {p.kinds.includes('demo') && (
-                      <span className="pill green">
-                        <Play size={10} /> Playable
-                      </span>
-                    )}
-                    {p.kinds.includes('video') && (
-                      <span className="pill blue">
-                        <Film size={10} /> Video
-                      </span>
-                    )}
-                    {p.kinds.includes('audio') && <span className="pill">Audio</span>}
-                    {p.kinds.includes('model') && <span className="pill">3D</span>}
-                    {(p.kinds.includes('code') || p.kinds.includes('doc')) && <span className="pill">Code / doc</span>}
-                    {p.files.length > 1 && <span className="pill">{p.files.length} files</span>}
                   </div>
-                </div>
+                  <div className="community-card-title">
+                    <div className="row-title">{p.title}</div>
+                  </div>
+                </button>
                 <div className="community-card-body">
-                  <div className="row-title">{p.title}</div>
                   <div className="row-meta">
-                    <span
+                    <button
+                      type="button"
                       className="community-author"
-                      onClick={(e) => {
-                        e.stopPropagation()
+                      onClick={() => {
                         if (p.author_username) setAuthor(p.author_username)
                       }}
                     >
                       {p.author_name}
-                    </span>
+                    </button>
                     {p.game && <span>· {p.game}</span>}
                     <span>· {formatRelativeTime(p.created_at)}</span>
                     {p.comment_count > 0 && (
@@ -236,15 +266,15 @@ export function CommunityView({
                     )}
                   </div>
                 </div>
-              </button>
+              </div>
             )
           })}
         </div>
       )}
       {feed?.has_more && (
         <div style={{ display: 'flex', justifyContent: 'center', marginTop: 16 }}>
-          <button className="btn" onClick={loadMore}>
-            Show older posts
+          <button type="button" className="btn" onClick={loadMore} disabled={loadingMore}>
+            {loadingMore ? 'Loading…' : 'Show older posts'}
           </button>
         </div>
       )}
@@ -291,7 +321,13 @@ function DemoPlayer({ url, filename }: { url: string; filename: string }) {
         allowFullScreen
       />
       <div className="demo-bar">
-        <button className="btn sm" onClick={() => frame.current?.requestFullscreen?.()}>
+        <button
+          type="button"
+          className="btn sm"
+          onClick={() => {
+            frame.current?.requestFullscreen?.()?.catch(() => {})
+          }}
+        >
           <Maximize2 size={12} /> Fullscreen
         </button>
         <a className="btn sm" href={url} target="_blank" rel="noopener noreferrer">
@@ -328,47 +364,90 @@ function PostViewer({
   const [busy, setBusy] = useState(false)
 
   useEffect(() => {
+    let active = true
+    setErr('')
     api
       .getCommunityPost(postId)
-      .then((r) => setPost(r.post))
-      .catch((ex) => setErr(errText(ex, 'Could not load the post.')))
+      .then((r) => {
+        if (active) setPost(r.post)
+      })
+      .catch((ex) => {
+        if (active) setErr(errorMessage(ex, 'Could not load the post.'))
+      })
+    return () => {
+      active = false
+    }
   }, [postId, refreshKey])
 
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !busy) onClose()
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [busy, onClose])
+
   const send = async () => {
-    if (!comment.trim()) return
+    if (!comment.trim() || busy) return
     setBusy(true)
+    setErr('')
     try {
       const r = await api.addCommunityComment(postId, comment)
       setPost(r.post)
       setComment('')
       onChanged()
     } catch (ex) {
-      setErr(errText(ex, 'Could not post the comment.'))
+      setErr(errorMessage(ex, 'Could not post the comment.'))
     } finally {
       setBusy(false)
     }
   }
 
   const save = async () => {
+    if (busy) return
     setBusy(true)
+    setErr('')
     try {
       const r = await api.updateCommunityPost(postId, draft)
       setPost(r.post)
       setEditing(false)
       onChanged()
     } catch (ex) {
-      setErr(errText(ex, 'Could not save.'))
+      setErr(errorMessage(ex, 'Could not save.'))
     } finally {
       setBusy(false)
     }
   }
 
   const remove = async () => {
-    if (!post || !window.confirm(`Delete "${post.title}" and its files?`)) return
-    await api.deleteCommunityPost(postId)
-    onFlash('Post deleted')
-    onChanged()
-    onClose()
+    if (busy || !post || !window.confirm(`Delete "${post.title}" and its files?`)) return
+    setBusy(true)
+    setErr('')
+    try {
+      await api.deleteCommunityPost(postId)
+      onFlash('Post deleted')
+      onChanged()
+      onClose()
+    } catch (ex) {
+      setErr(errorMessage(ex, 'Could not delete the post.'))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const removeComment = async (commentId: number) => {
+    if (busy) return
+    setBusy(true)
+    setErr('')
+    try {
+      const r = await api.deleteCommunityComment(commentId)
+      setPost(r.post)
+      onChanged()
+    } catch (ex) {
+      setErr(errorMessage(ex, 'Could not delete the comment.'))
+    } finally {
+      setBusy(false)
+    }
   }
 
   return (
@@ -446,8 +525,8 @@ function PostViewer({
               ) : (
                 <>
                   {post.body && <p className="community-body">{post.body}</p>}
-                  {post.link_url && (
-                    <a className="community-link" href={post.link_url} target="_blank" rel="noopener noreferrer">
+                  {safeHttpUrl(post.link_url) && (
+                    <a className="community-link" href={safeHttpUrl(post.link_url)!} target="_blank" rel="noopener noreferrer">
                       <ExternalLink size={13} /> {post.link_url}
                     </a>
                   )}
@@ -486,14 +565,12 @@ function PostViewer({
                       <span>{formatRelativeTime(c.created_at)}</span>
                       {c.can_delete && (
                         <button
+                          type="button"
                           className="btn ghost sm"
                           style={{ marginLeft: 'auto', padding: '0 4px' }}
                           title="Delete comment"
-                          onClick={async () => {
-                            const r = await api.deleteCommunityComment(c.id)
-                            setPost(r.post)
-                            onChanged()
-                          }}
+                          disabled={busy}
+                          onClick={() => removeComment(c.id)}
                         >
                           <Trash2 size={11} />
                         </button>
@@ -566,10 +643,22 @@ export function CommunityComposer({
     setErr('')
   }, [open, seed])
 
+  const busy = progress !== null
+
+  useEffect(() => {
+    if (!open) return
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !busy) onClose()
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [open, busy, onClose])
+
   if (!open) return null
 
   const submit = async (e: React.FormEvent) => {
     e.preventDefault()
+    if (busy) return
     setErr('')
     if (!title.trim()) return setErr('Give it a title.')
     if (files.length === 0 && picked.length === 0 && !link.trim()) {
@@ -593,12 +682,11 @@ export function CommunityComposer({
       )
       onPosted(r.post)
     } catch (ex) {
-      setErr(errText(ex, 'Could not post.'))
+      setErr(errorMessage(ex, 'Could not post.'))
       setProgress(null)
     }
   }
 
-  const busy = progress !== null
   return (
     <div className="modal-backdrop above-studio" onClick={busy ? undefined : onClose} role="dialog" aria-modal="true" aria-label="Share to Community Hub">
       <form className="modal" style={{ width: 'min(600px, 100%)' }} onClick={(e) => e.stopPropagation()} onSubmit={submit}>
@@ -668,21 +756,56 @@ export function CommunityComposer({
             </div>
           )}
 
-          <label className="community-drop">
+          <label
+            className="community-drop"
+            onDragOver={(e) => {
+              e.preventDefault()
+            }}
+            onDrop={(e) => {
+              e.preventDefault()
+              if (busy) return
+              const dropped = Array.from(e.dataTransfer.files || [])
+              if (dropped.length) setFiles((prev) => [...prev, ...dropped])
+            }}
+          >
             <Upload size={16} />
             <span>
               {files.length
-                ? files.map((f) => `${f.name} (${formatBytes(f.size)})`).join(', ')
-                : 'Add images, videos, audio, .glb models, markdown or code files, or a playable web demo (.zip)'}
+                ? `${files.length} file${files.length === 1 ? '' : 's'} queued — drop or click to add more`
+                : 'Drop or click to add images, videos, audio, .glb models, markdown/code, or a playable web demo (.zip)'}
             </span>
             <input
               type="file"
               multiple
+              disabled={busy}
               accept="image/png,image/jpeg,image/gif,image/webp,video/mp4,video/webm,video/quicktime,.m4v,.zip,application/zip,.wav,.mp3,.ogg,.flac,.m4a,.glb,.md,.markdown,.py,.gd,.gdshader,.json,.yaml,.yml,.toml,.ts,.tsx,.js,.jsx,.css,.html,.sh,.ps1,.txt,.cfg,.ini,.tres,.tscn"
-              onChange={(e) => setFiles(Array.from(e.target.files || []))}
+              onChange={(e) => {
+                const selected = Array.from(e.target.files || [])
+                if (selected.length) setFiles((prev) => [...prev, ...selected])
+                e.currentTarget.value = ''
+              }}
               style={{ display: 'none' }}
             />
           </label>
+          {files.length > 0 && (
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+              {files.map((f, idx) => (
+                <span key={`${f.name}-${f.size}-${idx}`} className="pill" style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                  <span>{f.name} ({formatBytes(f.size)})</span>
+                  <button
+                    type="button"
+                    className="btn ghost sm"
+                    style={{ minHeight: 16, padding: '0 2px' }}
+                    disabled={busy}
+                    aria-label={`Remove ${f.name}`}
+                    onClick={() => setFiles((prev) => prev.filter((_, i) => i !== idx))}
+                  >
+                    <X size={11} />
+                  </button>
+                </span>
+              ))}
+            </div>
+          )}
           <p className="muted" style={{ fontSize: 11, margin: 0 }}>
             Playable demo: zip the folder your HTML5 export made (for Godot: Web export with Thread Support off). It must
             contain an index.html.
@@ -708,9 +831,28 @@ export function CommunityComposer({
 }
 
 function CommunityModel({ url, filename }: { url: string; filename: string }) {
+  const [loadErr, setLoadErr] = useState(false)
   useEffect(() => {
-    loadModelViewer()
-  }, [])
+    let active = true
+    setLoadErr(false)
+    loadModelViewer().catch(() => {
+      if (active) setLoadErr(true)
+    })
+    return () => {
+      active = false
+    }
+  }, [url])
+  if (loadErr) {
+    return (
+      <div className="demo-start">
+        <Box size={26} />
+        <div className="muted">Could not load the 3D viewer.</div>
+        <a className="btn sm" href={url} download={filename}>
+          Download {filename}
+        </a>
+      </div>
+    )
+  }
   return (
     <model-viewer
       src={url}

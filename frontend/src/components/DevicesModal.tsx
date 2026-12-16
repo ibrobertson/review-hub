@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react'
 import { Laptop, LogOut, MonitorSmartphone, Smartphone, Tablet, X } from 'lucide-react'
 import { api, formatRelativeTime, type DeviceSession } from '../api'
+import { errorMessage } from '../utils'
 
 interface Props {
   open: boolean
@@ -12,9 +13,11 @@ interface Props {
 /** A readable "Chrome on Windows" style name from a browser's user agent. */
 export function describeDevice(ua: string): { name: string; kind: 'phone' | 'tablet' | 'computer' } {
   if (!ua) return { name: 'Unknown browser', kind: 'computer' }
-  const browser = /Edg\//.test(ua)
+  const browser = /Edg\/|EdgA\/|EdgiOS\//.test(ua)
     ? 'Edge'
-    : /OPR\/|Opera/.test(ua)
+    : /SamsungBrowser\//.test(ua)
+      ? 'Samsung Internet'
+      : /OPR\/|Opera/.test(ua)
       ? 'Opera'
       : /Firefox\/|FxiOS/.test(ua)
         ? 'Firefox'
@@ -54,29 +57,39 @@ export function DevicesModal({ open, onClose, onSignedOutHere }: Props) {
   const [err, setErr] = useState('')
   const [note, setNote] = useState('')
 
-  const load = useCallback(() => {
-    setErr('')
+  const load = useCallback((clearErr = true) => {
+    if (clearErr) setErr('')
     api
       .listSessions()
       .then((r) => setSessions(r.sessions))
-      .catch((ex) => setErr(ex instanceof Error ? ex.message.replace(/^\d{3}: /, '') : 'Could not load devices.'))
+      .catch((ex) => setErr(errorMessage(ex, 'Could not load devices.')))
   }, [])
 
   useEffect(() => {
     if (open) {
       setNote('')
-      load()
+      load(true)
     }
   }, [open, load])
 
-  if (!open) return null
-
-  const close = () => {
+  const close = useCallback(() => {
+    if (busy) return
     setSessions(null)
     setErr('')
     setNote('')
     onClose()
-  }
+  }, [busy, onClose])
+
+  useEffect(() => {
+    if (!open) return
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') close()
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [open, close])
+
+  if (!open) return null
 
   const signOut = async (s: DeviceSession) => {
     setBusy(s.id)
@@ -88,10 +101,10 @@ export function DevicesModal({ open, onClose, onSignedOutHere }: Props) {
         return
       }
       setNote(`Signed out ${describeDevice(s.user_agent).name}.`)
-      load()
+      load(true)
     } catch (ex) {
-      setErr(ex instanceof Error ? ex.message.replace(/^\d{3}: /, '') : 'Could not sign that device out.')
-      load()
+      setErr(errorMessage(ex, 'Could not sign that device out.'))
+      load(false)
     } finally {
       setBusy('')
     }
@@ -103,9 +116,9 @@ export function DevicesModal({ open, onClose, onSignedOutHere }: Props) {
     try {
       const r = await api.revokeOtherSessions()
       setNote(r.signed_out === 1 ? 'Signed out 1 other device.' : `Signed out ${r.signed_out} other devices.`)
-      load()
+      load(true)
     } catch (ex) {
-      setErr(ex instanceof Error ? ex.message.replace(/^\d{3}: /, '') : 'Could not sign the other devices out.')
+      setErr(errorMessage(ex, 'Could not sign the other devices out.'))
     } finally {
       setBusy('')
     }

@@ -53,13 +53,14 @@ export function CommandPalette({
   const [query, setQuery] = useState('')
   const [selectedIdx, setSelectedIdx] = useState(0)
   const inputRef = useRef<HTMLInputElement>(null)
+  const itemRefs = useRef<Array<HTMLButtonElement | null>>([])
 
   useEffect(() => {
-    if (open) {
-      setQuery('')
-      setSelectedIdx(0)
-      window.setTimeout(() => inputRef.current?.focus(), 10)
-    }
+    if (!open) return
+    setQuery('')
+    setSelectedIdx(0)
+    const timer = window.setTimeout(() => inputRef.current?.focus(), 10)
+    return () => window.clearTimeout(timer)
   }, [open])
 
   const items = useMemo<CommandItem[]>(() => {
@@ -200,11 +201,36 @@ export function CommandPalette({
     setSelectedIdx(0)
   }, [query])
 
+  useEffect(() => {
+    setSelectedIdx((i) => Math.min(i, Math.max(0, items.length - 1)))
+  }, [items.length])
+
+  useEffect(() => {
+    if (!open) return
+    itemRefs.current[selectedIdx]?.scrollIntoView({ block: 'nearest' })
+  }, [open, selectedIdx])
+
   if (!open) return null
 
   const runSelected = () => {
     const it = items[selectedIdx]
     if (it) it.onSelect()
+  }
+
+  const handleKeyDown = (e: React.KeyboardEvent) => {
+    if (e.key === 'Escape') {
+      e.preventDefault()
+      onClose()
+    } else if (e.key === 'ArrowDown') {
+      e.preventDefault()
+      setSelectedIdx((i) => Math.min(Math.max(0, items.length - 1), i + 1))
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault()
+      setSelectedIdx((i) => Math.max(0, i - 1))
+    } else if (e.key === 'Enter') {
+      e.preventDefault()
+      runSelected()
+    }
   }
 
   const iconFor = (group: CommandItem['group'], id: string) => {
@@ -219,7 +245,14 @@ export function CommandPalette({
   }
 
   return (
-    <div className="modal-backdrop" onClick={onClose} role="dialog" aria-modal="true" aria-label="Command palette">
+    <div
+      className="modal-backdrop"
+      onClick={onClose}
+      onKeyDown={handleKeyDown}
+      role="dialog"
+      aria-modal="true"
+      aria-label="Command palette"
+    >
       <div className="palette" onClick={(e) => e.stopPropagation()}>
         <div className="palette-input-row">
           <Search size={15} className="muted" />
@@ -227,21 +260,6 @@ export function CommandPalette({
             ref={inputRef}
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === 'Escape') {
-                e.preventDefault()
-                onClose()
-              } else if (e.key === 'ArrowDown') {
-                e.preventDefault()
-                setSelectedIdx((i) => Math.min(Math.max(0, items.length - 1), i + 1))
-              } else if (e.key === 'ArrowUp') {
-                e.preventDefault()
-                setSelectedIdx((i) => Math.max(0, i - 1))
-              } else if (e.key === 'Enter') {
-                e.preventDefault()
-                runSelected()
-              }
-            }}
             placeholder="Jump to review, WO-###, question, department, ticket, or action…"
           />
           <kbd>ESC</kbd>
@@ -255,6 +273,9 @@ export function CommandPalette({
             items.map((item, idx) => (
               <button
                 key={item.id}
+                ref={(el) => {
+                  itemRefs.current[idx] = el
+                }}
                 type="button"
                 className={`palette-item ${idx === selectedIdx ? 'active' : ''}`}
                 onMouseEnter={() => setSelectedIdx(idx)}

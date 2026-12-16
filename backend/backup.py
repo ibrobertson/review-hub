@@ -2,8 +2,8 @@
 
 Each backup is a folder `<BACKUP_DIR>/<YYYYMMDD-HHMMSS>/` holding:
 - `review_hub.db`: a consistent copy made with SQLite's online backup API (safe while running)
-- `uploads/`, `redlines/`, `tickets/`: media. A file unchanged since the previous backup
-  (same size and modification time) is hard-linked to it instead of copied, so each
+- `uploads/`, `redlines/`, `tickets/`, `community/`: media. A file unchanged since the previous backup
+  (same size and nanosecond modification time) is hard-linked to it instead of copied, so each
   backup is a full browsable copy that only costs the space of what changed.
 
 Retention keeps the newest REVIEW_HUB_BACKUP_KEEP_DAILY backups (one per day) and the
@@ -28,7 +28,8 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from db import DATA_DIR, DB_PATH
+import db
+from db import env_int, utc_now
 
 MEDIA_DIRS = ("uploads", "redlines", "tickets", "community")
 STATUS_FILE = "last_backup.json"
@@ -43,10 +44,7 @@ def backup_dir() -> Path | None:
 
 
 def _int_env(name: str, default: int, lo: int, hi: int) -> int:
-    try:
-        return max(lo, min(hi, int(os.environ.get(name, str(default)))))
-    except ValueError:
-        return default
+    return env_int(name, default, lo=lo, hi=hi)
 
 
 def _snapshots(root: Path) -> list[Path]:
@@ -68,7 +66,7 @@ def _copy_media(src_root: Path, dest_root: Path, prev_root: Path | None) -> tupl
         src_dir = src_root / sub
         if not src_dir.exists():
             continue
-        for dirpath, _dirnames, filenames in os.walk(src_dir):
+        for dirpath, _dirnames, filenames in os.walk(src_dir, followlinks=False):
             rel_dir = Path(dirpath).relative_to(src_root)
             (dest_root / rel_dir).mkdir(parents=True, exist_ok=True)
             for name in filenames:
@@ -76,22 +74,24 @@ def _copy_media(src_root: Path, dest_root: Path, prev_root: Path | None) -> tupl
                 rel = rel_dir / name
                 dest = dest_root / rel
                 try:
-                    st = src.stat()
+                    if src.is_symlink():
+                        continue
+                    st = os.lstat(src)
                 except FileNotFoundError:
                     continue  # deleted mid-backup
                 files += 1
                 if prev_root is not None:
                     prev = prev_root / rel
                     try:
-                        pst = prev.stat()
-                        if pst.st_size == st.st_size and int(pst.st_mtime) == int(st.st_mtime):
+                        pst = os.lstat(prev)
+                        if pst.st_size == st.st_size and pst.st_mtime_ns == st.st_mtime_ns:
                             os.link(prev, dest)
                             linked += 1
                             continue
                     except (FileNotFoundError, OSError):
                         pass
                 try:
-                    shutil.copy2(src, dest)
+                    shutil.copy2(src, dest, follow_symlinks=False)
                     copied_bytes += st.st_size
                 except FileNotFoundError:
                     files -= 1
@@ -119,7 +119,8 @@ def _prune(root: Path) -> list[str]:
     for p in snaps:
         if p.name not in keep:
             shutil.rmtree(p, ignore_errors=True)
-            removed.append(p.name)
+            if not p.exists():
+                removed.append(p.name)
     return removed
 
 
@@ -144,31 +145,56 @@ def run_backup(reason: str = "manual") -> dict[str, Any]:
     root = backup_dir()
     if root is None:
         raise RuntimeError("Backups are off: set REVIEW_HUB_BACKUP_DIR.")
+    # Prevent recursive self-backups when REVIEW_HUB_BACKUP_DIR is placed inside DATA_DIR
+    data_resolved = db.DATA_DIR.resolve()
+    root_resolved = root.resolve()
+    if root_resolved == data_resolved or data_resolved in root_resolved.parents:
+        raise RuntimeError("REVIEW_HUB_BACKUP_DIR must be outside REVIEW_HUB_DATA.")
     if not _lock.acquire(blocking=False):
         raise RuntimeError("A backup is already running.")
     started = time.time()
-    status: dict[str, Any] = {"reason": reason, "started_at": datetime.now().isoformat(timespec="seconds")}
+    status: dict[str, Any] = {"reason": reason, "started_at": utc_now()}
+    tmp: Path | None = None
     try:
         root.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(root, 0o700)
+        except OSError:
+            pass
         for stale in root.glob(".*.partial"):
             shutil.rmtree(stale, ignore_errors=True)
         prev = (_snapshots(root) or [None])[-1]
-        name = datetime.now().strftime(NAME_FMT)
+        snap_dt = datetime.now()
+        name = snap_dt.strftime(NAME_FMT)
+        while (root / name).exists():
+            snap_dt += timedelta(seconds=1)
+            name = snap_dt.strftime(NAME_FMT)
         tmp = root / f".{name}.partial"
         shutil.rmtree(tmp, ignore_errors=True)
         tmp.mkdir(parents=True)
-
-        src = sqlite3.connect(str(DB_PATH), timeout=30)
-        dst = sqlite3.connect(str(tmp / "review_hub.db"))
         try:
-            src.backup(dst)
+            os.chmod(tmp, 0o700)
+        except OSError:
+            pass
+
+        db_copy = tmp / "review_hub.db"
+        src = sqlite3.connect(str(db.DB_PATH), timeout=30)
+        dst = sqlite3.connect(str(db_copy))
+        try:
+            # Copy in small chunks so live writers are not blocked for the entire backup
+            src.backup(dst, pages=100, sleep=0.01)
         finally:
             dst.close()
             src.close()
+        try:
+            os.chmod(db_copy, 0o600)
+        except OSError:
+            pass
 
-        files, linked, copied = _copy_media(DATA_DIR, tmp, prev)
+        files, linked, copied = _copy_media(db.DATA_DIR, tmp, prev)
         final = root / name
         tmp.rename(final)
+        tmp = None
         removed = _prune(root)
         status.update(
             ok=True,
@@ -181,12 +207,17 @@ def run_backup(reason: str = "manual") -> dict[str, Any]:
             seconds=round(time.time() - started, 1),
         )
     except Exception as exc:  # record the failure for the admin page
+        if tmp is not None:
+            shutil.rmtree(tmp, ignore_errors=True)
         status.update(ok=False, error=str(exc), seconds=round(time.time() - started, 1))
         raise
     finally:
-        status["finished_at"] = datetime.now().isoformat(timespec="seconds")
+        status["finished_at"] = utc_now()
         try:
-            (root / STATUS_FILE).write_text(json.dumps(status, indent=2))
+            tmp_status = root / f".{STATUS_FILE}.tmp"
+            tmp_status.write_text(json.dumps(status, indent=2), encoding="utf-8")
+            os.chmod(tmp_status, 0o600)
+            os.replace(tmp_status, root / STATUS_FILE)
         except Exception:
             pass
         _lock.release()
@@ -220,11 +251,12 @@ async def nightly_loop() -> None:
     """Run a backup every day at REVIEW_HUB_BACKUP_HOUR local time."""
     while backup_dir() is not None:
         hour = _int_env("REVIEW_HUB_BACKUP_HOUR", 3, 0, 23)
-        now = datetime.now()
+        now = datetime.now().astimezone()
         nxt = now.replace(hour=hour, minute=0, second=0, microsecond=0)
         if nxt <= now:
-            nxt += timedelta(days=1)
-        await asyncio.sleep((nxt - now).total_seconds())
+            nxt = (now + timedelta(days=1)).replace(hour=hour, minute=0, second=0, microsecond=0)
+        wait_sec = max(1.0, (nxt - now).total_seconds())
+        await asyncio.sleep(wait_sec)
         try:
             await asyncio.to_thread(run_backup, "nightly")
         except Exception as exc:

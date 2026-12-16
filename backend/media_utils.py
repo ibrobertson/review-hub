@@ -9,7 +9,13 @@ import textwrap
 from pathlib import Path
 from typing import Any
 
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw, ImageFont, ImageOps
+
+MAX_ANNOTATIONS = 500
+MAX_POINTS_PER_MARK = 5000
+MAX_COMMENT_CHARS = 4000
+MAX_PIN_TEXT_CHARS = 500
+MAX_FOOTER_LINES = 80
 
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"}
 VIDEO_EXTS = {".mp4", ".webm", ".mov", ".m4v"}
@@ -39,11 +45,33 @@ def classify_kind(filename: str) -> str:
     return "file"
 
 
+def _probe_video_dimensions(path: Path) -> tuple[int, int]:
+    try:
+        res = subprocess.run(
+            [
+                "ffprobe", "-v", "error", "-select_streams", "v:0",
+                "-show_entries", "stream=width,height", "-of", "csv=s=x:p=0", str(path),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        if res.returncode == 0:
+            raw = res.stdout.strip().splitlines()[0] if res.stdout.strip() else ""
+            if "x" in raw:
+                ws, hs = raw.split("x", 1)
+                return int(ws), int(hs)
+    except Exception:
+        pass
+    return 0, 0
+
+
 def inspect_media(path: Path, kind: str, thumb_dest: Path | None = None) -> tuple[int, int, str]:
     """Return (width, height, thumb_rel_or_empty)."""
     if kind == "image":
         try:
-            with Image.open(path) as im:
+            with Image.open(path) as raw_im:
+                im = ImageOps.exif_transpose(raw_im)
                 w, h = im.size
                 if thumb_dest is not None:
                     thumb_dest.parent.mkdir(parents=True, exist_ok=True)
@@ -57,17 +85,21 @@ def inspect_media(path: Path, kind: str, thumb_dest: Path | None = None) -> tupl
     if kind == "video" and thumb_dest is not None:
         try:
             thumb_dest.parent.mkdir(parents=True, exist_ok=True)
-            res = subprocess.run(
-                [
-                    "ffmpeg", "-y", "-ss", "0.5", "-i", str(path),
-                    "-vframes", "1", "-vf", "scale=640:-2", str(thumb_dest),
-                ],
-                capture_output=True,
-                timeout=15,
-            )
-            if res.returncode == 0 and thumb_dest.exists():
-                with Image.open(thumb_dest) as im:
-                    return im.size[0], im.size[1], str(thumb_dest)
+            for seek in ("0.5", "0"):
+                res = subprocess.run(
+                    [
+                        "ffmpeg", "-y", "-ss", seek, "-i", str(path),
+                        "-vframes", "1", "-vf", "scale=640:-2", str(thumb_dest),
+                    ],
+                    capture_output=True,
+                    timeout=15,
+                )
+                if res.returncode == 0 and thumb_dest.exists() and thumb_dest.stat().st_size > 0:
+                    vw, vh = _probe_video_dimensions(path)
+                    if vw <= 0 or vh <= 0:
+                        with Image.open(thumb_dest) as im:
+                            vw, vh = im.size
+                    return vw, vh, str(thumb_dest)
         except Exception:
             pass
     return 0, 0, ""
@@ -122,14 +154,24 @@ def _parse_hex_rgba(
     return default_rgba
 
 
+def _decode_data_url_image(data_url: str) -> Image.Image:
+    _, sep, b64 = data_url.partition(",")
+    if not sep or not b64:
+        raise ValueError("Invalid data URL")
+    raw = base64.b64decode(b64, validate=False)
+    with Image.open(io.BytesIO(raw)) as opened:
+        return ImageOps.exif_transpose(opened).convert("RGBA")
+
+
 def save_data_url_image(data_url: str, out_path: Path, max_edge: int = 2400) -> Path:
     """Decode a data:image/*;base64,... URL and save as PNG on disk."""
-    _, _, b64 = data_url.partition(",")
-    im = Image.open(io.BytesIO(base64.b64decode(b64))).convert("RGBA")
+    im = _decode_data_url_image(data_url)
     if max(im.size) > max_edge:
         im.thumbnail((max_edge, max_edge), Image.Resampling.LANCZOS)
+    bg = Image.new("RGBA", im.size, (20, 21, 23, 255))
+    flat = Image.alpha_composite(bg, im).convert("RGB")
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    im.convert("RGB").save(out_path, "PNG", optimize=True)
+    flat.save(out_path, "PNG", optimize=True)
     return out_path
 
 
@@ -147,10 +189,10 @@ def composite_redline(
     so the output PNG is rendered crisply at the original image resolution (capped at 2400px).
     """
     if frame_data_url:
-        _, _, b64 = frame_data_url.partition(",")
-        im = Image.open(io.BytesIO(base64.b64decode(b64))).convert("RGBA")
+        im = _decode_data_url_image(frame_data_url)
     elif base_image_path and base_image_path.exists():
-        im = Image.open(base_image_path).convert("RGBA")
+        with Image.open(base_image_path) as opened:
+            im = ImageOps.exif_transpose(opened).convert("RGBA")
     else:
         im = Image.new("RGBA", (1280, 720), (20, 21, 23, 255))
 
@@ -169,15 +211,31 @@ def composite_redline(
     font_reg = _load_regular_font(max(15, round(w / 58)))
     pin_radius = max(14, round(w / 72))
 
-    def px(pt: dict[str, float]) -> tuple[float, float]:
-        return (float(pt.get("x", 0.0)) * w, float(pt.get("y", 0.0)) * h)
+    def px(pt: Any) -> tuple[float, float]:
+        if not isinstance(pt, dict):
+            return (0.0, 0.0)
+        try:
+            xv = float(pt.get("x", 0.0))
+            yv = float(pt.get("y", 0.0))
+        except (TypeError, ValueError):
+            return (0.0, 0.0)
+        if not math.isfinite(xv):
+            xv = 0.0
+        if not math.isfinite(yv):
+            yv = 0.0
+        xv = max(-0.2, min(1.2, xv))
+        yv = max(-0.2, min(1.2, yv))
+        return (xv * w, yv * h)
 
     pin_notes: list[tuple[int, str]] = []
     pin_num = 0
 
-    for mark in annotations:
+    for mark in (annotations or [])[:MAX_ANNOTATIONS]:
+        if not isinstance(mark, dict):
+            continue
         tool = str(mark.get("tool", "pen")).lower()
-        pts = mark.get("points") or []
+        raw_pts = mark.get("points") or []
+        pts = raw_pts[:MAX_POINTS_PER_MARK] if isinstance(raw_pts, list) else []
         color_hex = str(mark.get("color") or "")
         size_key = str(mark.get("stroke_width") or "md").lower()
         size_mult = {"sm": 0.65, "md": 1.0, "lg": 1.65}.get(size_key, 1.0)
@@ -219,7 +277,7 @@ def composite_redline(
                 p_right = (x1 - head * math.cos(angle + 0.45), y1 - head * math.sin(angle + 0.45))
                 draw.polygon([(x1, y1), p_left, p_right], fill=rgba)
         elif tool == "text":
-            txt = str(mark.get("text") or "").strip()
+            txt = str(mark.get("text") or "").strip()[:MAX_PIN_TEXT_CHARS]
             if pts and txt:
                 tx, ty = px(pts[0])
                 rgba = _parse_hex_rgba(color_hex, (229, 83, 75, 255))
@@ -253,31 +311,35 @@ def composite_redline(
                 tb = draw.textbbox((0, 0), label, font=font_bold)
                 tw, th = tb[2] - tb[0], tb[3] - tb[1]
                 label_fill = (20, 22, 25, 255) if rgba[0] > 210 and rgba[1] > 180 else (255, 255, 255, 255)
-                draw.text((cx - tw / 2, cy - th / 2 - tb[1] / 2), label, fill=label_fill, font=font_bold)
-                pin_text = str(mark.get("text") or "").strip()
+                draw.text((cx - tw / 2 - tb[0], cy - th / 2 - tb[1]), label, fill=label_fill, font=font_bold)
+                pin_text = str(mark.get("text") or "").strip()[:MAX_PIN_TEXT_CHARS]
                 if pin_text:
                     pin_notes.append((pin_num, pin_text))
 
     merged = Image.alpha_composite(im, overlay).convert("RGB")
 
-    # Build clean comment footer (pins + timestamp + overall comment)
+    # Build clean comment footer (pins + timestamp + overall comment), bounded against OOM
     footer_lines: list[str] = []
     if timestamp_sec is not None:
-        m = int(timestamp_sec // 60)
-        s = timestamp_sec - m * 60
+        safe_ts = max(0.0, float(timestamp_sec)) if math.isfinite(float(timestamp_sec)) else 0.0
+        m = int(safe_ts // 60)
+        s = safe_ts - m * 60
         footer_lines.append(f"Frame @ {m}:{s:04.1f}")
     max_chars = max(48, int((w - 2 * font_size) / (font_size * 0.56)))
     for num, text in pin_notes:
         wrapped = textwrap.wrap(f"[{num}] {text}", width=max_chars) or [f"[{num}] {text}"]
         footer_lines.extend(wrapped)
-    if overall_comment.strip():
+    cleaned_comment = (overall_comment or "").strip()[:MAX_COMMENT_CHARS]
+    if cleaned_comment:
         if pin_notes:
             footer_lines.append("")
-        for para in overall_comment.strip().splitlines():
+        for para in cleaned_comment.splitlines():
             if not para.strip():
                 footer_lines.append("")
             else:
                 footer_lines.extend(textwrap.wrap(para.strip(), width=max_chars) or [para.strip()])
+    if len(footer_lines) > MAX_FOOTER_LINES:
+        footer_lines = footer_lines[: MAX_FOOTER_LINES - 1] + ["… (truncated)"]
 
     if footer_lines:
         line_h = int(font_size * 1.38)

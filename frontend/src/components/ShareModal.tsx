@@ -1,7 +1,8 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { Check, ClipboardCopy, Link2, Share2, Trash2, UserPlus, X } from 'lucide-react'
 import type { DirectoryUser, ShareLinkRecord } from '../types'
 import { api, formatRelativeTime } from '../api'
+import { copyTextToClipboard, errorMessage } from '../utils'
 
 interface ShareModalProps {
   open: boolean
@@ -33,6 +34,7 @@ export function ShareModal({
   const [busy, setBusy] = useState(false)
   const [copiedId, setCopiedId] = useState<number | null>(null)
   const [err, setErr] = useState('')
+  const copyTimerRef = useRef<number | null>(null)
 
   const loadData = useCallback(async () => {
     try {
@@ -43,11 +45,13 @@ export function ShareModal({
       setShares(sRes.shares)
       const friendList = uRes.users
       setFriends(friendList)
-      if (friendList.length > 0 && !grantUserId) setGrantUserId(String(friendList[0].id))
+      if (friendList.length > 0) {
+        setGrantUserId((cur) => cur || String(friendList[0].id))
+      }
     } catch (ex) {
-      setErr(String(ex))
+      setErr(errorMessage(ex, 'Failed to load sharing settings.'))
     }
-  }, [reviewId, grantUserId])
+  }, [reviewId])
 
   useEffect(() => {
     if (open) {
@@ -58,17 +62,29 @@ export function ShareModal({
   }, [open, threadKey, loadData])
 
   useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current)
+    }
+  }, [])
+
+  useEffect(() => {
     if (!open) return
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose()
+      if (e.key === 'Escape' && !busy) onClose()
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [open, onClose])
+  }, [open, busy, onClose])
 
   if (!open) return null
 
   const scopeValue = scopeType === 'project' ? projectSlug : scopeType === 'thread' ? threadKey : reviewId
+
+  const markCopied = (id: number) => {
+    setCopiedId(id)
+    if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current)
+    copyTimerRef.current = window.setTimeout(() => setCopiedId((cur) => (cur === id ? null : cur)), 2000)
+  }
 
   const createLink = async (e: React.FormEvent) => {
     e.preventDefault()
@@ -85,13 +101,13 @@ export function ShareModal({
         expires_in_days: expiresDays ? Number(expiresDays) : null,
       })
       const fullUrl = `${window.location.origin}${res.share.share_path}`
-      await navigator.clipboard.writeText(fullUrl).catch(() => {})
+      const ok = await copyTextToClipboard(fullUrl)
       setLabel('')
-      setCopiedId(res.share.id)
-      onChanged?.('Share link created & copied')
+      if (ok) markCopied(res.share.id)
+      onChanged?.(ok ? 'Share link created & copied' : 'Share link created')
       await loadData()
     } catch (ex) {
-      setErr(String(ex))
+      setErr(errorMessage(ex, 'Failed to create share link.'))
     } finally {
       setBusy(false)
     }
@@ -111,7 +127,7 @@ export function ShareModal({
       onChanged?.('Access granted to friend')
       await loadData()
     } catch (ex) {
-      setErr(String(ex))
+      setErr(errorMessage(ex, 'Failed to grant access.'))
     } finally {
       setBusy(false)
     }
@@ -119,9 +135,27 @@ export function ShareModal({
 
   const copyShareUrl = async (s: ShareLinkRecord) => {
     const fullUrl = `${window.location.origin}${s.share_path}`
-    await navigator.clipboard.writeText(fullUrl).catch(() => {})
-    setCopiedId(s.id)
-    window.setTimeout(() => setCopiedId((cur) => (cur === s.id ? null : cur)), 2000)
+    const ok = await copyTextToClipboard(fullUrl)
+    if (ok) {
+      markCopied(s.id)
+    } else {
+      setErr('Could not copy to clipboard — copy the link manually.')
+    }
+  }
+
+  const revokeShare = async (shareId: number) => {
+    if (busy) return
+    setBusy(true)
+    setErr('')
+    try {
+      await api.revokeShare(shareId)
+      onChanged?.('Share link revoked')
+      await loadData()
+    } catch (ex) {
+      setErr(errorMessage(ex, 'Failed to revoke share link.'))
+    } finally {
+      setBusy(false)
+    }
   }
 
   return (
@@ -234,11 +268,8 @@ export function ShareModal({
                       <button
                         type="button"
                         className="btn ghost sm"
-                        onClick={async () => {
-                          await api.revokeShare(s.id)
-                          onChanged?.('Share link revoked')
-                          loadData()
-                        }}
+                        disabled={busy}
+                        onClick={() => revokeShare(s.id)}
                         title="Revoke share link"
                       >
                         <Trash2 size={12} />

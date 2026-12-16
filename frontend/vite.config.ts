@@ -6,6 +6,7 @@ export default defineConfig({
   server: {
     proxy: {
       '/api': 'http://localhost:8085',
+      '/community-demo': 'http://localhost:8085',
     },
   },
 })

@@ -1,0 +1,9 @@
+.git
+.gitignore
+data/
+frontend/node_modules/
+frontend/dist/
+backend/test_*.py
+**/__pycache__/
+**/*.pyc
+scripts/scrub-denylist.local.txt

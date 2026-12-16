@@ -12,14 +12,20 @@ import argparse
 import html
 import json
 import mimetypes
+import os
 import re
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 from pathlib import Path
 
 MEDIA_SKIP = {"index.html", "review.json"}
+
+
+def slugify(s: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "-", s.lower()).strip("-") or "game"
 
 
 def encode_multipart(fields: dict[str, str], files: list[tuple[str, str, bytes, str]]) -> tuple[bytes, str]:
@@ -30,20 +36,29 @@ def encode_multipart(fields: dict[str, str], files: list[tuple[str, str, bytes, 
         chunks.append(f'Content-Disposition: form-data; name="{k}"\r\n\r\n'.encode())
         chunks.append(v.encode("utf-8") + b"\r\n")
     for field, filename, data, ctype in files:
+        safe = filename.replace("\r", "").replace("\n", "").replace('"', "_")
         chunks.append(f"--{boundary}\r\n".encode())
-        chunks.append(f'Content-Disposition: form-data; name="{field}"; filename="{filename}"\r\n'.encode())
+        chunks.append(f'Content-Disposition: form-data; name="{field}"; filename="{safe}"\r\n'.encode())
         chunks.append(f"Content-Type: {ctype}\r\n\r\n".encode())
         chunks.append(data + b"\r\n")
     chunks.append(f"--{boundary}--\r\n".encode())
     return b"".join(chunks), f"multipart/form-data; boundary={boundary}"
 
 
-def http_json(url: str, data: dict | None = None) -> dict:
+def _auth_headers(api_key: str, extra: dict[str, str] | None = None) -> dict[str, str]:
+    headers = dict(extra or {})
+    if api_key:
+        headers["X-API-Key"] = api_key
+    return headers
+
+
+def http_json(url: str, data: dict | None = None, api_key: str = "") -> dict:
     body = json.dumps(data).encode("utf-8") if data is not None else None
+    headers = _auth_headers(api_key, {"Content-Type": "application/json"} if body is not None else None)
     req = urllib.request.Request(
         url,
         data=body,
-        headers={"Content-Type": "application/json"} if body is not None else {},
+        headers=headers,
         method="POST" if body is not None else "GET",
     )
     with urllib.request.urlopen(req, timeout=30) as resp:
@@ -55,9 +70,14 @@ def parse_captions_from_html(index_html: Path) -> dict[str, str]:
         return {}
     text = index_html.read_text(encoding="utf-8", errors="replace")
     caps: dict[str, str] = {}
-    for m in re.finditer(r'<figure[^>]*>.*?(?:src|href)="([^"]+)".*?<figcaption>(.*?)</figcaption>', text, re.S):
-        fname = Path(html.unescape(m.group(1))).name
-        cap = re.sub(r"<button\b.*?</button>", "", m.group(2), flags=re.S)
+    for fig in re.finditer(r"<figure\b[^>]*>(.*?)</figure>", text, re.S):
+        block = fig.group(1)
+        m_src = re.search(r'(?:src|href)="([^"]+)"', block)
+        m_cap = re.search(r"<figcaption[^>]*>(.*?)</figcaption>", block, re.S)
+        if not m_src or not m_cap:
+            continue
+        fname = Path(html.unescape(m_src.group(1))).name
+        cap = re.sub(r"<button\b.*?</button>", "", m_cap.group(1), flags=re.S)
         cap = re.sub(r"<[^>]+>", "", cap).strip()
         if fname and cap:
             caps[fname] = html.unescape(cap)
@@ -69,6 +89,11 @@ def main() -> int:
     ap.add_argument("source", help="Path to legacy game folder (e.g., ~/Review/my-game)")
     ap.add_argument("--hub", default="http://localhost:8085", help="Review Hub base URL")
     ap.add_argument("--game", default="", help="Display name (default: title-cased folder name)")
+    ap.add_argument(
+        "--api-key",
+        default=os.environ.get("REVIEW_HUB_API_KEY", ""),
+        help="Review Hub Agent API key (default: $REVIEW_HUB_API_KEY)",
+    )
     a = ap.parse_args()
 
     src = Path(a.source).expanduser().resolve()
@@ -76,13 +101,13 @@ def main() -> int:
         sys.exit(f"Source directory not found: {src}")
 
     hub = a.hub.rstrip("/")
-    slug = src.name
+    slug = slugify(src.name)
     game_name = a.game or slug.replace("-", " ").title()
 
     # Check existing reviews so migration is idempotent
     existing_ids: set[str] = set()
     try:
-        res = http_json(f"{hub}/api/reviews?project={slug}")
+        res = http_json(f"{hub}/api/reviews?project={urllib.parse.quote(slug)}", api_key=a.api_key)
         existing_ids = {r["id"] for r in res.get("reviews", [])}
     except urllib.error.URLError as exc:
         sys.exit(f"Could not reach Review Hub at {hub}: {exc}")
@@ -169,7 +194,12 @@ def main() -> int:
                     upload_files.append(("attachments", f.name, f.read_bytes(), ctype))
 
         body, ctype_hdr = encode_multipart({"metadata": json.dumps(payload_meta)}, upload_files)
-        req = urllib.request.Request(f"{hub}/api/reviews", data=body, headers={"Content-Type": ctype_hdr}, method="POST")
+        req = urllib.request.Request(
+            f"{hub}/api/reviews",
+            data=body,
+            headers=_auth_headers(a.api_key, {"Content-Type": ctype_hdr}),
+            method="POST",
+        )
         try:
             with urllib.request.urlopen(req, timeout=60) as resp:
                 resp.read()
@@ -189,13 +219,14 @@ def main() -> int:
 
     if studio_data:
         http_json(
-            f"{hub}/api/projects/{slug}/board",
+            f"{hub}/api/projects/{urllib.parse.quote(slug)}/board",
             {
                 "name": game_name,
                 "departments": depts,
                 "board": studio_data,
                 "roadmap_html": roadmap_html,
             },
+            api_key=a.api_key,
         )
         print(f"Published studio board + roadmap for {game_name}")
 

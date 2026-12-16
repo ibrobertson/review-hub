@@ -1,7 +1,8 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { ImagePlus, Trash2, X } from 'lucide-react'
 import type { DepartmentDef, ProjectSummary } from '../types'
-import { api } from '../api'
+import { api, canCommentPerm, canDecidePerm } from '../api'
+import { errorMessage } from '../utils'
 
 interface TicketModalProps {
   open: boolean
@@ -37,14 +38,13 @@ export function TicketModal({
   onCreated,
 }: TicketModalProps) {
   const commentableProjects = projects.filter(
-    (p) => p.my_permission === 'owner' || p.my_permission === 'commenter' ||
-      p.my_permission === 'trusted' || p.slug === projectSlug,
+    (p) => canCommentPerm(p.my_permission) || p.slug === projectSlug,
   )
   const defaultTargetSlug =
     projectSlug && projectSlug !== 'all' ? projectSlug : commentableProjects[0]?.slug || projects[0]?.slug || 'default'
   const [targetProject, setTargetProject] = useState(defaultTargetSlug)
   const targetObj = projects.find((p) => p.slug === targetProject)
-  const isAdvisory = targetObj ? targetObj.my_permission !== 'owner' : isGuestShare
+  const isAdvisory = targetObj ? !canDecidePerm(targetObj.my_permission) : isGuestShare
 
   const [title, setTitle] = useState('')
   const [type, setType] = useState(isAdvisory ? 'idea' : 'task')
@@ -52,34 +52,46 @@ export function TicketModal({
   const [priority, setPriority] = useState('soon')
   const [milestone, setMilestone] = useState('producer decides')
   const [details, setDetails] = useState('')
-  const [authorName, setAuthorName] = useState(() => localStorage.getItem('rh_guest_name') || '')
+  const [authorName, setAuthorName] = useState(() => {
+    try {
+      return localStorage.getItem('rh_guest_name') || ''
+    } catch {
+      return ''
+    }
+  })
   const [attachmentDataUrl, setAttachmentDataUrl] = useState<string | null>(null)
   const [saving, setSaving] = useState(false)
   const [err, setErr] = useState('')
+  const wasOpenRef = useRef(false)
 
+  // Only reset fields on open transition (false -> true) so background SSE `projects` updates never wipe in-progress typing
   useEffect(() => {
-    if (open) {
+    if (open && !wasOpenRef.current) {
       const slug =
         projectSlug && projectSlug !== 'all' ? projectSlug : commentableProjects[0]?.slug || projects[0]?.slug || 'default'
       setTargetProject(slug)
       const proj = projects.find((p) => p.slug === slug)
-      const adv = proj ? proj.my_permission !== 'owner' : isGuestShare
+      const adv = proj ? !canDecidePerm(proj.my_permission) : isGuestShare
+      setTitle('')
       setType(adv ? 'idea' : 'task')
       setArea(defaultArea || 'unsure')
+      setPriority('soon')
+      setMilestone('producer decides')
       setDetails(initialDetailsPrefix || '')
       setAttachmentDataUrl(null)
       setErr('')
     }
-  }, [open, defaultArea, projectSlug, projects, initialDetailsPrefix, isGuestShare]) // eslint-disable-line react-hooks/exhaustive-deps
+    wasOpenRef.current = open
+  }, [open, defaultArea, projectSlug, projects, commentableProjects, initialDetailsPrefix, isGuestShare])
 
   useEffect(() => {
     if (!open) return
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose()
+      if (e.key === 'Escape' && !saving) onClose()
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [open, onClose])
+  }, [open, saving, onClose])
 
   // Clipboard image paste (Ctrl+V) for quick bug screenshots
   useEffect(() => {
@@ -126,7 +138,11 @@ export function TicketModal({
     setErr('')
     try {
       if (isGuestShare && authorName.trim()) {
-        localStorage.setItem('rh_guest_name', authorName.trim())
+        try {
+          localStorage.setItem('rh_guest_name', authorName.trim())
+        } catch {
+          // ignore storage failures in private browsing
+        }
       }
       await api.createTicket({
         project_slug: targetProject,
@@ -147,20 +163,28 @@ export function TicketModal({
       onCreated(isAdvisory)
       onClose()
     } catch (ex) {
-      setErr(String(ex).replace(/^Error:\s*\d+:\s*/, ''))
+      setErr(errorMessage(ex, 'Failed to submit ticket.'))
     } finally {
       setSaving(false)
     }
   }
 
   return (
-    <div className="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="ticket-modal-title">
-      <form className="modal" onSubmit={submit}>
+    <div
+      className="modal-backdrop"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="ticket-modal-title"
+      onClick={() => {
+        if (!saving) onClose()
+      }}
+    >
+      <form className="modal" onSubmit={submit} onClick={(e) => e.stopPropagation()}>
         <div className="modal-head">
           <span id="ticket-modal-title">
-            {isAdvisory ? 'Suggest Idea / Ticket' : 'New Ticket'} — {projectSlug === 'all' ? 'Choose Project' : targetObj?.name || projectName}
+            {isAdvisory ? 'Suggest Idea / Ticket' : 'New Ticket'} — {targetObj?.name || (projectSlug === 'all' ? 'Choose Project' : projectName)}
           </span>
-          <button type="button" className="btn ghost sm" onClick={onClose} aria-label="Close">
+          <button type="button" className="btn ghost sm" disabled={saving} onClick={onClose} aria-label="Close">
             <X size={15} />
           </button>
         </div>

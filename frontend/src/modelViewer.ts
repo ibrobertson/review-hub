@@ -3,6 +3,12 @@
 let loading: Promise<unknown> | null = null
 
 export function loadModelViewer(): Promise<unknown> {
-  loading ??= import('@google/model-viewer')
+  if (!loading) {
+    loading = import('@google/model-viewer').catch((err) => {
+      // Clear cached rejection so subsequent renders can retry after transient failures
+      loading = null
+      throw err
+    })
+  }
   return loading
 }

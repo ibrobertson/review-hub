@@ -205,8 +205,9 @@ def _encode_multipart(fields: dict[str, str], files: list[tuple[str, str, bytes,
         parts.append(f'Content-Disposition: form-data; name="{k}"\r\n\r\n'.encode())
         parts.append(v.encode("utf-8") + b"\r\n")
     for field, filename, data, ctype in files:
+        safe = filename.replace("\r", "").replace("\n", "").replace('"', "_")
         parts.append(f"--{boundary}\r\n".encode())
-        parts.append(f'Content-Disposition: form-data; name="{field}"; filename="{filename}"\r\n'.encode())
+        parts.append(f'Content-Disposition: form-data; name="{field}"; filename="{safe}"\r\n'.encode())
         parts.append(f"Content-Type: {ctype}\r\n\r\n".encode())
         parts.append(data + b"\r\n")
     parts.append(f"--{boundary}--\r\n".encode())
@@ -509,8 +510,12 @@ def next_wo_hub(a) -> int:
             print(res["work_order"])
             return 0
         except Exception as exc:
+            if os.environ.get("REVIEW_HUB_NO_LOCAL_FALLBACK") == "1":
+                print(f"[send_review] hub next-wo unavailable ({exc})", file=sys.stderr)
+                return 1
             print(f"[send_review] hub next-wo unavailable ({exc}); falling back to local board.py --next", file=sys.stderr)
-    r = subprocess.run([sys.executable, str(Path(__file__).with_name("board.py")), "--next"])
+    env = {**os.environ, "REVIEW_HUB_URL": ""}
+    r = subprocess.run([sys.executable, str(Path(__file__).with_name("board.py")), "--next"], env=env)
     return r.returncode
 
 
@@ -518,17 +523,18 @@ def board_hub(a) -> int:
     """Render board.py --html and publish studio data + roadmap HTML to Review Hub."""
     hub = a.hub.rstrip("/")
     proj = slug(a.game)
-    out = Path(tempfile.mkdtemp()) / "roadmap.html"
-    r = subprocess.run([sys.executable, str(Path(__file__).with_name("board.py")), "--html", str(out), "--game", a.game])
-    if r.returncode or not out.exists():
-        print("[send_review] board.py failed", file=sys.stderr)
-        return 1
-    studio_raw = out.with_name("studio.js").read_text(encoding="utf-8")
-    m_st = re.search(r"window\.STUDIO\s*=\s*(\{.*\})\s*;?\s*$", studio_raw, re.S)
-    studio_data = json.loads(m_st.group(1)) if m_st else {}
-    rm_raw = out.read_text(encoding="utf-8")
-    m_plan = re.search(r'<h2 id="plan">The plan</h2>(.*?)<script', rm_raw, re.S)
-    roadmap_html = m_plan.group(1).strip() if m_plan else ""
+    with tempfile.TemporaryDirectory() as tmpdir:
+        out = Path(tmpdir) / "roadmap.html"
+        r = subprocess.run([sys.executable, str(Path(__file__).with_name("board.py")), "--html", str(out), "--game", a.game])
+        if r.returncode or not out.exists():
+            print("[send_review] board.py failed", file=sys.stderr)
+            return 1
+        studio_raw = out.with_name("studio.js").read_text(encoding="utf-8")
+        m_st = re.search(r"window\.STUDIO\s*=\s*(\{.*\})\s*;?\s*$", studio_raw, re.S)
+        studio_data = json.loads(m_st.group(1)) if m_st else {}
+        rm_raw = out.read_text(encoding="utf-8")
+        m_plan = re.search(r'<h2 id="plan">The plan</h2>(.*?)<script', rm_raw, re.S)
+        roadmap_html = m_plan.group(1).strip() if m_plan else ""
 
     # Include filed tickets from repo if available
     filed_tickets = []
@@ -570,64 +576,66 @@ def collect(a) -> int:
     """Copy redline PNGs from the review host's Downloads next to their review
     snapshot, and new ticket_*.md files into the game's docs/studio/inbox/."""
     arch = Path(a.archive or ".").expanduser()
-    tmp = Path(tempfile.mkdtemp())
-    redlines = _fetch(a, "redline_*.png", tmp) + _fetch(a, "redline_*.md", tmp)  # .md: video comments
-    for f in redlines:
-        folder = f.name[len("redline_"):].split("__")[0]
-        dest = arch / folder / "redlines"
-        dest.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(f, dest / f.name)
-        print(f"[send_review] redline -> {dest / f.name}")
-    if not redlines:
-        print("[send_review] no redlines found")
-    tickets = _fetch(a, "ticket_*.md", tmp) + _fetch(a, "answers_*.md", tmp) + _fetch(a, "decisions_*.md", tmp)
-    try:
-        root = Path(subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True,
-                                   text=True, check=True).stdout.strip())
-    except subprocess.CalledProcessError:
-        root = Path.cwd()
-    inbox = root / "docs/studio/inbox"
-    new = 0
-    for f in tickets:
-        if (inbox / f.name).exists() or (inbox / "filed" / f.name).exists():
-            continue
-        inbox.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(f, inbox / f.name)
-        new += 1
-        print(f"[send_review] ticket -> {inbox / f.name}")
-    print(f"[send_review] {len(redlines)} redlines, {new} new tickets/answers ({len(tickets) - new} already collected)")
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp = Path(tmpdir)
+        redlines = _fetch(a, "redline_*.png", tmp) + _fetch(a, "redline_*.md", tmp)  # .md: video comments
+        for f in redlines:
+            folder = f.name[len("redline_"):].split("__")[0]
+            dest = arch / folder / "redlines"
+            dest.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(f, dest / f.name)
+            print(f"[send_review] redline -> {dest / f.name}")
+        if not redlines:
+            print("[send_review] no redlines found")
+        tickets = _fetch(a, "ticket_*.md", tmp) + _fetch(a, "answers_*.md", tmp) + _fetch(a, "decisions_*.md", tmp)
+        try:
+            root = Path(subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True,
+                                       text=True, check=True).stdout.strip())
+        except subprocess.CalledProcessError:
+            root = Path.cwd()
+        inbox = root / "docs/studio/inbox"
+        new = 0
+        for f in tickets:
+            if (inbox / f.name).exists() or (inbox / "filed" / f.name).exists():
+                continue
+            inbox.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(f, inbox / f.name)
+            new += 1
+            print(f"[send_review] ticket -> {inbox / f.name}")
+        print(f"[send_review] {len(redlines)} redlines, {new} new tickets/answers ({len(tickets) - new} already collected)")
     return 0
 
 
 def board(a, game_dir: str) -> int:
     """Render the roadmap page and studio.js (board.py --html) and put them on the review site."""
-    out = Path(tempfile.mkdtemp()) / "roadmap.html"
-    r = subprocess.run([sys.executable, str(Path(__file__).with_name("board.py")), "--html", str(out), "--game", a.game])
-    if r.returncode or not out.exists():
-        print("[send_review] board.py failed")
-        return 1
-    pages = [out, out.with_name("studio.js")]
-    stale = ["board.html", "attention.js"]   # from before the roadmap page took the board's place
-    if a.host == "local":
-        dest = Path(os.path.expanduser(game_dir))
-        dest.mkdir(parents=True, exist_ok=True)
-        for f in pages:
-            shutil.copy2(f, dest / f.name)
-        for f in stale:
-            (dest / f).unlink(missing_ok=True)
-    else:
-        subprocess.run(["ssh", "-o", "BatchMode=yes", a.host, f"mkdir -p {game_dir}"], check=True)
-        subprocess.run(["scp", "-q", *map(str, pages), f"{a.host}:{game_dir}/"], check=True)
-        subprocess.run(["ssh", "-o", "BatchMode=yes", a.host, "cd " + game_dir + " && rm -f " + " ".join(stale)], check=True)
-    reindex(a.host, game_dir)
-    if a.archive:
-        arch = Path(a.archive).expanduser()
-        for f in pages:
-            shutil.copy2(f, arch / f.name)
-        for f in stale:
-            (arch / f).unlink(missing_ok=True)
-        reindex("local", str(arch), site=False)
-        print(f"[send_review] roadmap, department numbers, Needs you -> {arch}/")
+    with tempfile.TemporaryDirectory() as tmpdir:
+        out = Path(tmpdir) / "roadmap.html"
+        r = subprocess.run([sys.executable, str(Path(__file__).with_name("board.py")), "--html", str(out), "--game", a.game])
+        if r.returncode or not out.exists():
+            print("[send_review] board.py failed")
+            return 1
+        pages = [out, out.with_name("studio.js")]
+        stale = ["board.html", "attention.js"]   # from before the roadmap page took the board's place
+        if a.host == "local":
+            dest = Path(os.path.expanduser(game_dir))
+            dest.mkdir(parents=True, exist_ok=True)
+            for f in pages:
+                shutil.copy2(f, dest / f.name)
+            for f in stale:
+                (dest / f).unlink(missing_ok=True)
+        else:
+            subprocess.run(["ssh", "-o", "BatchMode=yes", a.host, f"mkdir -p {game_dir}"], check=True)
+            subprocess.run(["scp", "-q", *map(str, pages), f"{a.host}:{game_dir}/"], check=True)
+            subprocess.run(["ssh", "-o", "BatchMode=yes", a.host, "cd " + game_dir + " && rm -f " + " ".join(stale)], check=True)
+        reindex(a.host, game_dir)
+        if a.archive:
+            arch = Path(a.archive).expanduser()
+            for f in pages:
+                shutil.copy2(f, arch / f.name)
+            for f in stale:
+                (arch / f).unlink(missing_ok=True)
+            reindex("local", str(arch), site=False)
+            print(f"[send_review] roadmap, department numbers, Needs you -> {arch}/")
     print(f"[send_review] roadmap, department numbers, Needs you -> {a.host}:{game_dir}/")
     return 0
 
@@ -844,10 +852,22 @@ def build_parser() -> argparse.ArgumentParser:
     hosts = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "claude-gamedev-kit/hosts.env"
     cfg = {}
     if hosts.exists():  # ENGINE_HOST= / REVIEW_HOST= lines (SETUP.md)
-        for line in hosts.read_text(encoding="utf-8").splitlines():
-            k, _, v = line.split("#")[0].partition("=")
-            if v.strip():
-                cfg[k.strip()] = v.strip().strip('"')
+        for raw in hosts.read_text(encoding="utf-8").splitlines():
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            if line.startswith("export "):
+                line = line[len("export "):].strip()
+            k, sep, v = line.partition("=")
+            if not sep:
+                continue
+            v = v.strip()
+            if len(v) >= 2 and v[0] == v[-1] and v[0] in ("'", '"'):
+                v = v[1:-1]
+            else:
+                v = v.split("#", 1)[0].strip()
+            if v:
+                cfg[k.strip()] = v
     p.add_argument("--host", default=os.environ.get("REVIEW_HOST", cfg.get("REVIEW_HOST", "review-pc")))
     p.add_argument("--hub", default=os.environ.get("REVIEW_HUB_URL", cfg.get("REVIEW_HUB_URL", "")),
                    help="Review Hub HTTP base URL (e.g. http://your-hub:8085). When set, uploads & collects over HTTP instead of scp/Downloads")

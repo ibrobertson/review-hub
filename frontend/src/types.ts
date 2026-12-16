@@ -561,6 +561,7 @@ export interface CommunityPost {
 export interface CommunityFeed {
   posts: CommunityPost[]
   has_more: boolean
+  next_cursor?: string
   my_used_bytes: number
   my_quota_bytes: number | null
   max_file_mb: number

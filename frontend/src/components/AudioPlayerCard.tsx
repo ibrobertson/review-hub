@@ -2,11 +2,12 @@ import { useEffect, useRef, useState } from 'react'
 import { AudioWaveform, Download, MessageSquarePlus, Pause, Play, Repeat, Save, Trash2 } from 'lucide-react'
 import type { MediaItem } from '../types'
 import { api } from '../api'
+import { errorMessage } from '../utils'
 
 function fmtTime(sec: number): string {
-  const safe = Math.max(0, sec || 0)
-  const m = Math.floor(safe / 60)
-  const s = safe - m * 60
+  const tenths = Math.round(Math.max(0, sec || 0) * 10)
+  const m = Math.floor(tenths / 600)
+  const s = (tenths % 600) / 10
   return `${m}:${s < 10 ? '0' : ''}${s.toFixed(1)}`
 }
 
@@ -15,10 +16,19 @@ interface AudioPlayerCardProps {
   media: MediaItem
   /** The sound's spectrogram/waveform picture, if the review has one: shown only on request. */
   graph?: MediaItem
+  canComment?: boolean
+  authorName?: string
   onSaved: (msg: string) => void
 }
 
-export function AudioPlayerCard({ reviewId, media, graph, onSaved }: AudioPlayerCardProps) {
+export function AudioPlayerCard({
+  reviewId,
+  media,
+  graph,
+  canComment = true,
+  authorName,
+  onSaved,
+}: AudioPlayerCardProps) {
   const audioRef = useRef<HTMLAudioElement>(null)
   const [playing, setPlaying] = useState(false)
   const [showGraph, setShowGraph] = useState(false)
@@ -28,6 +38,17 @@ export function AudioPlayerCard({ reviewId, media, graph, onSaved }: AudioPlayer
   const [notes, setNotes] = useState<Array<{ t: number; s: string }>>([])
   const [noteInput, setNoteInput] = useState('')
   const [saving, setSaving] = useState(false)
+  const [saveErr, setSaveErr] = useState('')
+
+  useEffect(() => {
+    setPlaying(false)
+    setShowGraph(false)
+    setCurrentTime(0)
+    setShowNotes(false)
+    setNotes([])
+    setNoteInput('')
+    setSaveErr('')
+  }, [media.id])
 
   // Pause other audio players on the page when this one plays for clean A/B comparison
   useEffect(() => {
@@ -49,7 +70,7 @@ export function AudioPlayerCard({ reviewId, media, graph, onSaved }: AudioPlayer
       el.removeEventListener('pause', onState)
       el.removeEventListener('ended', onState)
     }
-  }, [])
+  }, [media.id])
 
   // One big button: play from the start (sound effects are short), or stop.
   const playFromStart = () => {
@@ -60,7 +81,7 @@ export function AudioPlayerCard({ reviewId, media, graph, onSaved }: AudioPlayer
       return
     }
     el.currentTime = 0
-    void el.play()
+    el.play().catch(() => {})
   }
 
   const addNote = () => {
@@ -69,11 +90,13 @@ export function AudioPlayerCard({ reviewId, media, graph, onSaved }: AudioPlayer
     const t = audioRef.current ? audioRef.current.currentTime : currentTime
     setNotes((prev) => [...prev, { t, s }].sort((a, b) => a.t - b.t))
     setNoteInput('')
+    setSaveErr('')
   }
 
   const saveNotes = async () => {
     if (!notes.length || saving) return
     setSaving(true)
+    setSaveErr('')
     try {
       await api.createRedline(reviewId, {
         media_id: media.id,
@@ -82,10 +105,13 @@ export function AudioPlayerCard({ reviewId, media, graph, onSaved }: AudioPlayer
         timestamp_sec: notes[0]?.t ?? 0,
         annotations: notes.map((n) => ({ t: n.t, s: n.s })),
         overall_comment: '',
+        author_name: authorName || undefined,
       })
       setNotes([])
       setShowNotes(false)
       onSaved(`Saved audio notes on ${media.filename}`)
+    } catch (ex) {
+      setSaveErr(errorMessage(ex, 'Could not save audio notes.'))
     } finally {
       setSaving(false)
     }
@@ -95,6 +121,7 @@ export function AudioPlayerCard({ reviewId, media, graph, onSaved }: AudioPlayer
     <div className="audio-card">
       <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
         <button
+          type="button"
           className="audio-play"
           onClick={playFromStart}
           title={playing ? 'Stop' : 'Play from the start'}
@@ -109,6 +136,7 @@ export function AudioPlayerCard({ reviewId, media, graph, onSaved }: AudioPlayer
         <div style={{ marginLeft: 'auto', display: 'flex', gap: 5, flexWrap: 'wrap' }}>
           {graph && (
             <button
+              type="button"
               className={`btn sm ${showGraph ? 'selected' : 'ghost'}`}
               onClick={() => setShowGraph((g) => !g)}
               title={`Show the picture of this sound (${graph.filename})`}
@@ -117,19 +145,23 @@ export function AudioPlayerCard({ reviewId, media, graph, onSaved }: AudioPlayer
             </button>
           )}
           <button
+            type="button"
             className={`btn sm ${loop ? 'selected' : 'ghost'}`}
             onClick={() => setLoop((l) => !l)}
             title="Toggle loop for SFX auditioning"
           >
             <Repeat size={12} /> Loop
           </button>
-          <button
-            className={`btn sm ${showNotes ? 'selected' : 'ghost'}`}
-            onClick={() => setShowNotes((s) => !s)}
-            title="Add timestamped audio notes"
-          >
-            <MessageSquarePlus size={12} /> Notes {notes.length > 0 ? `(${notes.length})` : ''}
-          </button>
+          {canComment && (
+            <button
+              type="button"
+              className={`btn sm ${showNotes ? 'selected' : 'ghost'}`}
+              onClick={() => setShowNotes((s) => !s)}
+              title="Add timestamped audio notes"
+            >
+              <MessageSquarePlus size={12} /> Notes {notes.length > 0 ? `(${notes.length})` : ''}
+            </button>
+          )}
           <a className="btn ghost sm" href={media.url} download={media.filename} title="Download audio">
             <Download size={12} />
           </a>
@@ -151,7 +183,7 @@ export function AudioPlayerCard({ reviewId, media, graph, onSaved }: AudioPlayer
         </a>
       )}
 
-      {showNotes && (
+      {canComment && showNotes && (
         <div className="audio-notes-box">
           <div style={{ display: 'flex', gap: 6 }}>
             <input
@@ -167,22 +199,23 @@ export function AudioPlayerCard({ reviewId, media, graph, onSaved }: AudioPlayer
               placeholder={`Audio note at ${fmtTime(currentTime)}…`}
               style={{ flex: 1, padding: '6px 8px', fontSize: 12 }}
             />
-            <button className="btn sm primary" onClick={addNote}>Add</button>
+            <button type="button" className="btn sm primary" onClick={addNote}>Add</button>
           </div>
           {notes.map((n, idx) => (
             <div
-              key={idx}
+              key={`${n.t}-${idx}`}
               className="vcomment-item"
               onClick={() => {
                 if (audioRef.current) {
                   audioRef.current.currentTime = n.t
-                  audioRef.current.play()
+                  audioRef.current.play().catch(() => {})
                 }
               }}
             >
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
                 <span className="pill amber mono">{fmtTime(n.t)}</span>
                 <button
+                  type="button"
                   className="btn ghost sm"
                   onClick={(e) => {
                     e.stopPropagation()
@@ -195,8 +228,13 @@ export function AudioPlayerCard({ reviewId, media, graph, onSaved }: AudioPlayer
               <div style={{ marginTop: 3 }}>{n.s}</div>
             </div>
           ))}
+          {saveErr && (
+            <div role="alert" style={{ color: 'var(--red)', fontSize: 12 }}>
+              {saveErr}
+            </div>
+          )}
           {notes.length > 0 && (
-            <button className="btn sm success" disabled={saving} onClick={saveNotes}>
+            <button type="button" className="btn sm success" disabled={saving} onClick={saveNotes}>
               <Save size={12} /> {saving ? 'Saving…' : 'Save Audio Notes'}
             </button>
           )}

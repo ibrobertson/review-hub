@@ -23,64 +23,96 @@ import type {
   RedlineEntry,
   ReviewDetailPayload,
   ReviewSummary,
-  RolePermission,
   ShareLinkRecord,
   TicketItem,
   UserRecord,
 } from './types'
 
+export class ApiError extends Error {
+  status: number
+  detail: string
+  constructor(status: number, detail: string) {
+    super(`${status}: ${detail}`)
+    this.name = 'ApiError'
+    this.status = status
+    this.detail = detail
+  }
+}
+
+function parseErrorDetail(text: string, fallback: string): string {
+  let msg = text || fallback
+  try {
+    const parsed = JSON.parse(text)
+    if (parsed?.detail) {
+      msg = typeof parsed.detail === 'string' ? parsed.detail : parsed.detail?.message || JSON.stringify(parsed.detail)
+    }
+  } catch {
+    // keep raw text
+  }
+  return msg
+}
+
 async function req<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, {
     credentials: 'same-origin',
-    headers: { 'Content-Type': 'application/json', ...(init?.headers || {}) },
     ...init,
+    headers: { 'Content-Type': 'application/json', ...(init?.headers || {}) },
   })
   if (!res.ok) {
     const text = await res.text().catch(() => res.statusText)
-    let msg = text
-    try {
-      const parsed = JSON.parse(text)
-      if (parsed?.detail) {
-        msg = typeof parsed.detail === 'string' ? parsed.detail : parsed.detail?.message || JSON.stringify(parsed.detail)
-      }
-    } catch {
-      // keep raw text
-    }
-    throw new Error(`${res.status}: ${msg}`)
+    throw new ApiError(res.status, parseErrorDetail(text, res.statusText))
   }
+  if (res.status === 204) return undefined as T
   return res.json() as Promise<T>
 }
 
 /** Multipart upload with progress (fetch can't report upload progress). */
-function uploadWithProgress<T>(url: string, form: FormData, onProgress?: (pct: number) => void): Promise<T> {
+function uploadWithProgress<T>(
+  url: string,
+  form: FormData,
+  onProgress?: (pct: number) => void,
+  signal?: AbortSignal,
+): Promise<T> {
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest()
     xhr.open('POST', url)
     xhr.withCredentials = true
+    const onAbortSignal = () => xhr.abort()
+    if (signal) {
+      if (signal.aborted) {
+        reject(new DOMException('Upload aborted', 'AbortError'))
+        return
+      }
+      signal.addEventListener('abort', onAbortSignal, { once: true })
+    }
+    const cleanup = () => signal?.removeEventListener('abort', onAbortSignal)
     xhr.upload.onprogress = (e) => {
       if (e.lengthComputable && onProgress) onProgress(Math.round((e.loaded / e.total) * 100))
     }
     xhr.onload = () => {
+      cleanup()
       if (xhr.status >= 200 && xhr.status < 300) {
         try {
           resolve(JSON.parse(xhr.responseText) as T)
         } catch {
-          reject(new Error('Bad response from server'))
+          reject(new ApiError(xhr.status, 'Bad response from server'))
         }
         return
       }
-      let msg = xhr.responseText || xhr.statusText
-      try {
-        const parsed = JSON.parse(xhr.responseText)
-        if (parsed?.detail) {
-        msg = typeof parsed.detail === 'string' ? parsed.detail : parsed.detail?.message || JSON.stringify(parsed.detail)
-      }
-      } catch {
-        // keep raw text
-      }
-      reject(new Error(`${xhr.status}: ${msg}`))
+      reject(new ApiError(xhr.status, parseErrorDetail(xhr.responseText, xhr.statusText)))
     }
-    xhr.onerror = () => reject(new Error('Upload failed: network error'))
+    xhr.onerror = () => {
+      cleanup()
+      reject(new Error('Upload failed: network error'))
+    }
+    xhr.onabort = () => {
+      cleanup()
+      reject(new DOMException('Upload cancelled', 'AbortError'))
+    }
+    xhr.ontimeout = () => {
+      cleanup()
+      reject(new Error('Upload timed out'))
+    }
     xhr.send(form)
   })
 }
@@ -253,17 +285,23 @@ export const api = {
     ),
   deleteProject: (slug: string) =>
     req<{ deleted: string }>(`/api/projects/${encodeURIComponent(slug)}`, { method: 'DELETE' }),
-  getOverview: (slug: string) => req<ProjectOverviewPayload>(`/api/projects/${encodeURIComponent(slug)}/overview`),
-  getReviews: (params: { project?: string; dept?: string; status?: string; agent?: string; q?: string }) => {
+  getOverview: (slug: string, signal?: AbortSignal) =>
+    req<ProjectOverviewPayload>(`/api/projects/${encodeURIComponent(slug)}/overview`, signal ? { signal } : undefined),
+  getReviews: (
+    params: { project?: string; dept?: string; status?: string; agent?: string; q?: string },
+    signal?: AbortSignal,
+  ) => {
     const qs = new URLSearchParams()
     if (params.project) qs.set('project', params.project)
     if (params.dept) qs.set('dept', params.dept)
     if (params.status) qs.set('status', params.status)
     if (params.agent) qs.set('agent', params.agent)
     if (params.q) qs.set('q', params.q)
-    return req<{ reviews: ReviewSummary[]; total: number }>(`/api/reviews?${qs.toString()}`)
+    const q = qs.toString()
+    return req<{ reviews: ReviewSummary[]; total: number }>(`/api/reviews${q ? `?${q}` : ''}`, signal ? { signal } : undefined)
   },
-  getReview: (id: string) => req<ReviewDetailPayload>(`/api/reviews/${encodeURIComponent(id)}`),
+  getReview: (id: string, signal?: AbortSignal) =>
+    req<ReviewDetailPayload>(`/api/reviews/${encodeURIComponent(id)}`, signal ? { signal } : undefined),
   updateReview: (id: string, body: Record<string, unknown>) =>
     req<{ review: ReviewSummary }>(`/api/reviews/${encodeURIComponent(id)}`, {
       method: 'PATCH',
@@ -493,6 +531,10 @@ const ROLE_RANK: Record<string, number> = {
   owner: 7,
 }
 
+export function canCommentPerm(perm?: string | null): boolean {
+  return (ROLE_RANK[perm || ''] || 0) >= ROLE_RANK.commenter
+}
+
 export function canContributePerm(perm?: string | null): boolean {
   return (ROLE_RANK[perm || ''] || 0) >= ROLE_RANK.contributor
 }
@@ -535,7 +577,12 @@ export function normReviewId(s: string | undefined | null): string {
 
 export function formatRelativeTime(iso: string): string {
   if (!iso) return ''
-  const norm = iso.includes('T') ? iso : iso.replace(' ', 'T')
+  let norm = iso.trim()
+  if (!norm.includes('T') && norm.includes(' ')) norm = norm.replace(' ', 'T')
+  // SQLite UTC timestamps without explicit timezone offset must be parsed as UTC
+  if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/.test(norm) && !/(?:Z|[+-]\d{2}:?\d{2})$/i.test(norm)) {
+    norm += 'Z'
+  }
   const d = new Date(norm)
   if (Number.isNaN(d.getTime())) return iso
   const diff = (Date.now() - d.getTime()) / 1000

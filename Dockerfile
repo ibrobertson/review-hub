@@ -1,14 +1,14 @@
 # Stage 1: Build React + TypeScript frontend
 FROM node:22-alpine AS frontend
 WORKDIR /build
-COPY frontend/package.json ./
-RUN npm install --no-audit --no-fund
+COPY frontend/package.json frontend/package-lock.json* ./
+RUN if [ -f package-lock.json ]; then npm ci --no-audit --no-fund; else npm install --no-audit --no-fund; fi
 COPY frontend/ ./
 RUN npm run build
 
 # Stage 2: Python FastAPI + SQLite + Pillow + ffmpeg runtime
 FROM python:3.12-slim
-ARG VERSION=1.0.0
+ARG VERSION=1.14.0
 # Commit of kit/ recorded in downloaded kits (.kit-origin); optional
 ARG KIT_COMMIT=unknown
 LABEL org.opencontainers.image.title="Review Hub" \
@@ -23,6 +23,7 @@ COPY backend/requirements.txt ./requirements.txt
 RUN pip install --no-cache-dir -r requirements.txt
 
 COPY backend/ ./backend/
+RUN rm -f ./backend/test_*.py
 # The public starter kit, served as /kit.tar.gz (see kit/README.md)
 COPY kit/ ./kit/
 COPY --from=frontend /build/dist ./frontend/dist

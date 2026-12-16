@@ -12,7 +12,6 @@ from pydantic import BaseModel, Field
 
 from auth import (
     Actor,
-    accessible_project_slugs,
     can_contribute,
     can_decide,
     has_project_team_access,
@@ -20,21 +19,26 @@ from auth import (
     permission_for_dept,
     permission_for_project,
     permission_for_review,
+    project_owner_id,
+    project_team_user_ids,
     require_authenticated,
     resolve_actor,
     team_project_slugs,
 )
 from db import get_conn, utc_now
+import events
 import notifications
+from security import validate_http_url
 
 router = APIRouter()
 
 DEFAULT_LEASE_HOURS = 24
 TARGET_TYPES = ("review", "ticket", "wo")
 ACTIVE_STATES = ("active", "in_review")
+VALID_LIST_STATES = ("active", "in_review", "completed", "released", "expired", "all")
 WO_NUM_RE = re.compile(r"\bWO[-_ ]?(\d+)\b", re.IGNORECASE)
 
-_broadcast_fn: Callable[[str, dict[str, Any], int | None], None] | None = None
+_broadcast_fn: Callable[[str, dict[str, Any], int | None], None] = events.broadcast_event
 
 
 def configure(broadcast_fn: Callable[[str, dict[str, Any], int | None], None]) -> None:
@@ -45,11 +49,6 @@ def configure(broadcast_fn: Callable[[str, dict[str, Any], int | None], None]) -
 def _broadcast(event: str, payload: dict[str, Any], owner_uid: int | None = None) -> None:
     if _broadcast_fn:
         _broadcast_fn(event, payload, owner_uid)
-
-
-def _owner_id(conn: sqlite3.Connection, project_slug: str) -> int | None:
-    r = conn.execute("SELECT owner_user_id FROM projects WHERE slug = ?", (project_slug,)).fetchone()
-    return r["owner_user_id"] if r else None
 
 
 def normalize_wo(raw: str) -> str:
@@ -120,7 +119,7 @@ def serialize_claim(row: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
     except Exception:
         paths = []
     remaining_sec = 0
-    if d.get("state") in ACTIVE_STATES and d.get("expires_at"):
+    if d.get("state") == "active" and d.get("expires_at"):
         try:
             exp_dt = datetime.strptime(d["expires_at"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
             remaining_sec = max(0, int((exp_dt - datetime.now(timezone.utc)).total_seconds()))
@@ -168,7 +167,11 @@ def find_path_warnings(
     for r in rows:
         if exclude_claim_id is not None and r["id"] == exclude_claim_id:
             continue
-        other_paths = normalize_paths(json.loads(r["paths_json"] or "[]"))
+        try:
+            raw_other = json.loads(r["paths_json"] or "[]")
+        except Exception:
+            raw_other = []
+        other_paths = normalize_paths(raw_other if isinstance(raw_other, list) else [])
         if not other_paths:
             continue
         overlaps: list[str] = []
@@ -292,9 +295,10 @@ def on_review_uploaded(
     return serialize_claim(updated) if updated else None
 
 
-def bump_wo_counter_from_board(conn: sqlite3.Connection, project_slug: str, board: dict[str, Any]) -> None:
-    """Keep projects.next_wo_number ahead of any WO already present in the repo's published board."""
+def _max_wo_in_board(board: dict[str, Any]) -> int:
     max_num = 0
+    if not isinstance(board, dict):
+        return 0
     for dept_data in (board.get("depts") or board.get("departments") or {}).values():
         if isinstance(dept_data, dict):
             for order in dept_data.get("orders") or []:
@@ -303,6 +307,12 @@ def bump_wo_counter_from_board(conn: sqlite3.Connection, project_slug: str, boar
     for item in board.get("attention") or []:
         if isinstance(item, dict):
             max_num = max(max_num, _extract_wo_int(str(item.get("id") or "")))
+    return max_num
+
+
+def bump_wo_counter_from_board(conn: sqlite3.Connection, project_slug: str, board: dict[str, Any]) -> None:
+    """Keep projects.next_wo_number ahead of any WO already present in the repo's published board."""
+    max_num = _max_wo_in_board(board)
     if max_num > 0:
         conn.execute(
             "UPDATE projects SET next_wo_number = MAX(COALESCE(next_wo_number, 1), ?) WHERE slug = ?",
@@ -322,11 +332,7 @@ def _seed_wo_counter(conn: sqlite3.Connection, project_slug: str) -> int:
         max_seen = max(max_seen, _extract_wo_int(r["work_order"]), _extract_wo_int(r["target_id"]))
     try:
         board = json.loads(prow["board_json"] or "{}")
-        for dept_data in (board.get("depts") or board.get("departments") or {}).values():
-            if isinstance(dept_data, dict):
-                for order in dept_data.get("orders") or []:
-                    if isinstance(order, dict):
-                        max_seen = max(max_seen, _extract_wo_int(str(order.get("id") or "")))
+        max_seen = max(max_seen, _max_wo_in_board(board))
     except Exception:
         pass
     return max(current, max_seen + 1)
@@ -368,13 +374,22 @@ class ClaimReassignIn(BaseModel):
     note: str = ""
 
 
-def _can_act_on_claim(actor: Actor, claim_row: sqlite3.Row) -> tuple[bool, bool]:
-    """Return (is_holder, is_lead_or_owner) for this claim."""
-    is_holder = actor.user_id is not None and claim_row["claimed_by_user_id"] == actor.user_id
+def _can_act_on_claim(
+    actor: Actor,
+    claim_row: sqlite3.Row,
+    *,
+    allow_revoked_holder: bool = False,
+) -> tuple[bool, bool]:
+    """Return (is_holder, is_lead_or_owner) for this claim, enforcing project scoping and active access."""
     proj = claim_row["project_slug"]
-    dept = claim_row["dept"] or ""
-    perm = permission_for_dept(actor, proj, dept) if dept else permission_for_project(actor, proj)
+    if actor.scoped_project_slug and actor.scoped_project_slug != proj:
+        return False, False
+    dept = (claim_row["dept"] or "").strip().lower()
+    perm = permission_for_dept(actor, proj, dept) if dept and dept != "unsure" else permission_for_project(actor, proj)
     is_lead = owns_project(actor, proj) or can_decide(perm)
+    raw_holder = actor.user_id is not None and claim_row["claimed_by_user_id"] == actor.user_id
+    has_team = is_lead or can_contribute(perm) or has_project_team_access(actor, proj, "contributor")
+    is_holder = raw_holder and (has_team or allow_revoked_holder)
     return is_holder, is_lead
 
 
@@ -392,14 +407,18 @@ def list_claims(
     project: str = Query("all"),
     state: str = Query("active"),
 ) -> dict[str, Any]:
+    if state not in VALID_LIST_STATES:
+        raise HTTPException(400, f"state must be one of: {', '.join(VALID_LIST_STATES)}")
     with get_conn() as conn:
         actor = resolve_actor(request, conn)
         require_authenticated(actor)
+        if actor.kind == "share":
+            raise HTTPException(403, "Team member access required to view checkouts")
         expire_stale_claims(conn, "" if project in ("", "all") else project)
-        allowed = accessible_project_slugs(actor, conn)
+        allowed = team_project_slugs(actor, "contributor", conn)
         if project and project != "all":
             if project not in allowed:
-                raise HTTPException(403, "You do not have access to this project")
+                raise HTTPException(403, "Team member access required for this project's checkouts")
             slugs = [project]
         else:
             slugs = sorted(allowed)
@@ -414,20 +433,20 @@ def list_claims(
             clauses.append("state = ?")
             params.append(state)
         rows = conn.execute(
-            f"SELECT * FROM claims WHERE {' AND '.join(clauses)} ORDER BY claimed_at DESC, id DESC LIMIT 200",
+            f"SELECT * FROM claims WHERE {' AND '.join(clauses)} ORDER BY claimed_at DESC, id DESC",
             params,
         ).fetchall()
-        # Filter dept-scoped grants cleanly
+        # Filter dept-scoped grants cleanly before applying the 200-item cap
         visible = []
         for r in rows:
-            if owns_project(actor, r["project_slug"]):
+            if owns_project(actor, r["project_slug"]) or can_contribute(permission_for_project(actor, r["project_slug"])):
                 visible.append(r)
-            elif permission_for_project(actor, r["project_slug"]) is not None:
-                visible.append(r)
-            elif r["dept"] and permission_for_dept(actor, r["project_slug"], r["dept"]) is not None:
+            elif r["dept"] and can_contribute(permission_for_dept(actor, r["project_slug"], r["dept"])):
                 visible.append(r)
             elif r["claimed_by_user_id"] == actor.user_id:
                 visible.append(r)
+            if len(visible) >= 200:
+                break
         return {"claims": [serialize_claim(r) for r in visible]}
 
 
@@ -442,18 +461,21 @@ def create_claim(body: ClaimCreateIn, request: Request) -> dict[str, Any]:
     proj = body.project_slug.strip()
     if not proj:
         raise HTTPException(400, "project_slug is required")
+    pr_url = validate_http_url(body.pr_url, max_len=400, field="PR URL")
 
-    with get_conn() as conn:
+    with get_conn(immediate=True) as conn:
         actor = resolve_actor(request, conn)
         require_authenticated(actor)
         if actor.kind == "share" or actor.user_id is None:
             raise HTTPException(403, "Signed-in team member or agent API key required to check out work")
+        if actor.scoped_project_slug and actor.scoped_project_slug != proj:
+            raise HTTPException(403, f"API key is scoped to '{actor.scoped_project_slug}', not '{proj}'")
         if not conn.execute("SELECT 1 FROM projects WHERE slug = ?", (proj,)).fetchone():
             raise HTTPException(404, f"Project '{proj}' not found")
 
         expire_stale_claims(conn, proj)
 
-        dept = body.dept.strip().lower()
+        req_dept = body.dept.strip().lower()
         wo = normalize_wo(body.work_order)
 
         if ttype == "review":
@@ -463,15 +485,19 @@ def create_claim(body: ClaimCreateIn, request: Request) -> dict[str, Any]:
             perm = permission_for_review(actor, rev)
             if not can_contribute(perm):
                 raise HTTPException(403, "Contributor or higher permission required to check out this review")
-            dept = dept or (rev["dept"] or "").strip().lower()
+            # Derive dept authoritatively from the review so callers cannot hide claims from dept leads
+            dept = (rev["dept"] or "").strip().lower() or req_dept
             wo = wo or normalize_wo(rev["work_order"] or "")
         elif ttype == "ticket":
             tk = conn.execute("SELECT * FROM tickets WHERE id = ? AND project_slug = ?", (tid, proj)).fetchone()
             if not tk:
                 raise HTTPException(404, f"Ticket '{tid}' not found in '{proj}'")
-            dept = dept or (tk["area"] or "").strip().lower()
+            tk_area = (tk["area"] or "").strip().lower()
+            dept = tk_area if (tk_area and tk_area != "unsure") else (req_dept or tk_area)
             perm = permission_for_dept(actor, proj, dept) if dept and dept != "unsure" else permission_for_project(actor, proj)
-            if not can_contribute(perm) and not has_project_team_access(actor, proj, "contributor"):
+            if not can_contribute(perm) and not (
+                (not dept or dept == "unsure") and has_project_team_access(actor, proj, "contributor")
+            ):
                 raise HTTPException(403, "Contributor or higher permission required to check out tickets")
             if tk["review_id"] and not wo:
                 rev = conn.execute("SELECT work_order FROM reviews WHERE id = ?", (tk["review_id"],)).fetchone()
@@ -480,6 +506,7 @@ def create_claim(body: ClaimCreateIn, request: Request) -> dict[str, Any]:
         else:  # 'wo'
             tid = normalize_wo(tid)
             wo = tid
+            dept = req_dept
             perm = permission_for_dept(actor, proj, dept) if dept else permission_for_project(actor, proj)
             if not can_contribute(perm) and not (not dept and has_project_team_access(actor, proj, "contributor")):
                 raise HTTPException(403, "Contributor or higher permission required to check out work orders")
@@ -516,7 +543,7 @@ def create_claim(body: ClaimCreateIn, request: Request) -> dict[str, Any]:
                     holder_name,
                     agent_name,
                     body.branch.strip()[:160],
-                    body.pr_url.strip()[:400],
+                    pr_url,
                     json.dumps(paths),
                     body.note.strip()[:500],
                     now,
@@ -532,8 +559,10 @@ def create_claim(body: ClaimCreateIn, request: Request) -> dict[str, Any]:
                    ORDER BY id DESC LIMIT 1""",
                 (proj, ttype, tid, wo, wo),
             ).fetchone()
-            holder_info = serialize_claim(existing) if existing else None
-            who = holder_info["claimed_by_name"] if holder_info else "another teammate"
+            if not existing:
+                raise
+            holder_info = serialize_claim(existing)
+            who = holder_info["claimed_by_name"] or "another teammate"
             raise HTTPException(
                 409,
                 {
@@ -544,7 +573,7 @@ def create_claim(body: ClaimCreateIn, request: Request) -> dict[str, Any]:
 
         row = conn.execute("SELECT * FROM claims WHERE id = ?", (cur.lastrowid,)).fetchone()
         claim = serialize_claim(row)
-        owner_uid = _owner_id(conn, proj)
+        owner_uid = project_owner_id(conn, proj)
 
     _broadcast("claim_created", {"project_slug": proj, "claim": claim}, owner_uid)
     return {"claim": claim, "path_warnings": warnings}
@@ -552,6 +581,9 @@ def create_claim(body: ClaimCreateIn, request: Request) -> dict[str, Any]:
 
 @router.post("/api/claims/{claim_id}/heartbeat")
 def heartbeat_claim(claim_id: int, body: ClaimHeartbeatIn, request: Request) -> dict[str, Any]:
+    if body.state is not None and body.state not in ACTIVE_STATES:
+        raise HTTPException(400, f"state must be one of: {', '.join(ACTIVE_STATES)}")
+    new_pr_val = validate_http_url(body.pr_url, max_len=400, field="PR URL") if body.pr_url is not None else None
     with get_conn() as conn:
         actor = resolve_actor(request, conn)
         require_authenticated(actor)
@@ -569,13 +601,18 @@ def heartbeat_claim(claim_id: int, body: ClaimHeartbeatIn, request: Request) -> 
         now = utc_now()
         exp = _lease_expiry(body.lease_hours)
         new_branch = row["branch"] if body.branch is None else body.branch.strip()[:160]
-        new_pr = row["pr_url"] if body.pr_url is None else body.pr_url.strip()[:400]
+        new_pr = row["pr_url"] if new_pr_val is None else new_pr_val
         new_note = row["note"] if body.note is None else body.note.strip()[:500]
         new_agent = row["agent_name"] if body.agent_name is None else body.agent_name.strip()[:80]
-        new_paths = json.loads(row["paths_json"] or "[]") if body.paths is None else normalize_paths(body.paths)
-        new_state = row["state"]
-        if body.state in ACTIVE_STATES:
-            new_state = body.state
+        if body.paths is None:
+            try:
+                raw_p = json.loads(row["paths_json"] or "[]")
+            except Exception:
+                raw_p = []
+            new_paths = normalize_paths(raw_p if isinstance(raw_p, list) else [])
+        else:
+            new_paths = normalize_paths(body.paths)
+        new_state = body.state if body.state is not None else row["state"]
 
         warnings = find_path_warnings(conn, row["project_slug"], new_paths, exclude_claim_id=claim_id)
         conn.execute(
@@ -587,7 +624,7 @@ def heartbeat_claim(claim_id: int, body: ClaimHeartbeatIn, request: Request) -> 
         )
         updated = conn.execute("SELECT * FROM claims WHERE id = ?", (claim_id,)).fetchone()
         claim = serialize_claim(updated)
-        owner_uid = _owner_id(conn, row["project_slug"])
+        owner_uid = project_owner_id(conn, row["project_slug"])
 
     _broadcast("claim_updated", {"project_slug": row["project_slug"], "claim": claim}, owner_uid)
     return {"claim": claim, "path_warnings": warnings}
@@ -601,7 +638,11 @@ def release_claim(claim_id: int, request: Request) -> dict[str, Any]:
         row = conn.execute("SELECT * FROM claims WHERE id = ?", (claim_id,)).fetchone()
         if not row:
             raise HTTPException(404, "Checkout not found")
-        is_holder, is_lead = _can_act_on_claim(actor, row)
+        expire_stale_claims(conn, row["project_slug"])
+        row = conn.execute("SELECT * FROM claims WHERE id = ?", (claim_id,)).fetchone()
+        if row["state"] not in ACTIVE_STATES:
+            raise HTTPException(409, f"Checkout is already {row['state']}")
+        is_holder, is_lead = _can_act_on_claim(actor, row, allow_revoked_holder=True)
         if not (is_holder or is_lead):
             raise HTTPException(403, "Only the checkout holder or a lead/owner can release this checkout")
         now = utc_now()
@@ -611,7 +652,7 @@ def release_claim(claim_id: int, request: Request) -> dict[str, Any]:
         )
         updated = conn.execute("SELECT * FROM claims WHERE id = ?", (claim_id,)).fetchone()
         claim = serialize_claim(updated)
-        owner_uid = _owner_id(conn, row["project_slug"])
+        owner_uid = project_owner_id(conn, row["project_slug"])
         notified: set[int] = set()
         if not is_holder and row["claimed_by_user_id"]:
             label = row["work_order"] or row["target_id"]
@@ -621,7 +662,7 @@ def release_claim(claim_id: int, request: Request) -> dict[str, Any]:
                 "reply",
                 title=f"{actor.display_name or 'A lead'} released your checkout on {label}",
                 body=f"Project: {row['project_slug']}",
-                actor_user_id=actor.user_id,
+                actor_user_id=None if actor.kind == "agent" else actor.user_id,
                 actor_name=actor.display_name or "",
                 project_slug=row["project_slug"],
                 review_id=row["target_id"] if row["target_type"] == "review" else "",
@@ -642,6 +683,10 @@ def complete_claim(claim_id: int, request: Request) -> dict[str, Any]:
         row = conn.execute("SELECT * FROM claims WHERE id = ?", (claim_id,)).fetchone()
         if not row:
             raise HTTPException(404, "Checkout not found")
+        expire_stale_claims(conn, row["project_slug"])
+        row = conn.execute("SELECT * FROM claims WHERE id = ?", (claim_id,)).fetchone()
+        if row["state"] not in ACTIVE_STATES:
+            raise HTTPException(409, f"Checkout is already {row['state']}")
         is_holder, is_lead = _can_act_on_claim(actor, row)
         if not (is_holder or is_lead):
             raise HTTPException(403, "Only the checkout holder or a lead/owner can complete this checkout")
@@ -652,7 +697,7 @@ def complete_claim(claim_id: int, request: Request) -> dict[str, Any]:
         )
         updated = conn.execute("SELECT * FROM claims WHERE id = ?", (claim_id,)).fetchone()
         claim = serialize_claim(updated)
-        owner_uid = _owner_id(conn, row["project_slug"])
+        owner_uid = project_owner_id(conn, row["project_slug"])
 
     _broadcast("claim_closed", {"project_slug": row["project_slug"], "claim": claim}, owner_uid)
     return {"claim": claim}
@@ -666,6 +711,8 @@ def reassign_claim(claim_id: int, body: ClaimReassignIn, request: Request) -> di
         row = conn.execute("SELECT * FROM claims WHERE id = ?", (claim_id,)).fetchone()
         if not row:
             raise HTTPException(404, "Checkout not found")
+        expire_stale_claims(conn, row["project_slug"])
+        row = conn.execute("SELECT * FROM claims WHERE id = ?", (claim_id,)).fetchone()
         if row["state"] not in ACTIVE_STATES:
             raise HTTPException(409, f"Checkout is already {row['state']}")
         is_holder, is_lead = _can_act_on_claim(actor, row)
@@ -677,23 +724,9 @@ def reassign_claim(claim_id: int, body: ClaimReassignIn, request: Request) -> di
         ).fetchone()
         if not target_user or not target_user["active"]:
             raise HTTPException(404, "Target user not found or inactive")
-        # Verify target user has contributor+ access to this project (or owns it / is site admin)
         proj = row["project_slug"]
-        prow = conn.execute("SELECT owner_user_id FROM projects WHERE slug = ?", (proj,)).fetchone()
-        is_target_team = (
-            target_user["role"] == "owner"
-            or (prow and prow["owner_user_id"] == target_user["id"])
-            or conn.execute(
-                """SELECT 1 FROM user_grants
-                   WHERE user_id = ? AND permission IN ('contributor', 'lead', 'co_owner')
-                     AND ((scope_type = 'project' AND scope_value = ?)
-                       OR (scope_type = 'dept' AND project_slug = ? AND (? = '' OR LOWER(scope_value) = LOWER(?))))
-                   LIMIT 1""",
-                (target_user["id"], proj, proj, row["dept"] or "", row["dept"] or ""),
-            ).fetchone()
-            is not None
-        )
-        if not is_target_team:
+        team_ids = project_team_user_ids(conn, proj, row["dept"] or "", "contributor")
+        if target_user["id"] not in team_ids:
             raise HTTPException(400, "Target user needs contributor (or higher) permission on this project/department")
 
         now = utc_now()
@@ -703,13 +736,14 @@ def reassign_claim(claim_id: int, body: ClaimReassignIn, request: Request) -> di
         prev_uid = row["claimed_by_user_id"]
         conn.execute(
             """UPDATE claims
-               SET claimed_by_user_id = ?, claimed_by_key_id = NULL, claimed_by_name = ?, note = ?, heartbeat_at = ?, expires_at = ?
+               SET claimed_by_user_id = ?, claimed_by_key_id = NULL, claimed_by_name = ?, agent_name = '',
+                   note = ?, heartbeat_at = ?, expires_at = ?
                WHERE id = ?""",
             (target_user["id"], new_name, new_note, now, exp, claim_id),
         )
         updated = conn.execute("SELECT * FROM claims WHERE id = ?", (claim_id,)).fetchone()
         claim = serialize_claim(updated)
-        owner_uid = _owner_id(conn, proj)
+        owner_uid = project_owner_id(conn, proj)
         label = row["work_order"] or row["target_id"]
         notified = notifications.notify(
             conn,
@@ -717,7 +751,7 @@ def reassign_claim(claim_id: int, body: ClaimReassignIn, request: Request) -> di
             "reply",
             title=f"{actor.display_name or 'A teammate'} assigned checkout {label} to {new_name}",
             body=notifications.preview(new_note or f"Project: {proj}"),
-            actor_user_id=actor.user_id,
+            actor_user_id=None if actor.kind == "agent" else actor.user_id,
             actor_name=actor.display_name or "",
             project_slug=proj,
             review_id=row["target_id"] if row["target_type"] == "review" else "",
@@ -732,11 +766,13 @@ def reassign_claim(claim_id: int, body: ClaimReassignIn, request: Request) -> di
 
 @router.post("/api/projects/{slug}/next-wo")
 def api_next_wo(slug: str, request: Request) -> dict[str, Any]:
-    with get_conn() as conn:
+    with get_conn(immediate=True) as conn:
         actor = resolve_actor(request, conn)
         require_authenticated(actor)
         if actor.kind == "share":
             raise HTTPException(403, "Share links cannot mint work orders")
+        if actor.scoped_project_slug and actor.scoped_project_slug != slug:
+            raise HTTPException(403, f"API key is scoped to '{actor.scoped_project_slug}', not '{slug}'")
         if not has_project_team_access(actor, slug, "contributor"):
             raise HTTPException(403, f"Contributor permission required for '{slug}'")
         wo_id, num = mint_next_wo(conn, slug)

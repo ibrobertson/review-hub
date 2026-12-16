@@ -26,7 +26,7 @@ GENERIC = [
     (r"/home/[a-z_][a-z0-9_-]*", "home path"),
     (r"/Users/[A-Za-z][A-Za-z0-9_-]*/", "macOS home path"),
     (r"C:\\\\?Users\\\\?(?!<user>|dev\b|art\b|R\b|\.\.\.|<)[A-Za-z]", "Windows home path"),
-    (r"\b(?:10|100|172|192)\.\d{1,3}\.\d{1,3}\.\d{1,3}\b", "private/CGNAT IP"),
+    (r"\b(?:10\.\d{1,3}|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])|172\.(?:1[6-9]|2\d|3[01])|192\.168)\.\d{1,3}\.\d{1,3}\b", "private/CGNAT IP"),
     (r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+\.[A-Za-z]{2,}", "email address"),
     (r"(?i)tailscale|tailnet|\.ts\.net\b", "VPN/tailnet"),
     (r"(?i)llama[-_.]?(swap|cpp|gamewatch)|gamewatch|local-llm", "local-model service"),
@@ -45,7 +45,12 @@ ALLOW = {"rhk_secret_test_key"}
 # Tailscale named as one of several generic reverse proxies.
 ALLOW_LINES_OUTSIDE_KIT = [re.compile(r"github\.com/[A-Za-z0-9-]+/review-hub\b"), re.compile(r"Tailscale Funnel"), re.compile(r"REVIEW_HUB_TRUSTED_NETWORKS")]
 
-TEXT_EXT = {".md", ".py", ".sh", ".ps1", ".js", ".css", ".json", ".gd", ".cfg", ".txt", ".html", ".toml", ".yaml", ".yml", ""}
+TEXT_EXT = {
+    ".md", ".py", ".sh", ".ps1", ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs",
+    ".css", ".svg", ".json", ".gd", ".gdshader", ".tscn", ".tres",
+    ".cfg", ".ini", ".sql", ".txt", ".html", ".toml", ".yaml", ".yml", "",
+}
+SKIP_DIRS = {"__pycache__", "node_modules", "dist", ".git", ".venv", "venv"}
 
 
 def load_private(path: Path | None) -> list[tuple[str, str]]:
@@ -80,21 +85,39 @@ def scan(files: list[Path], patterns: list[tuple[str, str]]) -> list[str]:
                 for m in rx.finditer(line):
                     if m.group(0) in ALLOW:
                         continue
-                    hits.append(f"{f.relative_to(ROOT)}:{n}: [{why}] {m.group(0)!r}  | {line.strip()[:120]}")
+                    try:
+                        disp = f.relative_to(ROOT)
+                    except ValueError:
+                        disp = f
+                    hits.append(f"{disp}:{n}: [{why}] {m.group(0)!r}  | {line.strip()[:120]}")
     return hits
 
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--denylist", type=Path, help="private terms, one regex per line")
-    ap.add_argument("paths", nargs="*", help="files/folders to check (default: kit/, README.md, backend/app.py)")
+    ap.add_argument("paths", nargs="*", help="files/folders to check (default: kit/, README.md, backend/app.py, backend/agent_guide.md)")
     a = ap.parse_args()
     private = load_private(a.denylist)
-    targets = [Path(p).resolve() for p in a.paths] or [ROOT / "kit", ROOT / "README.md", ROOT / "backend" / "app.py"]
+    if a.paths:
+        targets = [Path(p).resolve() for p in a.paths]
+        missing = [t for t in targets if not t.exists()]
+        if missing:
+            for m in missing:
+                print(f"SCRUB-CHECK: path not found: {m}", file=sys.stderr)
+            return 2
+    else:
+        targets = [
+            p for p in (ROOT / "kit", ROOT / "README.md", ROOT / "backend" / "app.py", ROOT / "backend" / "agent_guide.md")
+            if p.exists()
+        ]
     files: list[Path] = []
     for t in targets:
         if t.is_dir():
-            files += sorted(p for p in t.rglob("*") if p.is_file() and "__pycache__" not in p.parts)
+            files += sorted(
+                p for p in t.rglob("*")
+                if p.is_file() and not (SKIP_DIRS & set(p.parts))
+            )
         elif t.is_file():
             files.append(t)
     me = Path(__file__).resolve()

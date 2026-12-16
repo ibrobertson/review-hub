@@ -33,6 +33,7 @@ import {
 } from 'lucide-react'
 import type { MediaItem, RedlineEntry, VectorMark } from '../types'
 import { api } from '../api'
+import { errorMessage } from '../utils'
 
 type ToolId = 'inspect' | 'pen' | 'highlight' | 'arrow' | 'box' | 'circle' | 'text' | 'pin'
 type StrokeSize = 'sm' | 'md' | 'lg'
@@ -76,9 +77,9 @@ interface RedlineStudioProps {
 }
 
 function fmtTime(sec: number): string {
-  const safe = Math.max(0, sec || 0)
-  const m = Math.floor(safe / 60)
-  const s = safe - m * 60
+  const tenths = Math.round(Math.max(0, sec || 0) * 10)
+  const m = Math.floor(tenths / 600)
+  const s = (tenths % 600) / 10
   return `${m}:${s < 10 ? '0' : ''}${s.toFixed(1)}`
 }
 
@@ -211,23 +212,35 @@ export function RedlineStudio({
   onCreateTicket,
   onShare,
 }: RedlineStudioProps) {
-  const [index, setIndex] = useState(initialIndex)
+  const [index, setIndex] = useState(() =>
+    mediaList.length > 0 ? Math.max(0, Math.min(initialIndex, mediaList.length - 1)) : 0,
+  )
   const item = mediaList[index]
   const isVideo = item?.kind === 'video'
 
   // Editing existing redline ID (null = creating new redline)
   const [activeEditId, setActiveEditId] = useState<number | null>(editingRedline?.id ?? null)
 
-  // Drawing state
+  // Drawing state (atomic history avoids StrictMode double-undo and makes drags undoable)
   const [tool, setTool] = useState<ToolId>(readOnly ? 'inspect' : 'pen')
   const [color, setColor] = useState<string>('#e5534b')
   const [strokeSize, setStrokeSize] = useState<StrokeSize>('md')
-  const [marks, setMarks] = useState<VectorMark[]>(() =>
-    editingRedline && editingRedline.kind !== 'video_comments' && editingRedline.kind !== 'audio_comments'
-      ? (editingRedline.annotations as VectorMark[])
-      : [],
-  )
-  const [redoStack, setRedoStack] = useState<VectorMark[][]>([])
+  const [history, setHistory] = useState<{
+    past: VectorMark[][]
+    present: VectorMark[]
+    future: VectorMark[][]
+  }>(() => ({
+    past: [],
+    present:
+      editingRedline && editingRedline.kind !== 'video_comments' && editingRedline.kind !== 'audio_comments'
+        ? (editingRedline.annotations as VectorMark[])
+        : [],
+    future: [],
+  }))
+  const marks = history.present
+  const canUndo = history.past.length > 0
+  const canRedo = history.future.length > 0
+
   const [drawing, setDrawing] = useState(false)
   const [draggingPinIdx, setDraggingPinIdx] = useState<number | null>(null)
   const [hoveredPinIdx, setHoveredPinIdx] = useState<number | null>(null)
@@ -235,12 +248,15 @@ export function RedlineStudio({
   const [showSavedOverlay, setShowSavedOverlay] = useState(true)
 
   const [backdrop, setBackdrop] = useState<'dark' | 'gray' | 'light'>('dark')
-  const [zoom, setZoom] = useState(1)
+  // Atomic zoom + pan prevents StrictMode double-pan inside zoomAtPoint
+  const [view, setView] = useState({ zoom: 1, pan: { x: 0, y: 0 } })
+  const zoom = view.zoom
+  const pan = view.pan
   const swipeStart = useRef<{ x: number; y: number } | null>(null)
-  const [pan, setPan] = useState({ x: 0, y: 0 })
   const [panning, setPanning] = useState<{ sx: number; sy: number; ox: number; oy: number } | null>(null)
   const [overallComment, setOverallComment] = useState(editingRedline?.overall_comment || '')
   const [pendingText, setPendingText] = useState<{ x: number; y: number; value: string } | null>(null)
+  const textCommittedRef = useRef(false)
   const [saving, setSaving] = useState(false)
   const [savedBanner, setSavedBanner] = useState('')
   const [saveError, setSaveError] = useState('')
@@ -249,7 +265,7 @@ export function RedlineStudio({
   const videoRef = useRef<HTMLVideoElement>(null)
   const [rate, setRate] = useState(1)
   const [fps, setFps] = useState<24 | 30 | 60>(30)
-  const [paused, setPaused] = useState(false)
+  const [paused, setPaused] = useState(true)
   const [currentTime, setCurrentTime] = useState(0)
   const [duration, setDuration] = useState(0)
   const [loopA, setLoopA] = useState<number | null>(null)
@@ -315,41 +331,54 @@ export function RedlineStudio({
     window.setTimeout(() => setSavedBanner((cur) => (cur === msg ? '' : cur)), 2800)
   }, [])
 
+  const setMarksFresh = useCallback((next: VectorMark[]) => {
+    setHistory({ past: [], present: next, future: [] })
+  }, [])
+
   const pushMarks = useCallback((updater: (prev: VectorMark[]) => VectorMark[]) => {
-    setMarks((prev) => {
-      const next = updater(prev)
-      setRedoStack([])
-      return next
-    })
+    setHistory((h) => ({
+      past: [...h.past.slice(-99), h.present],
+      present: updater(h.present),
+      future: [],
+    }))
+  }, [])
+
+  const mutateMarks = useCallback((updater: (prev: VectorMark[]) => VectorMark[]) => {
+    setHistory((h) => ({ ...h, present: updater(h.present) }))
   }, [])
 
   const undo = useCallback(() => {
-    setMarks((prev) => {
-      if (!prev.length) return prev
-      setRedoStack((r) => [...r, prev])
-      return prev.slice(0, -1)
+    setHistory((h) => {
+      if (!h.past.length) return h
+      const previous = h.past[h.past.length - 1]
+      return {
+        past: h.past.slice(0, -1),
+        present: previous,
+        future: [h.present, ...h.future.slice(0, 99)],
+      }
     })
   }, [])
 
   const redo = useCallback(() => {
-    setRedoStack((prev) => {
-      if (!prev.length) return prev
-      const nextMarks = prev[prev.length - 1]
-      setMarks(nextMarks)
-      return prev.slice(0, -1)
+    setHistory((h) => {
+      if (!h.future.length) return h
+      const next = h.future[0]
+      return {
+        past: [...h.past.slice(-99), h.present],
+        present: next,
+        future: h.future.slice(1),
+      }
     })
   }, [])
 
   const resetForItem = useCallback(() => {
     setActiveEditId(null)
     setTool(readOnly ? 'inspect' : 'pen')
-    setMarks([])
-    setRedoStack([])
+    setHistory({ past: [], present: [], future: [] })
     setDrawing(false)
     setDraggingPinIdx(null)
     setHoveredPinIdx(null)
-    setZoom(1)
-    setPan({ x: 0, y: 0 })
+    setView({ zoom: 1, pan: { x: 0, y: 0 } })
     setOverallComment('')
     setPendingText(null)
     setVideoComments([])
@@ -357,12 +386,13 @@ export function RedlineStudio({
     setCommentInput('')
     setCapturedFrame(null)
     setRate(1)
+    setPaused(true)
     setCurrentTime(0)
     setDuration(0)
     setLoopA(null)
     setLoopB(null)
     setSaveError('')
-  }, [])
+  }, [readOnly])
 
   const trySwitch = useCallback(
     (nextIdx: number) => {
@@ -402,8 +432,8 @@ export function RedlineStudio({
   // Spacebar pan tracking
   useEffect(() => {
     const onDown = (e: KeyboardEvent) => {
-      const t = e.target as HTMLElement
-      if (['INPUT', 'TEXTAREA', 'SELECT'].includes(t.tagName)) return
+      const t = e.target as HTMLElement | null
+      if (t && ['INPUT', 'TEXTAREA', 'SELECT'].includes(t.tagName)) return
       if (e.code === 'Space' && activeCanvasMode) {
         e.preventDefault()
         setSpaceDown(true)
@@ -412,45 +442,59 @@ export function RedlineStudio({
     const onUp = (e: KeyboardEvent) => {
       if (e.code === 'Space') setSpaceDown(false)
     }
+    const onBlur = () => setSpaceDown(false)
     window.addEventListener('keydown', onDown)
     window.addEventListener('keyup', onUp)
+    window.addEventListener('blur', onBlur)
     return () => {
       window.removeEventListener('keydown', onDown)
       window.removeEventListener('keyup', onUp)
+      window.removeEventListener('blur', onBlur)
     }
   }, [activeCanvasMode])
 
-  const zoomAtPoint = useCallback(
-    (delta: number, clientX?: number, clientY?: number) => {
-      setZoom((prevZoom) => {
-        const nextZoom = Math.max(0.5, Math.min(5, +(prevZoom + delta).toFixed(2)))
-        if (nextZoom === prevZoom) return prevZoom
-        if (clientX !== undefined && clientY !== undefined && stageRef.current) {
-          const rect = stageRef.current.getBoundingClientRect()
-          const cx = clientX - (rect.left + rect.width / 2)
-          const cy = clientY - (rect.top + rect.height / 2)
-          const ratio = nextZoom / prevZoom
-          setPan((p) => ({
-            x: cx - (cx - p.x) * ratio,
-            y: cy - (cy - p.y) * ratio,
-          }))
+  const zoomAtPoint = useCallback((delta: number, clientX?: number, clientY?: number) => {
+    const rect = clientX !== undefined && clientY !== undefined ? stageRef.current?.getBoundingClientRect() : null
+    setView((prev) => {
+      const nextZoom = Math.max(0.5, Math.min(5, +(prev.zoom + delta).toFixed(2)))
+      if (nextZoom === prev.zoom) return prev
+      if (rect && clientX !== undefined && clientY !== undefined) {
+        const cx = clientX - (rect.left + rect.width / 2)
+        const cy = clientY - (rect.top + rect.height / 2)
+        const ratio = nextZoom / prev.zoom
+        return {
+          zoom: nextZoom,
+          pan: {
+            x: cx - (cx - prev.pan.x) * ratio,
+            y: cy - (cy - prev.pan.y) * ratio,
+          },
         }
-        return nextZoom
-      })
-    },
-    [],
-  )
+      }
+      return { ...prev, zoom: nextZoom }
+    })
+  }, [])
+
+  // Native non-passive wheel listener so preventDefault() stops page scroll without console warnings
+  useEffect(() => {
+    const el = stageRef.current
+    if (!el || !activeCanvasMode) return
+    const onWheel = (e: WheelEvent) => {
+      e.preventDefault()
+      const delta = e.deltaY < 0 ? 0.18 : -0.18
+      zoomAtPoint(delta, e.clientX, e.clientY)
+    }
+    el.addEventListener('wheel', onWheel, { passive: false })
+    return () => el.removeEventListener('wheel', onWheel)
+  }, [activeCanvasMode, zoomAtPoint])
 
   const setNativePixelZoom = useCallback(() => {
     const img = imgRef.current
     if (!img || !img.naturalWidth || !img.clientWidth) {
-      setZoom(1)
-      setPan({ x: 0, y: 0 })
+      setView({ zoom: 1, pan: { x: 0, y: 0 } })
       return
     }
     const ratio = img.naturalWidth / img.clientWidth
-    setZoom(Math.max(0.5, Math.min(5, +ratio.toFixed(2))))
-    setPan({ x: 0, y: 0 })
+    setView({ zoom: Math.max(0.5, Math.min(5, +ratio.toFixed(2))), pan: { x: 0, y: 0 } })
   }, [])
 
   const handleSave = useCallback(
@@ -512,8 +556,7 @@ export function RedlineStudio({
               author_name: guestName || undefined,
             })
           }
-          setMarks([])
-          setRedoStack([])
+          setMarksFresh([])
           setOverallComment('')
           setActiveEditId(null)
           const msg = capturedFrame
@@ -528,16 +571,22 @@ export function RedlineStudio({
           if (capturedFrame && isVideo) {
             // Return cleanly to the video while preserving any queued videoComments!
             setCapturedFrame(null)
+            setView({ zoom: 1, pan: { x: 0, y: 0 } })
           }
           if (opts?.closeAfter) {
             onClose()
           } else if (opts?.nextAfter && mediaList.length > 1) {
+            if (isVideo && (videoComments.length > 0 || videoOverallComment.trim() !== '')) {
+              if (!window.confirm('You still have unsaved video comments. Advance to next media without saving them?')) {
+                return
+              }
+            }
             setIndex((i) => (i + 1) % mediaList.length)
             resetForItem()
           }
         }
       } catch (ex) {
-        setSaveError(String(ex))
+        setSaveError(errorMessage(ex, 'Could not save redline.'))
       } finally {
         setSaving(false)
       }
@@ -554,6 +603,8 @@ export function RedlineStudio({
       reviewId,
       marks,
       overallComment,
+      guestName,
+      setMarksFresh,
       onSaved,
       flashSaved,
       onClose,
@@ -565,22 +616,22 @@ export function RedlineStudio({
   // Keyboard shortcuts
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      const t = e.target as HTMLElement
+      const t = e.target as HTMLElement | null
       // The Community Hub composer is open on top of the viewer: its keys are not ours
       if (document.querySelector('.above-studio')) return
-      const isInput = ['INPUT', 'TEXTAREA', 'SELECT'].includes(t.tagName)
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {
+      const isInput = Boolean(t && ['INPUT', 'TEXTAREA', 'SELECT'].includes(t.tagName))
+      if (!readOnly && (e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {
         e.preventDefault()
         if (isDirty) handleSave()
         return
       }
-      if (!isInput && (e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'z') {
+      if (!readOnly && !isInput && (e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'z') {
         e.preventDefault()
         if (e.shiftKey) redo()
         else undo()
         return
       }
-      if (!isInput && (e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'y') {
+      if (!readOnly && !isInput && (e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'y') {
         e.preventDefault()
         redo()
         return
@@ -590,6 +641,8 @@ export function RedlineStudio({
         e.preventDefault()
         if (pendingText) setPendingText(null)
         else tryClose()
+      } else if (e.metaKey || e.ctrlKey || e.altKey) {
+        return
       } else if (activeCanvasMode) {
         const map: Record<string, ToolId> = {
           v: 'inspect',
@@ -602,19 +655,18 @@ export function RedlineStudio({
           c: 'pin',
         }
         const nextTool = map[e.key.toLowerCase()]
-        if (nextTool) setTool(nextTool)
+        if (nextTool && !readOnly) setTool(nextTool)
         else if (e.key === '+' || e.key === '=') zoomAtPoint(0.25)
         else if (e.key === '-') zoomAtPoint(-0.25)
         else if (e.key === '0') {
-          setZoom(1)
-          setPan({ x: 0, y: 0 })
+          setView({ zoom: 1, pan: { x: 0, y: 0 } })
         } else if (e.key === '1') setNativePixelZoom()
-        else if (e.key === 'ArrowLeft' && mediaList.length > 1) trySwitch(index - 1)
-        else if (e.key === 'ArrowRight' && mediaList.length > 1) trySwitch(index + 1)
+        else if (e.key === 'ArrowLeft' && mediaList.length > 1 && !capturedFrame) trySwitch(index - 1)
+        else if (e.key === 'ArrowRight' && mediaList.length > 1 && !capturedFrame) trySwitch(index + 1)
       } else if (isVideo && videoRef.current) {
         if (e.key === ' ') {
           e.preventDefault()
-          if (videoRef.current.paused) videoRef.current.play()
+          if (videoRef.current.paused) videoRef.current.play().catch(() => {})
           else videoRef.current.pause()
         } else if (e.key === ',' || e.key === '.') {
           e.preventDefault()
@@ -630,7 +682,9 @@ export function RedlineStudio({
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
   }, [
+    readOnly,
     activeCanvasMode,
+    capturedFrame,
     isVideo,
     index,
     mediaList.length,
@@ -649,42 +703,50 @@ export function RedlineStudio({
   const getNormPoint = (e: React.PointerEvent<HTMLCanvasElement>) => {
     const r = e.currentTarget.getBoundingClientRect()
     return {
-      x: Math.max(0, Math.min(1, (e.clientX - r.left) / r.width)),
-      y: Math.max(0, Math.min(1, (e.clientY - r.top) / r.height)),
+      x: Math.max(0, Math.min(1, r.width > 0 ? (e.clientX - r.left) / r.width : 0)),
+      y: Math.max(0, Math.min(1, r.height > 0 ? (e.clientY - r.top) / r.height : 0)),
     }
   }
 
   const findPinAt = (pt: { x: number; y: number }): number | null => {
-    const hitR = 0.025
+    const w = Math.max(1, canvasSize.w)
+    const h = Math.max(1, canvasSize.h)
+    const hitPx = Math.max(14, Math.round(w / 72)) * 1.4
+    const px = pt.x * w
+    const py = pt.y * h
     for (let i = marks.length - 1; i >= 0; i--) {
       const m = marks[i]
       if (m.tool === 'pin' && m.points[0]) {
-        const dx = m.points[0].x - pt.x
-        const dy = m.points[0].y - pt.y
-        if (Math.hypot(dx, dy) <= hitR) return i
+        const dx = m.points[0].x * w - px
+        const dy = m.points[0].y * h - py
+        if (Math.hypot(dx, dy) <= hitPx) return i
       }
     }
     return null
   }
 
   const onPointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (e.button !== 0 && e.button !== 1) return
     // Middle-click, Spacebar+drag, Inspect tool, or readOnly mode pans cleanly
     if (readOnly || e.button === 1 || spaceDown || tool === 'inspect') {
       const pt = getNormPoint(e)
-      if (tool === 'inspect' && !spaceDown && e.button === 0) {
+      if (!readOnly && tool === 'inspect' && !spaceDown && e.button === 0) {
         const hitPin = findPinAt(pt)
         if (hitPin !== null) {
           e.currentTarget.setPointerCapture(e.pointerId)
+          pushMarks((prev) => prev.map((m) => ({ ...m })))
           setDraggingPinIdx(hitPin)
           return
         }
       }
       e.preventDefault()
+      e.currentTarget.setPointerCapture(e.pointerId)
       setPanning({ sx: e.clientX, sy: e.clientY, ox: pan.x, oy: pan.y })
       return
     }
     const pt = getNormPoint(e)
     if (tool === 'text') {
+      textCommittedRef.current = false
       setPendingText({ x: pt.x, y: pt.y, value: '' })
       return
     }
@@ -692,6 +754,7 @@ export function RedlineStudio({
       const hitPin = findPinAt(pt)
       if (hitPin !== null) {
         e.currentTarget.setPointerCapture(e.pointerId)
+        pushMarks((prev) => prev.map((m) => ({ ...m })))
         setDraggingPinIdx(hitPin)
         return
       }
@@ -706,20 +769,23 @@ export function RedlineStudio({
 
   const onPointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
     if (panning) {
-      setPan({ x: panning.ox + (e.clientX - panning.sx), y: panning.oy + (e.clientY - panning.sy) })
+      setView((prev) => ({
+        ...prev,
+        pan: { x: panning.ox + (e.clientX - panning.sx), y: panning.oy + (e.clientY - panning.sy) },
+      }))
       return
     }
     const pt = getNormPoint(e)
     if (draggingPinIdx !== null) {
-      setMarks((prev) => prev.map((m, i) => (i === draggingPinIdx ? { ...m, points: [pt] } : m)))
+      mutateMarks((prev) => prev.map((m, i) => (i === draggingPinIdx ? { ...m, points: [pt] } : m)))
       return
     }
     if (!drawing) {
-      const hit = findPinAt(pt)
+      const hit = readOnly ? null : findPinAt(pt)
       if (hit !== hoveredPinIdx) setHoveredPinIdx(hit)
       return
     }
-    setMarks((prev) =>
+    mutateMarks((prev) =>
       prev.map((m, i) => {
         if (i !== prev.length - 1) return m
         if (m.tool === 'arrow' || m.tool === 'box' || m.tool === 'circle') {
@@ -737,6 +803,8 @@ export function RedlineStudio({
   }
 
   const commitText = () => {
+    if (textCommittedRef.current) return
+    textCommittedRef.current = true
     if (pendingText && pendingText.value.trim()) {
       pushMarks((prev) => [
         ...prev,
@@ -760,31 +828,48 @@ export function RedlineStudio({
     off.height = v.videoHeight
     const ctx = off.getContext('2d')
     if (!ctx) return
-    ctx.drawImage(v, 0, 0, off.width, off.height)
-    const dataUrl = off.toDataURL('image/png')
-    setCapturedFrame({
-      dataUrl,
-      time: v.currentTime,
-      w: off.width,
-      h: off.height,
-      kind: 'video_frame_redline',
-      mediaId: item?.id ?? null,
-      mediaFilename: item?.filename,
-    })
-    setCanvasSize({ w: off.width, h: off.height })
-    setMarks([])
-    setRedoStack([])
-    setOverallComment('')
-    setActiveEditId(null)
-    setTool('pen')
+    try {
+      ctx.drawImage(v, 0, 0, off.width, off.height)
+      const dataUrl = off.toDataURL('image/png')
+      setCapturedFrame({
+        dataUrl,
+        time: v.currentTime,
+        w: off.width,
+        h: off.height,
+        kind: 'video_frame_redline',
+        mediaId: item?.id ?? null,
+        mediaFilename: item?.filename,
+      })
+      setCanvasSize({ w: off.width, h: off.height })
+      setView({ zoom: 1, pan: { x: 0, y: 0 } })
+      setMarksFresh([])
+      setOverallComment('')
+      setActiveEditId(null)
+      setSaveError('')
+      setTool('pen')
+    } catch (ex) {
+      setSaveError(errorMessage(ex, 'Could not capture video frame.'))
+    }
   }
 
   const loadRedlineForEdit = (rl: RedlineEntry) => {
+    if (rl.kind === 'video_comments') {
+      if (isVideoDirty && !window.confirm('Replace current unsaved video comments to edit this saved note?')) return
+      setActiveEditId(rl.id)
+      setVideoComments(
+        rl.annotations
+          .filter((a) => a.s || a.text)
+          .map((a) => ({ t: a.t ?? 0, s: a.s || a.text || '' })),
+      )
+      setVideoOverallComment(rl.overall_comment || '')
+      setCapturedFrame(null)
+      return
+    }
     if (isCanvasDirty && !window.confirm('Replace current unsaved marks to edit this saved redline?')) return
     setActiveEditId(rl.id)
-    setMarks(rl.annotations as VectorMark[])
-    setRedoStack([])
+    setMarksFresh(rl.annotations as VectorMark[])
     setOverallComment(rl.overall_comment || '')
+    setView({ zoom: 1, pan: { x: 0, y: 0 } })
     if (rl.kind === 'video_frame_redline' || rl.kind === 'model3d_redline') {
       setCapturedFrame({
         dataUrl: rl.base_frame_url || rl.image_url,
@@ -885,7 +970,7 @@ export function RedlineStudio({
                 <button className="btn sm mono" onClick={setNativePixelZoom} title="Native 1:1 pixels (1)">
                   1:1
                 </button>
-                <button className="btn sm" onClick={() => { setZoom(1); setPan({ x: 0, y: 0 }) }} title="Fit to window (0)">
+                <button className="btn sm" onClick={() => setView({ zoom: 1, pan: { x: 0, y: 0 } })} title="Fit to window (0)">
                   <RotateCcw size={13} />
                 </button>
                 {itemRedlines.some((r) => r.kind === 'image_redline') && !capturedFrame && (
@@ -972,10 +1057,10 @@ export function RedlineStudio({
 
               <span className="tool-divider" />
 
-              <button className="btn sm" disabled={!marks.length} onClick={undo} title="Undo (Ctrl+Z)">
+              <button className="btn sm" disabled={!canUndo} onClick={undo} title="Undo (Ctrl+Z)">
                 <Undo2 size={13} />
               </button>
-              <button className="btn sm" disabled={!redoStack.length} onClick={redo} title="Redo (Ctrl+Shift+Z)">
+              <button className="btn sm" disabled={!canRedo} onClick={redo} title="Redo (Ctrl+Shift+Z)">
                 <Redo2 size={13} />
               </button>
               <button className="btn sm" disabled={!marks.length} onClick={() => pushMarks(() => [])} title="Clear all marks">
@@ -987,7 +1072,8 @@ export function RedlineStudio({
                   onClick={() => {
                     if (isCanvasDirty && !window.confirm('Discard unsaved frame annotations and return to video?')) return
                     setCapturedFrame(null)
-                    setMarks([])
+                    setView({ zoom: 1, pan: { x: 0, y: 0 } })
+                    setMarksFresh([])
                     setOverallComment('')
                     setActiveEditId(null)
                   }}
@@ -1003,7 +1089,7 @@ export function RedlineStudio({
                 onClick={() => {
                   const v = videoRef.current
                   if (!v) return
-                  if (v.paused) v.play()
+                  if (v.paused) v.play().catch(() => {})
                   else v.pause()
                 }}
               >
@@ -1137,12 +1223,6 @@ export function RedlineStudio({
               const dy = t.clientY - start.y
               if (Math.abs(dx) > 60 && Math.abs(dx) > Math.abs(dy) * 1.5) trySwitch(dx < 0 ? index + 1 : index - 1)
             }}
-            onWheel={(e) => {
-              if (!activeCanvasMode) return
-              e.preventDefault()
-              const delta = e.deltaY < 0 ? 0.18 : -0.18
-              zoomAtPoint(delta, e.clientX, e.clientY)
-            }}
           >
             {activeCanvasMode ? (
               <div
@@ -1177,6 +1257,7 @@ export function RedlineStudio({
                   onPointerDown={onPointerDown}
                   onPointerMove={onPointerMove}
                   onPointerUp={onPointerUp}
+                  onPointerCancel={onPointerUp}
                   onMouseDown={(e) => {
                     if (e.button === 1) e.preventDefault()
                   }}
@@ -1226,7 +1307,12 @@ export function RedlineStudio({
                   controls
                   loop
                   playsInline
-                  onLoadedMetadata={(e) => setDuration(e.currentTarget.duration || 0)}
+                  onLoadedMetadata={(e) => {
+                    const v = e.currentTarget
+                    setDuration(v.duration || 0)
+                    setPaused(v.paused)
+                    v.playbackRate = rate
+                  }}
                   onPlay={() => setPaused(false)}
                   onPause={() => setPaused(true)}
                   onTimeUpdate={(e) => {
@@ -1328,7 +1414,7 @@ export function RedlineStudio({
                         autoFocus={!mark.text}
                         placeholder="Describe what to change here..."
                         onChange={(e) =>
-                          setMarks((prev) =>
+                          mutateMarks((prev) =>
                             prev.map((m, i) => (i === markIndex ? { ...m, text: e.target.value } : m)),
                           )
                         }

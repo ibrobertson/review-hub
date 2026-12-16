@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   Check,
   ClipboardCopy,
@@ -12,6 +12,7 @@ import {
   Trash2,
   UserPlus,
   Users,
+  X,
 } from 'lucide-react'
 import type {
   AdminProjectRecord,
@@ -36,6 +37,14 @@ import {
   formatRelativeTime,
   formatRoleLabel,
 } from '../api'
+import {
+  DEFAULT_DEPARTMENTS,
+  MAX_PASSWORD_LEN,
+  MIN_PASSWORD_LEN,
+  copyTextToClipboard,
+  errorMessage,
+} from '../utils'
+import { Modal } from './Modal'
 
 const GRANT_ROLE_ORDER: GrantPermission[] = ['co_owner', 'lead', 'contributor', 'trusted', 'commenter', 'viewer']
 
@@ -153,10 +162,18 @@ export function AdminView({ auth, projects, reviews, onFlash, onProjectsChanged 
   const [keys, setKeys] = useState<ApiKeyRecord[]>([])
   const [showAllKeys, setShowAllKeys] = useState(false)
   const [adminProjects, setAdminProjects] = useState<AdminProjectRecord[]>([])
+  const [allAdminReviews, setAllAdminReviews] = useState<ReviewSummary[] | null>(null)
   const [serverTotalBytes, setServerTotalBytes] = useState(0)
   const [grantsByProject, setGrantsByProject] = useState<Record<string, GrantRecord[]>>({})
-  const [loading, setLoading] = useState(true)
+  const [initialLoading, setInitialLoading] = useState(true)
   const [err, setErr] = useState('')
+  const loadSeqRef = useRef(0)
+
+  // Reset password modal (replaces window.prompt)
+  const [resetPwUser, setResetPwUser] = useState<UserRecord | null>(null)
+  const [resetPwValue, setResetPwValue] = useState('')
+  const [resetPwBusy, setResetPwBusy] = useState(false)
+  const [resetPwErr, setResetPwErr] = useState('')
 
   // Create Game form
   const [newGame, setNewGame] = useState({ name: '', slug: '', description: '' })
@@ -193,7 +210,7 @@ export function AdminView({ auth, projects, reviews, onFlash, onProjectsChanged 
   const [copiedId, setCopiedId] = useState<string>('')
 
   const loadAll = useCallback(async () => {
-    setLoading(true)
+    const seq = ++loadSeqRef.current
     setErr('')
     try {
       const [dirRes, sRes, kRes] = await Promise.all([
@@ -201,6 +218,7 @@ export function AdminView({ auth, projects, reviews, onFlash, onProjectsChanged 
         api.listShares().catch(() => ({ shares: [] as ShareLinkRecord[] })),
         api.listApiKeys(isSiteAdmin && showAllKeys).catch(() => ({ api_keys: [] as ApiKeyRecord[] })),
       ])
+      if (seq !== loadSeqRef.current) return
       setDirectory(dirRes.users)
       setShares(sRes.shares)
       setKeys(kRes.api_keys)
@@ -216,18 +234,21 @@ export function AdminView({ auth, projects, reviews, onFlash, onProjectsChanged 
           }
         }),
       )
+      if (seq !== loadSeqRef.current) return
       setGrantsByProject(Object.fromEntries(grantEntries))
 
       if (isSiteAdmin) {
         const [uRes, pRes] = await Promise.all([api.listUsers(), api.listAdminProjects()])
+        if (seq !== loadSeqRef.current) return
         setUsers(uRes.users)
         setAdminProjects(pRes.projects)
         setServerTotalBytes(pRes.total_storage_bytes)
       }
     } catch (ex) {
-      setErr(String(ex).replace(/^Error:\s*\d+:\s*/, ''))
+      if (seq !== loadSeqRef.current) return
+      setErr(errorMessage(ex, 'Could not load settings.'))
     } finally {
-      setLoading(false)
+      if (seq === loadSeqRef.current) setInitialLoading(false)
     }
   }, [isSiteAdmin, showAllKeys, manageableProjects])
 
@@ -235,10 +256,38 @@ export function AdminView({ auth, projects, reviews, onFlash, onProjectsChanged 
     loadAll()
   }, [loadAll])
 
+  // Fetch all reviews across games when site admin opens the Users & Grants tab
+  useEffect(() => {
+    if (!isSiteAdmin || tab !== 'users') return
+    let active = true
+    api
+      .getReviews({ project: 'all' })
+      .then((res) => {
+        if (active) setAllAdminReviews(res.reviews)
+      })
+      .catch(() => {})
+    return () => {
+      active = false
+    }
+  }, [isSiteAdmin, tab])
+
+  // Fall back to Keys tab if current tab is no longer available
+  useEffect(() => {
+    if (tab === 'games' && manageableProjects.length === 0 && !canCreate) setTab('keys')
+    else if (tab === 'shares' && manageableProjects.length === 0 && !isSiteAdmin) setTab('keys')
+    else if ((tab === 'users' || tab === 'storage') && !isSiteAdmin) setTab('keys')
+  }, [tab, manageableProjects.length, canCreate, isSiteAdmin])
+
+  const switchTab = (next: 'games' | 'keys' | 'shares' | 'users' | 'storage') => {
+    if (next !== tab) setJustCreatedKey('')
+    setTab(next)
+  }
+
   const ownedReviews = useMemo(() => {
     const ownedSet = new Set(manageableProjects.map((p) => p.slug))
-    return reviews.filter((r) => ownedSet.has(r.project_slug))
-  }, [reviews, manageableProjects])
+    const pool = allAdminReviews ?? reviews
+    return pool.filter((r) => ownedSet.has(r.project_slug))
+  }, [allAdminReviews, reviews, manageableProjects])
 
   const uniqueThreads = Array.from(
     new Map(
@@ -349,9 +398,43 @@ export function AdminView({ auth, projects, reviews, onFlash, onProjectsChanged 
   }
 
   const copyText = async (key: string, text: string) => {
-    await navigator.clipboard.writeText(text).catch(() => {})
+    const ok = await copyTextToClipboard(text)
+    if (!ok) {
+      setErr('Could not copy to clipboard.')
+      return
+    }
     setCopiedId(key)
     window.setTimeout(() => setCopiedId((cur) => (cur === key ? '' : cur)), 2000)
+  }
+
+  const runAction = async (fn: () => Promise<void>, fallbackErr: string) => {
+    setErr('')
+    try {
+      await fn()
+    } catch (ex) {
+      setErr(errorMessage(ex, fallbackErr))
+    }
+  }
+
+  const handleResetPassword = async (e: React.FormEvent) => {
+    e.preventDefault()
+    if (!resetPwUser || resetPwBusy) return
+    if (resetPwValue.length < MIN_PASSWORD_LEN) {
+      setResetPwErr(`Temporary password must be at least ${MIN_PASSWORD_LEN} characters.`)
+      return
+    }
+    setResetPwBusy(true)
+    setResetPwErr('')
+    try {
+      await api.updateUser(resetPwUser.id, { password: resetPwValue })
+      onFlash(`Password updated for @${resetPwUser.username}`)
+      setResetPwUser(null)
+      setResetPwValue('')
+    } catch (ex) {
+      setResetPwErr(errorMessage(ex, 'Could not set the password.'))
+    } finally {
+      setResetPwBusy(false)
+    }
   }
 
   const defaultQuotaMb = auth.default_quota_mb ?? 500
@@ -374,24 +457,24 @@ export function AdminView({ auth, projects, reviews, onFlash, onProjectsChanged 
 
       <div className="filters" style={{ marginTop: 0 }}>
         {(manageableProjects.length > 0 || canCreate) && (
-          <button className={`btn sm ${tab === 'games' ? 'selected' : ''}`} onClick={() => setTab('games')}>
+          <button className={`btn sm ${tab === 'games' ? 'selected' : ''}`} onClick={() => switchTab('games')}>
             <Gamepad2 size={13} /> My Games ({manageableProjects.length})
           </button>
         )}
-        <button className={`btn sm ${tab === 'keys' ? 'selected' : ''}`} onClick={() => setTab('keys')}>
-          <KeyRound size={13} /> Agent API Keys ({keys.filter((k) => !k.revoked).length})
+        <button className={`btn sm ${tab === 'keys' ? 'selected' : ''}`} onClick={() => switchTab('keys')}>
+          <KeyRound size={13} /> Agent API Keys ({keys.filter((k) => !k.revoked && !k.expired).length})
         </button>
         {(manageableProjects.length > 0 || isSiteAdmin) && (
-          <button className={`btn sm ${tab === 'shares' ? 'selected' : ''}`} onClick={() => setTab('shares')}>
+          <button className={`btn sm ${tab === 'shares' ? 'selected' : ''}`} onClick={() => switchTab('shares')}>
             <Link2 size={13} /> Share Links ({shares.length})
           </button>
         )}
         {isSiteAdmin && (
           <>
-            <button className={`btn sm ${tab === 'users' ? 'selected' : ''}`} onClick={() => setTab('users')}>
+            <button className={`btn sm ${tab === 'users' ? 'selected' : ''}`} onClick={() => switchTab('users')}>
               <Users size={13} /> Users &amp; Grants ({users.length})
             </button>
-            <button className={`btn sm ${tab === 'storage' ? 'selected' : ''}`} onClick={() => setTab('storage')}>
+            <button className={`btn sm ${tab === 'storage' ? 'selected' : ''}`} onClick={() => switchTab('storage')}>
               <HardDrive size={13} /> Server Storage ({adminProjects.length})
             </button>
           </>
@@ -399,12 +482,12 @@ export function AdminView({ auth, projects, reviews, onFlash, onProjectsChanged 
       </div>
 
       {err && (
-        <div style={{ marginBottom: 14, padding: '9px 12px', borderRadius: 6, background: '#4a2626', color: '#f6a09a', fontSize: 12 }}>
+        <div role="alert" style={{ marginBottom: 14, padding: '9px 12px', borderRadius: 6, background: '#4a2626', color: '#f6a09a', fontSize: 12 }}>
           {err}
         </div>
       )}
 
-      {loading ? (
+      {initialLoading ? (
         <p className="muted">Loading settings…</p>
       ) : tab === 'games' ? (
         <>
@@ -469,15 +552,7 @@ export function AdminView({ auth, projects, reviews, onFlash, onProjectsChanged 
                   const pct = quotaMb > 0 ? Math.min(100, Math.round((used / (quotaMb * 1024 * 1024)) * 100)) : 0
                   const pGrants = grantsByProject[p.slug] || []
                   const canDeleteThis = isSiteAdmin || p.my_permission === 'owner'
-                  const deptList = p.departments?.length
-                    ? p.departments
-                    : [
-                        { id: 'design', name: 'Design', agents: [] },
-                        { id: 'engineering', name: 'Engineering', agents: [] },
-                        { id: 'art', name: 'Art', agents: [] },
-                        { id: 'audio', name: 'Audio', agents: [] },
-                        { id: 'qa', name: 'QA', agents: [] },
-                      ]
+                  const deptList = p.departments?.length ? p.departments : DEFAULT_DEPARTMENTS
                   return (
                     <div className="decision-card" key={p.slug}>
                       <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
@@ -517,12 +592,14 @@ export function AdminView({ auth, projects, reviews, onFlash, onProjectsChanged 
                             <button
                               className="btn ghost sm"
                               title="Delete game and all its media"
-                              onClick={async () => {
+                              onClick={() => {
                                 if (!window.confirm(`Permanently delete game "${p.name}" (${p.slug}) and all its reviews/media?`)) return
-                                await api.deleteProject(p.slug)
-                                onFlash(`Deleted game "${p.name}"`)
-                                await onProjectsChanged()
-                                loadAll()
+                                runAction(async () => {
+                                  await api.deleteProject(p.slug)
+                                  onFlash(`Deleted game "${p.name}"`)
+                                  await onProjectsChanged()
+                                  loadAll()
+                                }, 'Could not delete game.')
                               }}
                             >
                               <Trash2 size={12} />
@@ -564,11 +641,14 @@ export function AdminView({ auth, projects, reviews, onFlash, onProjectsChanged 
                                 <button
                                   type="button"
                                   style={{ background: 'none', border: 0, color: 'var(--muted)', padding: 0, display: 'inline-flex' }}
-                                  onClick={async () => {
+                                  onClick={() => {
                                     if (!g.id) return
-                                    await api.deleteGrant(g.id)
-                                    onFlash('Role removed')
-                                    loadAll()
+                                    const gid = g.id
+                                    runAction(async () => {
+                                      await api.deleteGrant(gid)
+                                      onFlash('Role removed')
+                                      loadAll()
+                                    }, 'Could not remove role.')
                                   }}
                                   title="Revoke access"
                                 >
@@ -695,7 +775,18 @@ export function AdminView({ auth, projects, reviews, onFlash, onProjectsChanged 
             </div>
             {justCreatedKey && (
               <div className="history-card" style={{ borderColor: '#2f5543', background: '#17231d', marginTop: 12 }}>
-                <div style={{ fontWeight: 600, marginBottom: 6 }}>New key created (copy now — shown once):</div>
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 6 }}>
+                  <strong>New key created (copy now — shown once):</strong>
+                  <button
+                    type="button"
+                    className="btn ghost sm"
+                    onClick={() => setJustCreatedKey('')}
+                    aria-label="Dismiss key"
+                    title="Dismiss key"
+                  >
+                    <X size={13} />
+                  </button>
+                </div>
                 <div className="code-block" style={{ padding: 8, background: '#111315', borderRadius: 5, userSelect: 'all', whiteSpace: 'pre-wrap' }}>
                   {`REVIEW_HUB_URL=${hubOrigin}\nREVIEW_HUB_API_KEY=${justCreatedKey}`}
                 </div>
@@ -812,11 +903,14 @@ export function AdminView({ auth, projects, reviews, onFlash, onProjectsChanged 
                         {!k.revoked && !k.expired && (
                           <button
                             className="btn ghost sm"
-                            onClick={async () => {
+                            onClick={() => {
                               if (!window.confirm(`Revoke API key "${k.name}"? Agents using it will get 401.`)) return
-                              await api.revokeApiKey(k.id)
-                              onFlash('API key revoked')
-                              loadAll()
+                              runAction(async () => {
+                                await api.revokeApiKey(k.id)
+                                setJustCreatedKey('')
+                                onFlash('API key revoked')
+                                loadAll()
+                              }, 'Could not revoke API key.')
                             }}
                           >
                             Revoke
@@ -867,10 +961,12 @@ export function AdminView({ auth, projects, reviews, onFlash, onProjectsChanged 
                       </button>
                       <button
                         className="btn ghost sm"
-                        onClick={async () => {
-                          await api.revokeShare(s.id)
-                          onFlash('Share link revoked')
-                          loadAll()
+                        onClick={() => {
+                          runAction(async () => {
+                            await api.revokeShare(s.id)
+                            onFlash('Share link revoked')
+                            loadAll()
+                          }, 'Could not revoke share link.')
                         }}
                       >
                         <Trash2 size={12} />
@@ -943,15 +1039,17 @@ export function AdminView({ auth, projects, reviews, onFlash, onProjectsChanged 
                       <>
                         <button
                           className={`btn sm ${u.can_create_projects ? 'selected' : ''}`}
-                          onClick={async () => {
-                            await api.updateUser(u.id, { can_create_projects: !u.can_create_projects })
-                            onFlash(
-                              !u.can_create_projects
-                                ? `Enabled game creation & Agent API keys for @${u.username}`
-                                : `Disabled new game creation for @${u.username}`,
-                            )
-                            loadAll()
-                          }}
+                          onClick={() =>
+                            runAction(async () => {
+                              await api.updateUser(u.id, { can_create_projects: !u.can_create_projects })
+                              onFlash(
+                                !u.can_create_projects
+                                  ? `Enabled game creation & Agent API keys for @${u.username}`
+                                  : `Disabled new game creation for @${u.username}`,
+                              )
+                              loadAll()
+                            }, 'Could not update user permissions.')
+                          }
                           title="Toggle whether this friend can create their own games and generate Agent API keys"
                         >
                           <Gamepad2 size={12} /> {u.can_create_projects ? 'Creator: ON' : 'Creator: OFF'}
@@ -974,38 +1072,35 @@ export function AdminView({ auth, projects, reviews, onFlash, onProjectsChanged 
                         )}
                         <button
                           className="btn ghost sm"
-                          onClick={async () => {
-                            const pw = window.prompt(
-                              `Temporary password for @${u.username} (15+ characters). They'll be asked to choose their own at next sign-in, and their other sessions are signed out.`,
-                            )
-                            if (!pw) return
-                            try {
-                              await api.updateUser(u.id, { password: pw })
-                              onFlash(`Password updated for @${u.username}`)
-                            } catch (ex) {
-                              setErr(ex instanceof Error ? ex.message.replace(/^\d{3}: /, '') : 'Could not set the password.')
-                            }
+                          onClick={() => {
+                            setResetPwUser(u)
+                            setResetPwValue('')
+                            setResetPwErr('')
                           }}
                         >
                           Reset PW
                         </button>
                         <button
                           className="btn ghost sm"
-                          onClick={async () => {
-                            await api.updateUser(u.id, { active: !u.active })
-                            onFlash(u.active ? `Disabled @${u.username}` : `Re-enabled @${u.username}`)
-                            loadAll()
-                          }}
+                          onClick={() =>
+                            runAction(async () => {
+                              await api.updateUser(u.id, { active: !u.active })
+                              onFlash(u.active ? `Disabled @${u.username}` : `Re-enabled @${u.username}`)
+                              loadAll()
+                            }, 'Could not update user status.')
+                          }
                         >
                           {u.active ? 'Disable' : 'Enable'}
                         </button>
                         <button
                           className="btn ghost sm"
-                          onClick={async () => {
+                          onClick={() => {
                             if (!window.confirm(`Delete friend account @${u.username}?`)) return
-                            await api.deleteUser(u.id)
-                            onFlash(`Deleted @${u.username}`)
-                            loadAll()
+                            runAction(async () => {
+                              await api.deleteUser(u.id)
+                              onFlash(`Deleted @${u.username}`)
+                              loadAll()
+                            }, 'Could not delete user.')
                           }}
                           title="Delete friend account"
                         >
@@ -1034,11 +1129,14 @@ export function AdminView({ auth, projects, reviews, onFlash, onProjectsChanged 
                             <button
                               type="button"
                               style={{ background: 'none', border: 0, color: 'var(--muted)', padding: 0, display: 'inline-flex' }}
-                              onClick={async () => {
+                              onClick={() => {
                                 if (!g.id) return
-                                await api.deleteGrant(g.id)
-                                onFlash('Grant removed')
-                                loadAll()
+                                const gid = g.id
+                                runAction(async () => {
+                                  await api.deleteGrant(gid)
+                                  onFlash('Grant removed')
+                                  loadAll()
+                                }, 'Could not remove grant.')
                               }}
                               title="Remove grant"
                             >
@@ -1116,19 +1214,14 @@ export function AdminView({ auth, projects, reviews, onFlash, onProjectsChanged 
                                 value={grantTarget.scopeValue}
                                 onChange={(e) => setGrantTarget({ ...grantTarget, scopeValue: e.target.value })}
                               >
-                                {(
-                                  manageableProjects.find((x) => x.slug === grantTarget.projectSlug)?.departments || [
-                                    { id: 'design', name: 'Design', agents: [] },
-                                    { id: 'engineering', name: 'Engineering', agents: [] },
-                                    { id: 'art', name: 'Art', agents: [] },
-                                    { id: 'audio', name: 'Audio', agents: [] },
-                                    { id: 'qa', name: 'QA', agents: [] },
-                                  ]
-                                ).map((d) => (
-                                  <option key={d.id} value={d.id}>
-                                    {d.name} ({d.id})
-                                  </option>
-                                ))}
+                                {(() => {
+                                  const depts = manageableProjects.find((x) => x.slug === grantTarget.projectSlug)?.departments
+                                  return (depts && depts.length ? depts : DEFAULT_DEPARTMENTS).map((d) => (
+                                    <option key={d.id} value={d.id}>
+                                      {d.name} ({d.id})
+                                    </option>
+                                  ))
+                                })()}
                               </select>
                             </>
                           ) : grantTarget.scopeType === 'thread' ? (
@@ -1247,17 +1340,24 @@ export function AdminView({ auth, projects, reviews, onFlash, onProjectsChanged 
                         <button
                           className="btn sm"
                           style={{ marginRight: 6 }}
-                          onClick={async () => {
+                          onClick={() => {
                             const raw = window.prompt(
                               `Storage quota in MB for "${p.name}" (enter 0 for unlimited):`,
                               String(p.storage_quota_mb),
                             )
                             if (raw === null) return
-                            const mb = Math.max(0, parseInt(raw, 10) || 0)
-                            await api.patchProject(p.slug, { storage_quota_mb: mb })
-                            onFlash(`Updated quota for ${p.name} to ${mb === 0 ? 'Unlimited' : `${mb} MB`}`)
-                            await onProjectsChanged()
-                            loadAll()
+                            const trimmed = raw.trim()
+                            if (!/^\d+$/.test(trimmed)) {
+                              setErr('Quota must be a whole number of MB (or 0 for unlimited).')
+                              return
+                            }
+                            const mb = Number.parseInt(trimmed, 10)
+                            runAction(async () => {
+                              await api.patchProject(p.slug, { storage_quota_mb: mb })
+                              onFlash(`Updated quota for ${p.name} to ${mb === 0 ? 'Unlimited' : `${mb} MB`}`)
+                              await onProjectsChanged()
+                              loadAll()
+                            }, 'Could not update storage quota.')
                           }}
                         >
                           Edit Quota
@@ -1265,12 +1365,14 @@ export function AdminView({ auth, projects, reviews, onFlash, onProjectsChanged 
                         <button
                           className="btn ghost sm"
                           title="Delete game"
-                          onClick={async () => {
+                          onClick={() => {
                             if (!window.confirm(`Permanently delete "${p.name}" (${p.slug}) and all its files?`)) return
-                            await api.deleteProject(p.slug)
-                            onFlash(`Deleted ${p.name}`)
-                            await onProjectsChanged()
-                            loadAll()
+                            runAction(async () => {
+                              await api.deleteProject(p.slug)
+                              onFlash(`Deleted ${p.name}`)
+                              await onProjectsChanged()
+                              loadAll()
+                            }, 'Could not delete game.')
                           }}
                         >
                           <Trash2 size={12} />
@@ -1284,6 +1386,55 @@ export function AdminView({ auth, projects, reviews, onFlash, onProjectsChanged 
           </div>
         </>
       ) : null}
+
+      <Modal
+        open={Boolean(resetPwUser)}
+        onClose={() => {
+          if (!resetPwBusy) setResetPwUser(null)
+        }}
+        title={
+          <span style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            <KeyRound size={15} color="var(--orange)" /> Reset password for @{resetPwUser?.username}
+          </span>
+        }
+        ariaLabel="Reset user password"
+        busy={resetPwBusy}
+        maxWidth={440}
+      >
+        <form onSubmit={handleResetPassword} style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+          <p className="muted" style={{ fontSize: 12, margin: 0 }}>
+            Set a temporary password ({MIN_PASSWORD_LEN}+ characters). They&apos;ll be asked to choose their own at
+            next sign-in, and their active sessions will be signed out.
+          </p>
+          <label>
+            Temporary password
+            <input
+              type="password"
+              autoFocus
+              required
+              autoComplete="new-password"
+              minLength={MIN_PASSWORD_LEN}
+              maxLength={MAX_PASSWORD_LEN}
+              value={resetPwValue}
+              onChange={(e) => setResetPwValue(e.target.value)}
+              placeholder={`${MIN_PASSWORD_LEN}+ characters`}
+            />
+          </label>
+          {resetPwErr && (
+            <div role="alert" style={{ color: 'var(--red)', fontSize: 12 }}>
+              {resetPwErr}
+            </div>
+          )}
+          <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 4 }}>
+            <button type="button" className="btn ghost" disabled={resetPwBusy} onClick={() => setResetPwUser(null)}>
+              Cancel
+            </button>
+            <button type="submit" className="btn primary" disabled={resetPwBusy || resetPwValue.length < MIN_PASSWORD_LEN}>
+              {resetPwBusy ? 'Updating…' : 'Set temporary password'}
+            </button>
+          </div>
+        </form>
+      </Modal>
     </>
   )
 }
@@ -1294,7 +1445,18 @@ function BackupsPanel({ onFlash }: { onFlash: (msg: string) => void }) {
   const [err, setErr] = useState('')
 
   useEffect(() => {
-    api.getBackups().then(setInfo).catch((ex) => setErr(String(ex)))
+    let active = true
+    api
+      .getBackups()
+      .then((res) => {
+        if (active) setInfo(res)
+      })
+      .catch((ex) => {
+        if (active) setErr(errorMessage(ex, 'Could not load backup status.'))
+      })
+    return () => {
+      active = false
+    }
   }, [])
 
   const runNow = async () => {
@@ -1305,7 +1467,7 @@ function BackupsPanel({ onFlash }: { onFlash: (msg: string) => void }) {
       setInfo(res)
       onFlash('Backup finished')
     } catch (ex) {
-      setErr(ex instanceof Error ? ex.message.replace(/^\d{3}: /, '') : 'Backup failed')
+      setErr(errorMessage(ex, 'Backup failed'))
     } finally {
       setBusy(false)
     }
@@ -1331,7 +1493,7 @@ function BackupsPanel({ onFlash }: { onFlash: (msg: string) => void }) {
       ) : (
         <div style={{ display: 'grid', gap: 6, fontSize: 12 }}>
           <div>
-            Every night at {String(info.hour).padStart(2, '0')}:00, keeping {info.keep_daily} daily and {info.keep_weekly} weekly
+            Every night at {String(info.hour ?? 3).padStart(2, '0')}:00, keeping {info.keep_daily} daily and {info.keep_weekly} weekly
             copies in <code>{info.dir}</code>. {info.backups.length} kept, {formatBytes(info.total_bytes || 0)} on disk.
           </div>
           {last ? (

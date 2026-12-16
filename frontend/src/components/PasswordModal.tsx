@@ -1,6 +1,7 @@
-import { useState } from 'react'
+import { useCallback, useEffect, useState } from 'react'
 import { Check, KeyRound, X } from 'lucide-react'
 import { api } from '../api'
+import { errorMessage, MAX_PASSWORD_LEN, MIN_PASSWORD_LEN } from '../utils'
 
 interface Props {
   open: boolean
@@ -10,8 +11,6 @@ interface Props {
   required?: boolean
 }
 
-const MIN_LENGTH = 15
-
 export function PasswordModal({ open, username, onClose, required = false }: Props) {
   const [current, setCurrent] = useState('')
   const [next, setNext] = useState('')
@@ -20,22 +19,47 @@ export function PasswordModal({ open, username, onClose, required = false }: Pro
   const [err, setErr] = useState('')
   const [done, setDone] = useState(false)
 
-  if (!open) return null
+  useEffect(() => {
+    if (!open) {
+      setCurrent('')
+      setNext('')
+      setConfirm('')
+      setErr('')
+      setDone(false)
+    }
+  }, [open])
 
-  const close = () => {
+  const close = useCallback(() => {
+    if (busy) return
     setCurrent('')
     setNext('')
     setConfirm('')
     setErr('')
     setDone(false)
     onClose()
-  }
+  }, [busy, onClose])
+
+  useEffect(() => {
+    if (!open) return
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') close()
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [open, close])
+
+  if (!open) return null
 
   const submit = async (e: React.FormEvent) => {
     e.preventDefault()
+    if (busy) return
     setErr('')
-    if (next.length < MIN_LENGTH) {
-      setErr(`New password must be at least ${MIN_LENGTH} characters.`)
+    if (next.length < MIN_PASSWORD_LEN) {
+      setErr(`New password must be at least ${MIN_PASSWORD_LEN} characters.`)
+      return
+    }
+    if (next.length > MAX_PASSWORD_LEN) {
+      setErr(`New password can be at most ${MAX_PASSWORD_LEN} characters.`)
       return
     }
     if (next !== confirm) {
@@ -54,7 +78,7 @@ export function PasswordModal({ open, username, onClose, required = false }: Pro
       setNext('')
       setConfirm('')
     } catch (ex) {
-      setErr(ex instanceof Error ? ex.message.replace(/^\d{3}: /, '') : 'Could not change the password.')
+      setErr(errorMessage(ex, 'Could not change the password.'))
     } finally {
       setBusy(false)
     }
@@ -79,7 +103,7 @@ export function PasswordModal({ open, username, onClose, required = false }: Pro
           {required && !done && (
             <p style={{ margin: '0 0 12px', fontSize: 12.5, lineHeight: 1.5 }}>
               Please choose a new password. Yours was set by the site admin, or doesn’t meet the new rules: at least{' '}
-              {MIN_LENGTH} characters and not a common or leaked password. A few random words work well, and your
+              {MIN_PASSWORD_LEN} characters and not a common or leaked password. A few random words work well, and your
               browser’s password manager can suggest one.
             </p>
           )}
@@ -119,10 +143,11 @@ export function PasswordModal({ open, username, onClose, required = false }: Pro
                   required
                   type="password"
                   autoComplete="new-password"
-                  minLength={MIN_LENGTH}
+                  minLength={MIN_PASSWORD_LEN}
+                  maxLength={MAX_PASSWORD_LEN}
                   value={next}
                   onChange={(e) => setNext(e.target.value)}
-                  placeholder={`At least ${MIN_LENGTH} characters, e.g. a few random words`}
+                  placeholder={`At least ${MIN_PASSWORD_LEN} characters, e.g. a few random words`}
                   style={input}
                 />
               </label>
