@@ -27,6 +27,7 @@ Ground rules every item keeps to: self-hosted, no subscriptions, no outside serv
 | Next | [24. Download or delete your own data](#24-download-or-delete-your-own-data) | Security | M |
 | Later | [25. Search for everyone](#25-search-for-everyone) | Reviewing | M |
 | Later | [26. "Seen by" on reviews](#26-seen-by-on-reviews) | Friends | S |
+| Next | [27. Team collaboration & agent checkouts](team-collaboration.md) | Teams & Agents | L |
 | Later | [12. Friend voting and reactions](#12-friend-voting-and-reactions) | Friends | M |
 | Later | [13. Blind A/B comparisons](#13-blind-ab-comparisons) | Reviewing | M |
 | Later | [14. Review checklists from the art bible](#14-review-checklists-from-the-art-bible) | Reviewing | M |
@@ -133,4 +134,9 @@ Ground rules every item keeps to: self-hosted, no subscriptions, no outside serv
 
 ### 26. "Seen by" on reviews
 **Later · S.** Record when each signed-in person first opens a review (not guests on share links, not agents) and show the game's owner a "Seen by" row with names and times. Each person can turn off being shown in their notification settings. **Why:** tells you who has looked and who to nudge, without asking in chat.
+
+## Added 2026-12-15
+
+### 27. Team collaboration & agent checkouts
+**Next · L.** Full plan: [team-collaboration.md](team-collaboration.md). Let 2–6 people run their own AI agents on the same game without overlap: flexible Role × Scope permissions (`contributor`, `lead`, `co_owner` + `dept` scope, with plain-English role descriptions on the assignment page), an atomic `claims` checkout system for Reviews, Tickets, and Work Orders (24h renewable leases, branch + optional GitHub PR links, non-blocking path-overlap warnings), claim-aware `/api/inbox?mine=1`, server-minted `WO-###` numbers, and matching `kit/` branch/PR workflow updates. **Why:** lets friends co-build a game with parallel agents without stealing inbox items, duplicating work orders, or colliding on `main`.
 
