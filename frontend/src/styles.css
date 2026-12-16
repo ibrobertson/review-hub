@@ -85,6 +85,13 @@ h1, h2, h3, p { margin: 0; }
   font-weight: 800;
   font-size: 15px;
 }
+.brand-name { white-space: nowrap; }
+.brand-studio {
+  margin-left: 4px;
+  font-weight: 200;
+  font-size: 13px;
+  letter-spacing: .16em;
+}
 .brand small {
   margin-left: auto;
   color: var(--muted);
