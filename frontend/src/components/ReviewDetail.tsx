@@ -293,9 +293,10 @@ export function ReviewDetail({
           setOpenAttId(null)
           setShowPrevRoundDrawer(false)
 
-          // Auto-expand doc review mode when there's no primary visual media
-          const docAtts = res.attachments.filter((a) => a.kind === 'markdown' || a.kind === 'code')
-          if (res.media.length === 0 && docAtts.length > 0) {
+          // Auto-expand doc review mode when there's no primary visual/audio/3D/binary media
+          const nonDocMedia = res.media.filter((m) => m.kind !== 'markdown' && m.kind !== 'code')
+          const docAtts = [...res.media, ...res.attachments].filter((a) => a.kind === 'markdown' || a.kind === 'code')
+          if (nonDocMedia.length === 0 && docAtts.length > 0) {
             setActiveDocAttId(docAtts[0].id)
             loadAttachmentText(docAtts[0])
           } else {
@@ -582,7 +583,10 @@ export function ReviewDetail({
   }
 
   const docAttachments = useMemo(
-    () => (data?.attachments || []).filter((a) => a.kind === 'markdown' || a.kind === 'code'),
+    () =>
+      [...(data?.media || []), ...(data?.attachments || [])].filter(
+        (a) => a.kind === 'markdown' || a.kind === 'code',
+      ),
     [data],
   )
   const activeDocAtt = docAttachments.find((a) => a.id === activeDocAttId) || docAttachments[0]
@@ -700,7 +704,8 @@ export function ReviewDetail({
         <Users size={10} /> Share
       </span>
     ) : null
-  const isDocReviewMode = media.length === 0 && docAttachments.length > 0
+  const nonDocMedia = media.filter((m) => m.kind !== 'markdown' && m.kind !== 'code')
+  const isDocReviewMode = nonDocMedia.length === 0 && docAttachments.length > 0
   const latestFb = officialFeedback[0]
 
   // Images available for Left side of compare (current review OR chosen previous round!)
@@ -994,6 +999,21 @@ export function ReviewDetail({
                   ))}
                 </div>
               )}
+
+              {activeDocAtt.caption &&
+                activeDocAtt.caption.toLowerCase() !== 'attached file' &&
+                activeDocAtt.caption !== activeDocAtt.filename && (
+                  <div
+                    className="muted"
+                    style={{
+                      padding: '8px 15px',
+                      borderBottom: '1px solid var(--line)',
+                      fontSize: 12,
+                    }}
+                  >
+                    {activeDocAtt.caption}
+                  </div>
+                )}
 
               <div className="doc-review-body">
                 {!activeDocLoaded ? (
@@ -1343,21 +1363,63 @@ export function ReviewDetail({
 
                   {otherMedia.length > 0 && (
                     <div style={{ padding: 13, display: 'flex', flexDirection: 'column', gap: 8 }}>
-                      {otherMedia.map((m) => (
-                        <div className="audio-card" key={m.id} style={{ flexDirection: 'row', alignItems: 'center' }}>
-                          <Box size={16} color="var(--blue)" />
-                          <div>
-                            <strong>{m.caption || m.filename}</strong>
-                            <div className="muted mono" style={{ fontSize: 11 }}>{m.filename} · {m.kind}</div>
+                      {otherMedia.map((m) => {
+                        const canPreview = m.kind === 'markdown' || m.kind === 'code'
+                        const isOpen = openAttId === m.id
+                        const loaded = attTexts[m.id]
+                        return (
+                          <div className="audio-card" key={m.id} style={{ padding: 0, overflow: 'hidden' }}>
+                            <div
+                              style={{
+                                display: 'flex',
+                                alignItems: 'center',
+                                gap: 10,
+                                padding: '10px 12px',
+                                cursor: canPreview ? 'pointer' : 'default',
+                              }}
+                              onClick={() => canPreview && toggleAttachment(m)}
+                            >
+                              {m.kind === 'markdown' ? (
+                                <FileText size={16} color="var(--blue)" />
+                              ) : m.kind === 'code' ? (
+                                <Code2 size={16} color="var(--blue)" />
+                              ) : (
+                                <Box size={16} color="var(--blue)" />
+                              )}
+                              <div style={{ minWidth: 0 }}>
+                                <strong>{m.caption || m.filename}</strong>
+                                <div className="muted mono" style={{ fontSize: 11 }}>{m.filename} · {m.kind}</div>
+                              </div>
+                              <span style={{ marginLeft: 'auto', display: 'flex', alignItems: 'center', gap: 8, flex: 'none' }}>
+                                {canPreview && (
+                                  <span className="muted" style={{ fontSize: 11 }}>{isOpen ? 'Hide' : 'Preview'}</span>
+                                )}
+                                <ShareChip k={`media:${m.id}`} caption={m.caption} />
+                                <a
+                                  className="btn sm"
+                                  style={{ textDecoration: 'none' }}
+                                  href={m.url}
+                                  download={m.filename}
+                                  onClick={(e) => e.stopPropagation()}
+                                >
+                                  <Download size={12} /> Download
+                                </a>
+                              </span>
+                            </div>
+                            {canPreview && isOpen && (
+                              <div className="attachment-preview">
+                                {!loaded ? (
+                                  <span className="muted">Loading preview…</span>
+                                ) : m.kind === 'markdown' ? (
+                                  <MarkdownView text={loaded.text} />
+                                ) : (
+                                  <pre className="code-block">{loaded.text}</pre>
+                                )}
+                              </div>
+                            )}
                           </div>
-                          <span style={{ marginLeft: 'auto' }}>
-                            <ShareChip k={`media:${m.id}`} caption={m.caption} />
-                          </span>
-                          <a className="btn sm" style={{ textDecoration: 'none' }} href={m.url} download={m.filename}>
-                            <Download size={12} /> Download
-                          </a>
-                        </div>
-                      ))}
+                        )
+                      })}
                     </div>
                   )}
 

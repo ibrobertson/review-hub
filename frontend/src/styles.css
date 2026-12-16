@@ -383,7 +383,8 @@ h1 { font-size: 24px; font-weight: 650; letter-spacing: -.035em; margin: 4px 0 6
   overflow: hidden;
   margin-bottom: 24px;
 }
-.panel { margin-bottom: 0; }
+/* .panel uses overflow: clip rather than hidden so sticky headers inside it attach to the viewport */
+.panel { margin-bottom: 0; overflow: clip; }
 .queue-row, .review-row {
   display: flex;
   align-items: center;
